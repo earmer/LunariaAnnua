@@ -1,0 +1,106 @@
+// 06_declarative_ui_and_capabilities.luna
+// Tests: trailing `do ... end` declarative UI blocks (CTX_PUSH / CTX_POP),
+// chained inline modifiers, and compile-time capability annotations:
+// `@no_alloc`, `@readonly_append`, `@transactional`, `@sandbox`.
+// Also includes commented negative examples that the compiler MUST reject.
+
+import std.ui
+import std.math
+
+struct GlowUniforms {
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    intensity: f32,
+}
+
+// 1. Declarative UI tree with trailing `do ... end` context blocks (zero-closure).
+fn render_card(title: str, active: bool) do
+    ui.Column(spacing = 8.0).size(320.0, 180.0).pad(16.0) do
+        ui.Row(spacing = 6.0).pad(4.0) do
+            ui.Text(text = title)
+            if active then
+                ui.Badge(label = "LIVE")
+            end
+        end
+        ui.Spacer()
+    end
+end
+
+// 2. `@no_alloc`: strictly forbids ARC heap allocations (used in 120Hz `on_drag`).
+@no_alloc
+fn step_drag(pos: math.Vec2, target: math.Vec2, dt: f32) -> math.Vec2 do
+    let dx = (target.x - pos.x) * dt
+    let dy = (target.y - pos.y) * dt
+    return math.Vec2 { x: pos.x + dx, y: pos.y + dy }
+end
+
+// 3. `@readonly_append`: allows reading scene state & appending suggestions,
+//    forbids mutating existing layout nodes (used in `on_idle` AI hooks).
+@readonly_append
+fn suggest_tag(node_count: i64) -> str do
+    if node_count > 10 then
+        return "cluster"
+    end
+    return "single"
+end
+
+// 4. `@transactional`: state mutations are recorded as atomic MVCC deltas (`on_commit`).
+@transactional
+fn commit_counter(var current: i64, delta: i64) -> i64 do
+    current = current + delta
+    return current
+end
+
+// 5. `@sandbox`: executes under isolated fuel & capability budget (`on_call` AI lenses).
+@sandbox
+fn run_lens_preview(x: i64) -> i64 do
+    var acc: i64 = 0
+    for i in 0..x do
+        acc = acc + i
+    end
+    return acc
+end
+
+pub fn main() -> i64 do
+    render_card("Lunaria", true)
+    let p = step_drag(math.Vec2 { x: 0.0, y: 0.0 }, math.Vec2 { x: 10.0, y: 20.0 }, 0.5)
+    let tag = suggest_tag(12)
+    let next_val = commit_counter(10, 5)
+    let preview = run_lens_preview(6) // 15
+
+    let _ = p
+    let _ = tag
+
+    // 15 + 15 = 30
+    return next_val + preview
+end
+
+// ============================================================================
+// NEGATIVE EXAMPLES (Must be rejected at compile time by lunac)
+// ============================================================================
+
+// NEGATIVE_TEST[no_alloc_violation]:
+// Calling ARC heap allocation inside `@no_alloc` MUST fail type/capability check.
+// @no_alloc
+// fn bad_drag_alloc() -> [..]i64 do
+//     return [1, 2, 3]
+// end
+
+// NEGATIVE_TEST[arena_holds_arc]:
+// Arena POD struct MUST NOT contain ARC heap fields (`[..]T`, `[K]V`, `ref struct`).
+// arena struct BadArenaNode {
+//     items: [..]i64,
+// }
+
+// NEGATIVE_TEST[arena_escape_to_ref]:
+// Arena reference MUST NOT escape into a persistent `ref struct` field.
+// arena struct TempNode { id: u32 }
+// ref struct PersistentHolder { leaked: TempNode }
+
+// NEGATIVE_TEST[readonly_append_mutation]:
+// `@readonly_append` MUST NOT call a `@transactional` mutating function.
+// @readonly_append
+// fn bad_idle_mutate() -> i64 do
+//     return commit_counter(1, 2)
+// end
