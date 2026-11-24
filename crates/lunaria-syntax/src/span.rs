@@ -84,9 +84,7 @@ pub struct Interner {
 impl Interner {
     /// Creates a new empty interner.
     pub fn new() -> Self {
-        Self {
-            rodeo: Rodeo::default(),
-        }
+        Self::default()
     }
 
     /// Interns `text` and returns its 32-bit `Symbol`.

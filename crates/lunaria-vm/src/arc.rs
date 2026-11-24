@@ -92,15 +92,11 @@ impl ArcHeap {
     /// invalidating any associated `SlotMap` weak handle.
     pub fn rc_dec(&mut self, ptr: *mut ArcObject) {
         let addr = ptr as usize;
-        let should_free = match self.live.get_mut(&addr) {
-            Some(obj) => {
-                obj.rc -= 1;
-                obj.rc == 0
-            }
-            None => false,
-        };
-        if should_free && let Some(obj) = self.live.remove(&addr) {
-            if let Some(key) = obj.weak_key {
+        if let Some(obj) = self.live.get_mut(&addr) {
+            obj.rc -= 1;
+            if obj.rc == 0
+                && let Some(key) = self.live.remove(&addr).and_then(|o| o.weak_key)
+            {
                 let _ = self.weak_slots.remove(key);
             }
         }
@@ -178,7 +174,7 @@ impl LunaStr {
         if self.is_inline() {
             self.raw[15] as usize
         } else {
-            u32::from_le_bytes([self.raw[8], self.raw[9], self.raw[10], self.raw[11]]) as usize
+            u32::from_le_bytes(self.raw[8..12].try_into().expect("4 bytes")) as usize
         }
     }
 
@@ -188,35 +184,22 @@ impl LunaStr {
 
     /// Returns the heap object pointer if this is a heap-allocated string.
     pub fn heap_ptr(&self) -> Option<*mut ArcObject> {
-        if self.is_heap() {
-            let addr = u64::from_le_bytes([
-                self.raw[0],
-                self.raw[1],
-                self.raw[2],
-                self.raw[3],
-                self.raw[4],
-                self.raw[5],
-                self.raw[6],
-                self.raw[7],
-            ]);
-            Some(addr as usize as *mut ArcObject)
-        } else {
-            None
-        }
+        self.is_heap().then(|| {
+            let addr = u64::from_le_bytes(self.raw[0..8].try_into().expect("8 bytes"));
+            addr as usize as *mut ArcObject
+        })
     }
 
     /// Borrows the UTF-8 string contents.
     ///
     /// For heap strings, `heap` must be the heap that owns the underlying [`ArcObject`].
     pub fn as_str<'a>(&'a self, heap: &'a ArcHeap) -> Option<&'a str> {
-        if self.is_inline() {
-            let len = self.raw[15] as usize;
-            str::from_utf8(&self.raw[..len]).ok()
+        let bytes = if self.is_inline() {
+            &self.raw[..self.raw[15] as usize]
         } else {
-            let ptr = self.heap_ptr()?;
-            let bytes = heap.payload(ptr)?;
-            str::from_utf8(bytes).ok()
-        }
+            heap.payload(self.heap_ptr()?)?
+        };
+        str::from_utf8(bytes).ok()
     }
 
     /// Retains a heap string by incrementing its reference count. No-op for SSO strings.

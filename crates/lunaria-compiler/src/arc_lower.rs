@@ -65,30 +65,26 @@ fn lower_function_to_cfg(
         return lowerer.builder.build();
     };
 
-    lowerer.push_scope();
-    let fn_span = to_arc_span(f.span);
-    lowerer.builder.emit_scope_enter(fn_span);
+    lowerer.in_scope(to_arc_span(f.span), |this| {
+        if let Some(rid) = receiver
+            && let AstNode::Param {
+                name,
+                ..
+            } = *module.arena.get(rid)
+            && let Some(rty) = &f.receiver_type
+        {
+            let rname = module.interner.resolve(name).to_string();
+            let vid = this.builder.add_param(&rname, rty.is_arc_managed(), false, false);
+            this.bind_var(rname, vid);
+        }
 
-    if let Some(rid) = receiver
-        && let AstNode::Param {
-            name,
-            ..
-        } = *module.arena.get(rid)
-        && let Some(rty) = &f.receiver_type
-    {
-        let rname = module.interner.resolve(name).to_string();
-        let vid = lowerer.builder.add_param(&rname, rty.is_arc_managed(), false, false);
-        lowerer.bind_var(rname, vid);
-    }
+        for p in &f.params {
+            let vid = this.builder.add_param(&p.name, p.ty.is_arc_managed(), false, false);
+            this.bind_var(p.name.clone(), vid);
+        }
 
-    for p in &f.params {
-        let vid = lowerer.builder.add_param(&p.name, p.ty.is_arc_managed(), false, false);
-        lowerer.bind_var(p.name.clone(), vid);
-    }
-
-    lowerer.lower_stmt(body);
-    lowerer.builder.emit_scope_exit(fn_span);
-    lowerer.pop_scope();
+        this.lower_stmt(body);
+    });
     lowerer.builder.build()
 }
 
@@ -101,11 +97,11 @@ struct ArcLowerer<'a> {
 }
 
 impl<'a> ArcLowerer<'a> {
-    fn push_scope(&mut self) {
+    fn in_scope(&mut self, span: ArcSpan, f: impl FnOnce(&mut Self)) {
         self.scopes.push(HashMap::new());
-    }
-
-    fn pop_scope(&mut self) {
+        self.builder.emit_scope_enter(span);
+        f(self);
+        self.builder.emit_scope_exit(span);
         self.scopes.pop();
     }
 
@@ -116,12 +112,27 @@ impl<'a> ArcLowerer<'a> {
     }
 
     fn lookup_var(&self, name: &str) -> Option<VarId> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&id) = scope.get(name) {
-                return Some(id);
-            }
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn lookup_ident(&self, id: AstId) -> Option<VarId> {
+        match *self.module.arena.get(id) {
+            AstNode::Ident(sym) => self.lookup_var(self.module.interner.resolve(sym)),
+            _ => None,
         }
-        None
+    }
+
+    fn lower_loop(&mut self, span: ArcSpan, cond: Option<AstId>, body: impl FnOnce(&mut Self)) {
+        let head = self.builder.create_label();
+        let exit = self.builder.create_label();
+        self.builder.bind_label(head);
+        if let Some(c) = cond {
+            self.lower_expr(c, UseKind::Read);
+        }
+        self.builder.emit_fork(exit, span);
+        body(self);
+        self.builder.emit_loop(head, span);
+        self.builder.bind_label(exit);
     }
 
     fn lower_stmt(&mut self, stmt_id: AstId) {
@@ -129,15 +140,11 @@ impl<'a> ArcLowerer<'a> {
         match *self.module.arena.get(stmt_id) {
             AstNode::Block {
                 stmts,
-            } => {
-                self.push_scope();
-                self.builder.emit_scope_enter(span);
-                for &sid in self.module.arena.slice(stmts) {
-                    self.lower_stmt(sid);
+            } => self.in_scope(span, |this| {
+                for &sid in this.module.arena.slice(stmts) {
+                    this.lower_stmt(sid);
                 }
-                self.builder.emit_scope_exit(span);
-                self.pop_scope();
-            }
+            }),
             AstNode::VarDecl {
                 is_mut,
                 name,
@@ -158,40 +165,27 @@ impl<'a> ArcLowerer<'a> {
                 ..
             } => {
                 let src_var = self.lower_expr_for_def(value);
-                if let AstNode::Ident(sym) = *self.module.arena.get(target) {
-                    let name = self.module.interner.resolve(sym);
-                    if let Some(vid) = self.lookup_var(name) {
-                        self.builder.emit_def(vid, src_var, DefKind::Assign, span);
-                        return;
-                    }
+                if let Some(vid) = self.lookup_ident(target) {
+                    self.builder.emit_def(vid, src_var, DefKind::Assign, span);
+                } else {
+                    self.lower_expr(target, UseKind::Read);
                 }
-                self.lower_expr(target, UseKind::Read);
             }
             AstNode::Return {
                 value,
             } => {
-                let ret_var = value.and_then(|vid| match *self.module.arena.get(vid) {
-                    AstNode::Ident(sym) => self.lookup_var(self.module.interner.resolve(sym)),
-                    _ => {
+                let ret_var = value.and_then(|vid| {
+                    self.lookup_ident(vid).or_else(|| {
                         self.lower_expr(vid, UseKind::Consume);
                         None
-                    }
+                    })
                 });
                 self.builder.emit_return(ret_var, span);
             }
             AstNode::While {
                 cond,
                 body,
-            } => {
-                let head = self.builder.create_label();
-                let exit = self.builder.create_label();
-                self.builder.bind_label(head);
-                self.lower_expr(cond, UseKind::Read);
-                self.builder.emit_fork(exit, span);
-                self.lower_stmt(body);
-                self.builder.emit_loop(head, span);
-                self.builder.bind_label(exit);
-            }
+            } => self.lower_loop(span, Some(cond), |this| this.lower_stmt(body)),
             AstNode::For {
                 binding,
                 iter,
@@ -199,61 +193,57 @@ impl<'a> ArcLowerer<'a> {
                 ..
             } => {
                 self.lower_expr(iter, UseKind::Read);
-                let head = self.builder.create_label();
-                let exit = self.builder.create_label();
-                self.builder.bind_label(head);
-                self.builder.emit_fork(exit, span);
-                self.push_scope();
-                self.builder.emit_scope_enter(span);
-                let bname = self.module.interner.resolve(binding).to_string();
-                let bvar = self.builder.add_local(&bname, false, false);
-                self.builder.emit_def(bvar, None, DefKind::Decl, span);
-                self.bind_var(bname, bvar);
-                self.lower_stmt(body);
-                self.builder.emit_scope_exit(span);
-                self.pop_scope();
-                self.builder.emit_loop(head, span);
-                self.builder.bind_label(exit);
+                self.lower_loop(span, None, |this| {
+                    this.in_scope(span, |this| {
+                        let bname = this.module.interner.resolve(binding).to_string();
+                        let bvar = this.builder.add_local(&bname, false, false);
+                        this.builder.emit_def(bvar, None, DefKind::Decl, span);
+                        this.bind_var(bname, bvar);
+                        this.lower_stmt(body);
+                    });
+                });
             }
             AstNode::ExprStmt {
                 expr,
-            } => {
-                self.lower_expr(expr, UseKind::Read);
-            }
-            _ => {
-                self.lower_expr(stmt_id, UseKind::Read);
-            }
+            } => self.lower_expr(expr, UseKind::Read),
+            _ => self.lower_expr(stmt_id, UseKind::Read),
         }
     }
 
     fn lower_expr_for_def(&mut self, expr_id: AstId) -> Option<VarId> {
-        if let AstNode::Ident(sym) = *self.module.arena.get(expr_id) {
-            return self.lookup_var(self.module.interner.resolve(sym));
-        }
-        self.lower_expr(expr_id, UseKind::Consume);
-        None
+        self.lookup_ident(expr_id).or_else(|| {
+            self.lower_expr(expr_id, UseKind::Consume);
+            None
+        })
     }
 
     fn lower_expr(&mut self, expr_id: AstId, use_kind: UseKind) {
         let span = to_arc_span(self.module.arena.span(expr_id));
         match *self.module.arena.get(expr_id) {
             AstNode::Ident(sym) => {
-                let name = self.module.interner.resolve(sym);
-                if let Some(vid) = self.lookup_var(name) {
+                if let Some(vid) = self.lookup_var(self.module.interner.resolve(sym)) {
                     self.builder.emit_use(vid, use_kind, span);
                 }
             }
             AstNode::Unary {
-                operand,
+                operand: inner,
                 ..
-            } => self.lower_expr(operand, UseKind::Read),
+            }
+            | AstNode::FieldAccess {
+                object: inner,
+                ..
+            } => self.lower_expr(inner, UseKind::Read),
             AstNode::Binary {
-                lhs,
-                rhs,
+                lhs: a,
+                rhs: b,
                 ..
+            }
+            | AstNode::Index {
+                object: a,
+                index: b,
             } => {
-                self.lower_expr(lhs, UseKind::Read);
-                self.lower_expr(rhs, UseKind::Read);
+                self.lower_expr(a, UseKind::Read);
+                self.lower_expr(b, UseKind::Read);
             }
             AstNode::Call {
                 callee,
@@ -273,17 +263,6 @@ impl<'a> ArcLowerer<'a> {
                 if let Some(tb) = trailing_block {
                     self.lower_stmt(tb);
                 }
-            }
-            AstNode::FieldAccess {
-                object,
-                ..
-            } => self.lower_expr(object, UseKind::Read),
-            AstNode::Index {
-                object,
-                index,
-            } => {
-                self.lower_expr(object, UseKind::Read);
-                self.lower_expr(index, UseKind::Read);
             }
             AstNode::StructLit {
                 fields,
@@ -328,10 +307,10 @@ impl<'a> ArcLowerer<'a> {
             } => {
                 self.lower_expr(cond, UseKind::Read);
                 let else_lbl = self.builder.create_label();
-                let end_lbl = self.builder.create_label();
                 self.builder.emit_fork(else_lbl, span);
                 self.lower_stmt(then_branch);
                 if let Some(eb) = else_branch {
+                    let end_lbl = self.builder.create_label();
                     self.builder.emit_goto(end_lbl, span);
                     self.builder.bind_label(else_lbl);
                     self.lower_stmt(eb);
@@ -342,22 +321,27 @@ impl<'a> ArcLowerer<'a> {
             }
             AstNode::Try {
                 expr,
-            } => {
-                self.lower_expr(expr, UseKind::Consume);
-                let ok_lbl = self.builder.create_label();
-                self.builder.emit_fork(ok_lbl, span);
-                self.builder.emit_early_exit(span);
-                self.builder.bind_label(ok_lbl);
             }
-            AstNode::Catch {
+            | AstNode::Catch {
                 expr,
-                handler,
                 ..
             } => {
+                let handler = match *self.module.arena.get(expr_id) {
+                    AstNode::Catch {
+                        handler,
+                        ..
+                    } => Some(handler),
+                    _ => None,
+                };
                 self.lower_expr(expr, UseKind::Consume);
                 let ok_lbl = self.builder.create_label();
                 self.builder.emit_fork(ok_lbl, span);
-                self.lower_stmt(handler);
+                match handler {
+                    Some(h) => self.lower_stmt(h),
+                    None => {
+                        self.builder.emit_early_exit(span);
+                    }
+                }
                 self.builder.bind_label(ok_lbl);
             }
             AstNode::TrailingBlock {

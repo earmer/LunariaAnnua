@@ -122,13 +122,7 @@ impl ModuleResolver {
         diags.extend_syntax(path_key, &parsed.diagnostics.items);
 
         // Extract import declarations before pushing the module so we can resolve them.
-        struct RawImport {
-            segs: Vec<String>,
-            path_str: Option<String>,
-            alias: Option<String>,
-            span: Span,
-        }
-        let mut raw_imports: Vec<RawImport> = Vec::new();
+        let mut raw_imports = Vec::new();
         if let AstNode::Module {
             items,
         } = *parsed.arena.get(parsed.root)
@@ -144,19 +138,14 @@ impl ModuleResolver {
                         .arena
                         .slice(path)
                         .iter()
-                        .filter_map(|&seg_id| match *parsed.arena.get(seg_id) {
+                        .filter_map(|&sid| match *parsed.arena.get(sid) {
                             AstNode::Ident(sym) => Some(parsed.interner.resolve(sym).to_string()),
                             _ => None,
                         })
                         .collect();
                     let p_str = path_str.map(|s| parsed.interner.resolve(s).to_string());
                     let alias_str = alias.map(|s| parsed.interner.resolve(s).to_string());
-                    raw_imports.push(RawImport {
-                        segs,
-                        path_str: p_str,
-                        alias: alias_str,
-                        span: parsed.arena.span(item_id),
-                    });
+                    raw_imports.push((segs, p_str, alias_str, parsed.arena.span(item_id)));
                 }
             }
         }
@@ -174,21 +163,11 @@ impl ModuleResolver {
         });
 
         let mut resolved_imports = HashMap::new();
-        for RawImport {
-            segs,
-            path_str,
-            alias,
-            span,
-        } in raw_imports
-        {
-            let (target_name, default_alias) = if let Some(ref ps) = path_str {
-                let stem =
-                    Path::new(ps).file_stem().and_then(|s| s.to_str()).unwrap_or(ps).to_string();
-                (ps.clone(), stem)
+        for (segs, path_str, alias, span) in raw_imports {
+            let default_alias = if let Some(ref ps) = path_str {
+                Path::new(ps).file_stem().and_then(|s| s.to_str()).unwrap_or(ps).to_string()
             } else {
-                let joined = segs.join(".");
-                let last = segs.last().cloned().unwrap_or_default();
-                (joined, last)
+                segs.last().cloned().unwrap_or_default()
             };
             let local_alias = alias.unwrap_or(default_alias);
 
@@ -196,8 +175,6 @@ impl ModuleResolver {
                 self.resolve_import(&segs, path_str.as_deref(), path_key, source, span, diags)
             {
                 resolved_imports.insert(local_alias, target_id);
-            } else if target_name.starts_with("std.") {
-                // Unknown std module still gets a diagnostic from resolve_import.
             }
         }
 
@@ -227,56 +204,35 @@ impl ModuleResolver {
         let rel_path = if let Some(ps) = path_str {
             PathBuf::from(ps)
         } else if !segs.is_empty() {
-            let mut p = PathBuf::new();
-            for (i, seg) in segs.iter().enumerate() {
-                if i + 1 == segs.len() {
-                    p.push(format!("{seg}.luna"));
-                } else {
-                    p.push(seg);
-                }
-            }
+            let mut p: PathBuf = segs[..segs.len() - 1].iter().collect();
+            p.push(format!("{}.luna", segs[segs.len() - 1]));
             p
         } else {
             return None;
         };
 
-        let mut found: Option<PathBuf> = None;
-        for dir in &self.search_dirs {
+        let target_path = self.search_dirs.iter().find_map(|dir| {
             let candidate = dir.join(&rel_path);
-            if candidate.is_file() {
-                found = Some(candidate.canonicalize().unwrap_or(candidate));
-                break;
-            }
-        }
+            candidate.is_file().then(|| candidate.canonicalize().unwrap_or(candidate))
+        });
 
-        let Some(target_path) = found else {
-            diags.error(
-                importer_path,
-                importer_source.as_bytes(),
-                "E2001",
-                format!(
-                    "unresolved import `{}`",
-                    if dotted.is_empty() {
-                        rel_path.display().to_string()
-                    } else {
-                        dotted
-                    }
-                ),
-                span,
-            );
-            return None;
+        let err = |diags: &mut CompilerDiagnostics, code: &str, msg: String| {
+            diags.error(importer_path, importer_source.as_bytes(), code, msg, span);
+            None
+        };
+
+        let Some(target_path) = target_path else {
+            let label = if dotted.is_empty() {
+                rel_path.display().to_string()
+            } else {
+                dotted
+            };
+            return err(diags, "E2001", format!("unresolved import `{label}`"));
         };
 
         let target_key = target_path.to_string_lossy().to_string();
         if self.visiting.iter().any(|v| v == &target_key) {
-            diags.error(
-                importer_path,
-                importer_source.as_bytes(),
-                "E2002",
-                format!("cyclic import detected involving `{target_key}`"),
-                span,
-            );
-            return None;
+            return err(diags, "E2002", format!("cyclic import detected involving `{target_key}`"));
         }
 
         if let Some(&existing) = self.path_to_id.get(&target_key) {
@@ -284,14 +240,7 @@ impl ModuleResolver {
         }
 
         let Ok(src) = fs::read_to_string(&target_path) else {
-            diags.error(
-                importer_path,
-                importer_source.as_bytes(),
-                "E2003",
-                format!("failed to read imported module `{target_key}`"),
-                span,
-            );
-            return None;
+            return err(diags, "E2003", format!("failed to read imported module `{target_key}`"));
         };
 
         let mod_name =

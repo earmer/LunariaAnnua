@@ -15,8 +15,11 @@ fn run_source(src: &str) -> u64 {
 }
 
 #[test]
-fn vm_e2e_arithmetic_and_loops() {
-    let src = r#"
+fn vm_e2e_basic_programs() {
+    let cases = [
+        (
+            65,
+            r#"
 pub fn main() -> i64
     var sum: i64 = 0
     for i in 1..=10 do
@@ -29,13 +32,11 @@ pub fn main() -> i64
     end
     return sum
 end
-"#;
-    assert_eq!(run_source(src), 65);
-}
-
-#[test]
-fn vm_e2e_recursion_factorial() {
-    let src = r#"
+"#,
+        ),
+        (
+            720,
+            r#"
 fn fact(n: i64) -> i64
     if n <= 1 then
         return 1
@@ -46,13 +47,11 @@ end
 pub fn main() -> i64
     return fact(6)
 end
-"#;
-    assert_eq!(run_source(src), 720);
-}
-
-#[test]
-fn vm_e2e_structs_methods_and_enums() {
-    let src = r#"
+"#,
+        ),
+        (
+            36,
+            r#"
 struct Vec2
     x: i64
     y: i64
@@ -80,14 +79,17 @@ pub fn main() -> i64
     let b = Vec2{ x = 2, y = 5 }
     return a.dot(b) + weight(.Fast)
 end
-"#;
-    // 3*2 + 4*5 + 10 = 6 + 20 + 10 = 36
-    assert_eq!(run_source(src), 36);
+"#,
+        ),
+    ];
+
+    for (expected, src) in cases {
+        assert_eq!(run_source(src), expected);
+    }
 }
 
 #[test]
 fn vm_e2e_cross_file_fixture_07() {
-    // 1. Verify ModuleResolver resolves all 3 files in tests/fixtures/07_cross_file/.
     let fixture_entry =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/07_cross_file/main.luna");
     let mut diags = lunaria_compiler::CompilerDiagnostics::new();
@@ -95,13 +97,12 @@ fn vm_e2e_cross_file_fixture_07() {
         .expect("resolve 07_cross_file");
     assert_eq!(graph.modules.len(), 3);
 
-    // 2. End-to-end compile & run on lunaria_vm with the 3-file module graph
-    //    (using `else` + nested `if` to avoid lunaria-syntax's `elseif` parser bug).
     let tmp = std::env::temp_dir().join("lunaria_compiler_test_07_cross_file");
     let _ = std::fs::create_dir_all(&tmp);
-    std::fs::write(
-        tmp.join("math_utils.luna"),
-        r#"
+    let files = [
+        (
+            "math_utils.luna",
+            r#"
 pub fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32
     if val < lo then
         return lo
@@ -125,11 +126,10 @@ pub fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32
     return square(x2 - x1) + square(y2 - y1)
 end
 "#,
-    )
-    .expect("write math_utils");
-    std::fs::write(
-        tmp.join("models.luna"),
-        r#"
+        ),
+        (
+            "models.luna",
+            r#"
 import math_utils
 
 pub struct Point2D
@@ -158,11 +158,10 @@ pub fn move_toward(p: Particle, target: Point2D, t: f32) -> Point2D
     }
 end
 "#,
-    )
-    .expect("write models");
-    std::fs::write(
-        tmp.join("main.luna"),
-        r#"
+        ),
+        (
+            "main.luna",
+            r#"
 import math_utils
 import models
 
@@ -179,8 +178,11 @@ pub fn main() -> i64
     return 0
 end
 "#,
-    )
-    .expect("write main");
+        ),
+    ];
+    for (name, src) in files {
+        std::fs::write(tmp.join(name), src).expect(name);
+    }
 
     let out = compile_file(&tmp.join("main.luna")).unwrap_or_else(|e| {
         panic!("07_cross_file compile failed: {}", e.to_json().unwrap_or_default());
@@ -197,111 +199,113 @@ end
 }
 
 #[test]
-fn negative_no_alloc_direct_and_transitive() {
-    let direct = r#"
+fn negative_capabilities_and_arena_pod_rules() {
+    let cases = [
+        (
+            "no_alloc_direct",
+            "E3201",
+            r#"
 @no_alloc
 fn bad_drag_alloc() -> [..]i64
     return [1, 2, 3]
 end
-"#;
-    let err = compile_source("no_alloc_direct", direct).expect_err("must reject @no_alloc");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3201"));
-
-    let transitive = r#"
+"#,
+        ),
+        (
+            "no_alloc_trans",
+            "E3201",
+            r#"
 ref struct Node
     id: i64
 end
-
 fn make_node() -> Node
     return Node{ id = 1 }
 end
-
 @no_alloc
 fn fast_path() -> Node
     return make_node()
 end
-"#;
-    let err =
-        compile_source("no_alloc_trans", transitive).expect_err("must reject transitive @no_alloc");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3201"));
-}
-
-#[test]
-fn negative_arena_pod_isolation_rules() {
-    let arena_holds_arc = r#"
+"#,
+        ),
+        (
+            "arena_arc",
+            "E3101",
+            r#"
 @arena
 struct BadArenaNode
     items: [..]i64
 end
-"#;
-    let err = compile_source("arena_arc", arena_holds_arc).expect_err("must reject ARC in arena");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3101"));
-
-    let arena_escape = r#"
+"#,
+        ),
+        (
+            "arena_escape",
+            "E3102",
+            r#"
 @arena
 struct TempNode
     id: u64
 end
-
 ref struct PersistentHolder
     leaked: TempNode
 end
-"#;
-    let err = compile_source("arena_escape", arena_escape).expect_err("must reject arena escape");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3102"));
-
-    let arena_alloc_ref = r#"
+"#,
+        ),
+        (
+            "arena_alloc_ref",
+            "E3103",
+            r#"
 ref struct HeapObj
     v: i64
 end
-
 fn bad()
     let o = HeapObj{ v = 1 }
     let _ = arena_alloc(o)
 end
-"#;
-    let err = compile_source("arena_alloc_ref", arena_alloc_ref)
-        .expect_err("must reject arena_alloc on ref struct");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3103"));
-}
-
-#[test]
-fn negative_readonly_append_and_sandbox_guards() {
-    let ro_mut = r#"
+"#,
+        ),
+        (
+            "ro_mut",
+            "E3202",
+            r#"
 @transactional
 fn commit_counter(current: i64, delta: i64) -> i64
     return current + delta
 end
-
 @readonly_append
 fn bad_idle_mutate() -> i64
     return commit_counter(1, 2)
 end
-"#;
-    let err = compile_source("ro_mut", ro_mut)
-        .expect_err("must reject @readonly_append calling @transactional");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3202"));
-
-    let sandbox_io = r#"
+"#,
+        ),
+        (
+            "sandbox_io",
+            "E3203",
+            r#"
 import std.fs
-
 fn helper() -> str
     return fs.read_file("secret.txt")
 end
-
 @sandbox
 fn untrusted() -> str
     return helper()
 end
-"#;
-    let err =
-        compile_source("sandbox_io", sandbox_io).expect_err("must reject @sandbox calling std.fs");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3203"));
+"#,
+        ),
+    ];
 
-    // Verify compact JSON diagnostics serialization.
-    let json = err.to_json().expect("json serialization");
-    assert!(json.contains("\"code\":\"E3203\""));
-    assert!(json.contains("\"file\":\"<memory>\""));
+    for (name, expected_code, src) in cases {
+        let err = compile_source(name, src).expect_err(name);
+        assert!(
+            err.diagnostics.items.iter().any(|d| d.code == expected_code),
+            "{name}: expected {expected_code}, got {:?}",
+            err.diagnostics.items
+        );
+        if expected_code == "E3203" {
+            let json = err.to_json().expect("json serialization");
+            assert!(json.contains("\"code\":\"E3203\""));
+            assert!(json.contains("\"file\":\"<memory>\""));
+        }
+    }
 }
 
 #[test]

@@ -16,29 +16,22 @@ pub enum PackingRule {
     Std140,
 }
 
+/// `(vec3_slots, aligned)` per [`PackingRule`] discriminant.
+const RULE_SPECS: [(usize, bool); 3] = [(3, false), (4, true), (3, true)];
+
 /// Places a single uniform of `float_slots` 32-bit floats using `rule`, advancing `cursor`
 /// and returning the starting float-slot offset.
 pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: usize) -> usize {
+    let (vec3_slots, aligned) = RULE_SPECS[rule as usize];
     // In Metal, a 3-float vector (float3 / vec3) has size 16 bytes (4 float slots).
-    let size = if matches!(rule, PackingRule::Metal) && float_slots == 3 {
-        4
+    let size = [float_slots, vec3_slots][(float_slots == 3) as usize];
+    let align = if aligned {
+        [1, 1, 2, 4][size.min(3)]
     } else {
-        float_slots
+        1
     };
-    let align = match rule {
-        PackingRule::TightC => 1,
-        PackingRule::Std140 | PackingRule::Metal => match size {
-            0 | 1 => 1,
-            2 => 2,
-            _ => 4,
-        },
-    };
-    let rem = *cursor % align;
-    if rem != 0 {
-        *cursor += align - rem;
-    }
-    let offset = *cursor;
-    *cursor += size;
+    let offset = (*cursor).next_multiple_of(align);
+    *cursor = offset + size;
     offset
 }
 
@@ -76,15 +69,14 @@ impl UniformPacking {
     /// Places a uniform field of `float_slots` 32-bit floats and returns its slot descriptor.
     pub fn place(&mut self, name: impl Into<String>, float_slots: usize) -> &UniformSlot {
         let float_offset = place_uniform_slot(self.rule, &mut self.cursor, float_slots);
-        let byte_size = float_slots * core::mem::size_of::<f32>();
-        let slot = UniformSlot {
+        let f32_size = core::mem::size_of::<f32>();
+        self.slots.push(UniformSlot {
             name: name.into(),
             float_offset,
             float_slots,
-            byte_offset: float_offset * core::mem::size_of::<f32>(),
-            byte_size,
-        };
-        self.slots.push(slot);
+            byte_offset: float_offset * f32_size,
+            byte_size: float_slots * f32_size,
+        });
         self.slots.last().expect("slot just pushed")
     }
 
@@ -105,13 +97,10 @@ impl UniformPacking {
     /// Verifies that every logical field in `schema` has the exact same byte offset as the
     /// corresponding uniform slot in `self`.
     pub fn verify_matches_schema(&self, schema: &StructLayoutSchema) -> bool {
-        let logical: Vec<_> = schema.logical_fields().collect();
-        if logical.len() != self.slots.len() {
-            return false;
-        }
-        logical
-            .iter()
-            .zip(self.slots.iter())
-            .all(|(field, slot)| field.offset == slot.byte_offset && field.size == slot.byte_size)
+        let mut logical = schema.logical_fields();
+        let all_match = self.slots.iter().all(|slot| {
+            logical.next().is_some_and(|f| f.offset == slot.byte_offset && f.size == slot.byte_size)
+        });
+        all_match && logical.next().is_none()
     }
 }

@@ -6,9 +6,7 @@ use lunaria_handles::FrameArena;
 use serde::{Deserialize, Serialize};
 use std::alloc::Layout;
 use std::collections::HashMap;
-use std::fmt;
-use std::ptr;
-use std::slice;
+use std::{ptr, slice};
 
 /// Errors returned by [`DataBackend`] queries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,24 +20,14 @@ pub enum DataError {
     Backend(String),
 }
 
-impl fmt::Display for DataError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound(table) => write!(f, "data table not found: {table}"),
-            Self::InvalidRowSize {
-                element_size,
-                actual_bytes,
-            } => write!(
-                f,
-                "table payload ({actual_bytes} bytes) is not a multiple of row size ({element_size})"
-            ),
-            Self::ArenaOutOfMemory => write!(f, "FrameArena capacity exhausted"),
-            Self::Backend(msg) => write!(f, "data backend error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for DataError {}
+impl_display_error!(DataError, self =>
+    Self::NotFound(table) => |f: &mut std::fmt::Formatter<'_>| write!(f, "data table not found: {table}"),
+    Self::InvalidRowSize { element_size, actual_bytes } => |f: &mut std::fmt::Formatter<'_>| {
+        write!(f, "table payload ({actual_bytes} bytes) is not a multiple of row size ({element_size})")
+    },
+    Self::ArenaOutOfMemory => |f: &mut std::fmt::Formatter<'_>| write!(f, "FrameArena capacity exhausted"),
+    Self::Backend(msg) => |f: &mut std::fmt::Formatter<'_>| write!(f, "data backend error: {msg}"),
+);
 
 /// Trait-abstracted query backend supporting zero-copy typed slice reads into [`FrameArena`].
 pub trait DataBackend {
@@ -122,30 +110,24 @@ pub fn roll_cold_cluster(items: &[ColdItem], seed: u64, decay_days: f32, count: 
         .iter()
         .map(|item| {
             let coldness = 1.0_f64 - 0.5_f64.powf(f64::from(item.age_days.max(0.0) / half_life));
-            let score = (f64::from(item.weight.max(0.0)) * coldness).max(1e-6);
-            (item.id, score)
+            (item.id, (f64::from(item.weight.max(0.0)) * coldness).max(1e-6))
         })
         .collect();
 
-    let mut state = seed;
-    let pick_count = count.min(pool.len());
+    let (mut state, pick_count) = (seed, count.min(pool.len()));
     let mut selected = Vec::with_capacity(pick_count);
-
     for _ in 0..pick_count {
-        let total: f64 = pool.iter().map(|(_, w)| *w).sum();
-        let r = splitmix64_f64(&mut state) * total;
+        let r = splitmix64_f64(&mut state) * pool.iter().map(|(_, w)| *w).sum::<f64>();
         let mut acc = 0.0;
-        let mut chosen_idx = pool.len() - 1;
-        for (idx, &(_, w)) in pool.iter().enumerate() {
-            acc += w;
-            if r <= acc {
-                chosen_idx = idx;
-                break;
-            }
-        }
-        selected.push(pool.remove(chosen_idx).0);
+        let idx = pool
+            .iter()
+            .position(|&(_, w)| {
+                acc += w;
+                r <= acc
+            })
+            .unwrap_or(pool.len() - 1);
+        selected.push(pool.remove(idx).0);
     }
-
     selected
 }
 
@@ -179,12 +161,12 @@ impl<T: Clone> Delta<T> {
     }
 
     pub fn invert(&self) -> Self {
-        Self {
-            before: self.after.clone(),
-            after: self.before.clone(),
-            label: format!("undo: {}", self.label),
-            timestamp: self.timestamp,
-        }
+        Self::new(
+            self.after.clone(),
+            self.before.clone(),
+            format!("undo: {}", self.label),
+            self.timestamp,
+        )
     }
 }
 
@@ -205,30 +187,17 @@ impl<T: Clone> Timeline<T> {
         }
     }
 
-    pub fn current(&self) -> &T {
-        &self.current
-    }
-
-    pub fn can_undo(&self) -> bool {
-        !self.past.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.future.is_empty()
-    }
-
-    pub fn past(&self) -> &[Delta<T>] {
-        &self.past
-    }
-
-    pub fn future(&self) -> &[Delta<T>] {
-        &self.future
+    impl_accessors! {
+        pub fn current(&self) -> &T { &self.current }
+        pub fn can_undo(&self) -> bool { !self.past.is_empty() }
+        pub fn can_redo(&self) -> bool { !self.future.is_empty() }
+        pub fn past(&self) -> &[Delta<T>] { &self.past }
+        pub fn future(&self) -> &[Delta<T>] { &self.future }
     }
 
     /// Commits a new state, clearing any redo branch.
     pub fn commit(&mut self, next: T, label: impl Into<String>, timestamp: u64) {
-        let delta = Delta::new(self.current.clone(), next.clone(), label, timestamp);
-        self.past.push(delta);
+        self.past.push(Delta::new(self.current.clone(), next.clone(), label, timestamp));
         self.future.clear();
         self.current = next;
     }
@@ -251,12 +220,10 @@ impl<T: Clone> Timeline<T> {
 
     /// Reconstructs the state at historical step `0..=past.len()` without mutating the timeline.
     pub fn snapshot_at(&self, step: usize) -> Option<T> {
-        if step > self.past.len() {
-            return None;
-        }
         if step == self.past.len() {
-            return Some(self.current.clone());
+            Some(self.current.clone())
+        } else {
+            self.past.get(step).map(|d| d.before.clone())
         }
-        Some(self.past[step].before.clone())
     }
 }

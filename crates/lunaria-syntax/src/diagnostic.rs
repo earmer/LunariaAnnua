@@ -30,9 +30,26 @@ pub struct Diagnostics {
 impl Diagnostics {
     /// Creates an empty diagnostic collection.
     pub fn new() -> Self {
-        Self {
-            items: Vec::new(),
-        }
+        Self::default()
+    }
+
+    fn push(
+        &mut self,
+        severity: Severity,
+        source: &[u8],
+        code: impl Into<String>,
+        message: impl Into<String>,
+        span: Span,
+    ) {
+        let (line, column) = line_col_from_offset(source, span.start as usize);
+        self.items.push(Diagnostic {
+            severity,
+            code: code.into(),
+            message: message.into(),
+            span,
+            line,
+            column,
+        });
     }
 
     /// Pushes an error diagnostic, computing 1-based line and column from `source`.
@@ -43,15 +60,7 @@ impl Diagnostics {
         message: impl Into<String>,
         span: Span,
     ) {
-        let (line, column) = line_col_from_offset(source, span.start as usize);
-        self.items.push(Diagnostic {
-            severity: Severity::Error,
-            code: code.into(),
-            message: message.into(),
-            span,
-            line,
-            column,
-        });
+        self.push(Severity::Error, source, code, message, span);
     }
 
     /// Pushes a warning diagnostic, computing 1-based line and column from `source`.
@@ -62,15 +71,7 @@ impl Diagnostics {
         message: impl Into<String>,
         span: Span,
     ) {
-        let (line, column) = line_col_from_offset(source, span.start as usize);
-        self.items.push(Diagnostic {
-            severity: Severity::Warning,
-            code: code.into(),
-            message: message.into(),
-            span,
-            line,
-            column,
-        });
+        self.push(Severity::Warning, source, code, message, span);
     }
 
     /// Returns `true` if any error diagnostics were recorded.

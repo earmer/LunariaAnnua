@@ -79,12 +79,10 @@ impl fmt::Display for SchemaError {
                 field,
                 offset,
                 size,
-            } => {
-                write!(
-                    f,
-                    "padding field `{field}` at offset {offset} ({size}B) contains non-zero bytes"
-                )
-            }
+            } => write!(
+                f,
+                "padding field `{field}` at offset {offset} ({size}B) contains non-zero bytes"
+            ),
         }
     }
 }
@@ -106,9 +104,9 @@ impl StructLayoutSchema {
     /// for all internal alignment holes and trailing struct padding.
     pub fn build(name: impl Into<String>, specs: &[FieldSpec]) -> Result<Self, SchemaError> {
         let mut fields = Vec::with_capacity(specs.len());
-        let mut offset: usize = 0;
-        let mut max_align: usize = 1;
-        let mut pad_idx: usize = 0;
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+        let mut pad_idx = 0usize;
 
         for spec in specs {
             if !spec.align.is_power_of_two() {
@@ -119,48 +117,18 @@ impl StructLayoutSchema {
             }
             max_align = max_align.max(spec.align);
 
-            let aligned =
-                align_up(offset, spec.align).ok_or_else(|| SchemaError::SizeOverflow {
-                    field: spec.name.clone(),
-                })?;
+            let aligned = align_up(offset, spec.align, &spec.name)?;
             if aligned > offset {
-                let pad_size = aligned - offset;
-                fields.push(FieldLayout {
-                    name: format!("_pad{pad_idx}"),
-                    offset,
-                    size: pad_size,
-                    align: 1,
-                    is_padding: true,
-                });
+                fields.push(field(format!("_pad{pad_idx}"), offset, aligned - offset, 1, true));
                 pad_idx += 1;
-                offset = aligned;
             }
-
-            let next = offset.checked_add(spec.size).ok_or_else(|| SchemaError::SizeOverflow {
-                field: spec.name.clone(),
-            })?;
-            fields.push(FieldLayout {
-                name: spec.name.clone(),
-                offset,
-                size: spec.size,
-                align: spec.align,
-                is_padding: false,
-            });
-            offset = next;
+            offset = aligned.checked_add(spec.size).ok_or_else(|| overflow(&spec.name))?;
+            fields.push(field(spec.name.clone(), aligned, spec.size, spec.align, false));
         }
 
-        let total_size = align_up(offset, max_align).ok_or_else(|| SchemaError::SizeOverflow {
-            field: "<trailing_padding>".to_owned(),
-        })?;
+        let total_size = align_up(offset, max_align, "<trailing_padding>")?;
         if total_size > offset {
-            let pad_size = total_size - offset;
-            fields.push(FieldLayout {
-                name: format!("_pad{pad_idx}"),
-                offset,
-                size: pad_size,
-                align: 1,
-                is_padding: true,
-            });
+            fields.push(field(format!("_pad{pad_idx}"), offset, total_size - offset, 1, true));
         }
 
         Ok(Self {
@@ -184,14 +152,9 @@ impl StructLayoutSchema {
     /// Returns `true` if every byte in `0..self.size` is covered by either a logical field
     /// or an explicit `_padN` field with no gaps or overlaps.
     pub fn has_zero_implicit_padding(&self) -> bool {
-        let mut cursor = 0usize;
-        for f in &self.fields {
-            if f.offset != cursor {
-                return false;
-            }
-            cursor += f.size;
-        }
-        cursor == self.size
+        let end =
+            self.fields.iter().try_fold(0usize, |cur, f| (f.offset == cur).then_some(cur + f.size));
+        end == Some(self.size)
     }
 
     /// Allocates a zeroed byte buffer matching `self.size`.
@@ -201,12 +164,7 @@ impl StructLayoutSchema {
 
     /// Zeroes all explicit `_padN` regions in `buf` so the buffer is safe for `NoUninit` transfer.
     pub fn zero_padding_bytes(&self, buf: &mut [u8]) -> Result<(), SchemaError> {
-        if buf.len() != self.size {
-            return Err(SchemaError::BufferSizeMismatch {
-                expected: self.size,
-                actual: buf.len(),
-            });
-        }
+        self.check_len(buf.len())?;
         for pad in self.padding_fields() {
             buf[pad.offset..pad.offset + pad.size].fill(0);
         }
@@ -215,12 +173,7 @@ impl StructLayoutSchema {
 
     /// Verifies that `buf` has exact length `self.size` and that all `_padN` bytes are zero.
     pub fn validate_zeroed_padding(&self, buf: &[u8]) -> Result<(), SchemaError> {
-        if buf.len() != self.size {
-            return Err(SchemaError::BufferSizeMismatch {
-                expected: self.size,
-                actual: buf.len(),
-            });
-        }
+        self.check_len(buf.len())?;
         for pad in self.padding_fields() {
             if buf[pad.offset..pad.offset + pad.size].iter().any(|&b| b != 0) {
                 return Err(SchemaError::NonZeroPadding {
@@ -237,13 +190,31 @@ impl StructLayoutSchema {
     pub fn matches_pod_type<T: Pod + Zeroable>(&self) -> bool {
         core::mem::size_of::<T>() == self.size && core::mem::align_of::<T>() == self.align
     }
+
+    fn check_len(&self, actual: usize) -> Result<(), SchemaError> {
+        (actual == self.size).then_some(()).ok_or(SchemaError::BufferSizeMismatch {
+            expected: self.size,
+            actual,
+        })
+    }
 }
 
-fn align_up(offset: usize, align: usize) -> Option<usize> {
-    let rem = offset % align;
-    if rem == 0 {
-        Some(offset)
-    } else {
-        offset.checked_add(align - rem)
+fn overflow(field: &str) -> SchemaError {
+    SchemaError::SizeOverflow {
+        field: field.to_owned(),
     }
+}
+
+fn field(name: String, offset: usize, size: usize, align: usize, is_padding: bool) -> FieldLayout {
+    FieldLayout {
+        name,
+        offset,
+        size,
+        align,
+        is_padding,
+    }
+}
+
+fn align_up(offset: usize, align: usize, field: &str) -> Result<usize, SchemaError> {
+    offset.checked_add((align - offset % align) % align).ok_or_else(|| overflow(field))
 }

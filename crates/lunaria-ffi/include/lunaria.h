@@ -99,24 +99,15 @@ size_t lunaria_arena_capacity(const LunariaArena *arena);
 /* Allocates a zero-initialized slice of `count` elements in `arena`.
  * Returns NULL on invalid arguments, overflow, or out-of-memory.
  */
-uint8_t *lunaria_alloc_slice(
-    LunariaArena *arena,
-    size_t elem_size,
-    size_t elem_align,
-    size_t count
-);
+uint8_t *lunaria_alloc_slice(LunariaArena *arena, size_t elem_size, size_t elem_align, size_t count);
 
 /* Computes UI layout for `node_count` nodes.
  * `parents[i] == -1` designates the root node.
  * Returns LUNARIA_OK (0) on success, or a negative error code on failure.
  */
 int32_t lunaria_compute_ui_layout(
-    const LunariaUiStyle *styles,
-    const int32_t *parents,
-    size_t node_count,
-    float viewport_width,
-    float viewport_height,
-    LunariaLayoutRect *out_rects
+    const LunariaUiStyle *styles, const int32_t *parents, size_t node_count,
+    float viewport_width, float viewport_height, LunariaLayoutRect *out_rects
 );
 
 #ifdef __cplusplus

@@ -111,22 +111,25 @@ impl Type {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tag_fmt = |f: &mut fmt::Formatter<'_>, kind: &str, id: TypeDefId| {
+            write!(f, "{kind}#{}:{}", id.module.0, id.index)
+        };
         match self {
-            Self::Unit => write!(f, "unit"),
-            Self::Bool => write!(f, "bool"),
-            Self::U8 => write!(f, "u8"),
-            Self::I32 => write!(f, "i32"),
-            Self::I64 => write!(f, "i64"),
-            Self::U64 => write!(f, "u64"),
-            Self::F32 => write!(f, "f32"),
-            Self::F64 => write!(f, "f64"),
-            Self::Str => write!(f, "str"),
-            Self::Rid => write!(f, "RID"),
-            Self::Struct(id) => write!(f, "struct#{}:{}", id.module.0, id.index),
-            Self::RefStruct(id) => write!(f, "ref struct#{}:{}", id.module.0, id.index),
-            Self::ArenaStruct(id) => write!(f, "arena struct#{}:{}", id.module.0, id.index),
-            Self::Enum(id) => write!(f, "enum#{}:{}", id.module.0, id.index),
-            Self::Interface(id) => write!(f, "interface#{}:{}", id.module.0, id.index),
+            Self::Unit => f.write_str("unit"),
+            Self::Bool => f.write_str("bool"),
+            Self::U8 => f.write_str("u8"),
+            Self::I32 => f.write_str("i32"),
+            Self::I64 => f.write_str("i64"),
+            Self::U64 => f.write_str("u64"),
+            Self::F32 => f.write_str("f32"),
+            Self::F64 => f.write_str("f64"),
+            Self::Str => f.write_str("str"),
+            Self::Rid => f.write_str("RID"),
+            Self::Struct(id) => tag_fmt(f, "struct", *id),
+            Self::RefStruct(id) => tag_fmt(f, "ref struct", *id),
+            Self::ArenaStruct(id) => tag_fmt(f, "arena struct", *id),
+            Self::Enum(id) => tag_fmt(f, "enum", *id),
+            Self::Interface(id) => tag_fmt(f, "interface", *id),
             Self::Optional(inner) => write!(f, "?{inner}"),
             Self::Result(inner) => write!(f, "!{inner}"),
             Self::Weak(inner) => write!(f, "weak ?{inner}"),
@@ -137,19 +140,13 @@ impl fmt::Display for Type {
                 params,
                 ret,
             } => {
-                write!(f, "fn(")?;
-                for (i, p) in params.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{p}")?;
-                }
-                write!(f, ") -> {ret}")
+                let ps: Vec<String> = params.iter().map(ToString::to_string).collect();
+                write!(f, "fn({}) -> {ret}", ps.join(", "))
             }
             Self::Module(id) => write!(f, "module#{}", id.0),
-            Self::BuiltinNamed(name) => write!(f, "{name}"),
-            Self::Error => write!(f, "<error>"),
-            Self::Unknown => write!(f, "<unknown>"),
+            Self::BuiltinNamed(name) => f.write_str(name),
+            Self::Error => f.write_str("<error>"),
+            Self::Unknown => f.write_str("<unknown>"),
         }
     }
 }

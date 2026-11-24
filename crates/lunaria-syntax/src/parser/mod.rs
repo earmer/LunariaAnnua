@@ -10,6 +10,74 @@ use crate::lexer::Lexer;
 use crate::span::{Interner, Span, Symbol};
 use crate::token::{Token, TokenKind};
 
+const DIAG_MSGS: &[(&str, &str)] = &[
+    ("E1001", "expected `fn`, `struct`, `ref struct`, `enum`, or `interface` after modifiers"),
+    ("E1002", "expected capability name after `@`"),
+    ("E1003", "expected module path after `import`"),
+    ("E1004", "expected identifier after `.` in import path"),
+    ("E1005", "expected alias identifier after `as`"),
+    ("E1006", "expected function or receiver name"),
+    ("E1007", "expected `:` or `end`-delimited function body"),
+    ("E1008", "expected `(` for parameter list"),
+    ("E1009", "expected parameter name"),
+    ("E1010", "expected `)`"),
+    ("E1011", "expected struct name"),
+    ("E1012", "struct declaration must be closed by `end`, not `{}`"),
+    ("E1013", "expected field name"),
+    ("E1014", "expected `:` after field name"),
+    ("E1015", "expected `end` to close struct declaration"),
+    ("E1016", "expected enum name"),
+    ("E1017", "enum declaration must be closed by `end`, not `{}`"),
+    ("E1018", "expected enum variant name"),
+    ("E1019", "expected `)` after enum variant payload"),
+    ("E1020", "expected `end` to close enum declaration"),
+    ("E1021", "expected `]` in dynamic array type `[..]T`"),
+    ("E1022", "expected `]` after map key type `[K]V`"),
+    ("E1023", "expected `(` in function type"),
+    ("E1024", "expected `)` in function type"),
+    ("E1025", "expected type segment after `.`"),
+    ("E1026", "expected type"),
+    ("E1027", "expected `end` to close block"),
+    ("E1028", "expected variable name"),
+    ("E1029", "expected `do` after `while` condition"),
+    ("E1030", "expected loop variable after `for`"),
+    ("E1031", "expected value binding after `,`"),
+    ("E1032", "expected `in` in `for` loop"),
+    ("E1033", "expected `do` after `for` iterator"),
+    ("E1034", "expected error binding name after `|`"),
+    ("E1035", "expected `|` after error binding"),
+    ("E1036", "expected field or method name after `.`"),
+    ("E1037", "expected `]` after index expression"),
+    ("E1038", "expected `)` after call arguments"),
+    ("E1039", "expected field name in struct literal"),
+    ("E1040", "expected `}` after struct literal"),
+    ("E1041", "expected `=` between map key and value"),
+    ("E1042", "expected `}` after map literal"),
+    ("E1043", "expected `)` after expression"),
+    ("E1044", "expected `]` after array literal"),
+    ("E1045", "expected expression"),
+    ("E1046", "expected capture identifier in `|ident|`"),
+    ("E1048", "expected `then` after `if` condition"),
+    ("E1049", "expected `end` to close `if`"),
+    ("E1050", "expected `case` in `end`-delimited `match`"),
+    ("E1051", "expected `=>` in `match` arm"),
+    ("E1052", "expected `end` to close `match`"),
+    ("E1053", "closure body must be closed by `end`, not `{}`"),
+    ("E1054", "expected closure parameter name"),
+    ("E1055", "expected `|` after closure parameters"),
+    ("E1056", "expected interface name"),
+    ("E1057", "interface declaration must be closed by `end`, not `{}`"),
+    ("E1058", "expected `fn` in interface declaration"),
+    ("E1059", "expected method name in interface"),
+    ("E1060", "expected `end` to close interface declaration"),
+    ("E1061", "expected `do` after `catch` (not `{}`)"),
+    ("E1062", "expected enum variant name after `.`"),
+];
+
+fn diag_msg(code: &str) -> &'static str {
+    DIAG_MSGS.iter().find(|&&(c, _)| c == code).map_or("syntax error", |&(_, m)| m)
+}
+
 /// Result of parsing a `.luna` source buffer.
 #[derive(Debug)]
 pub struct ParseResult {
@@ -35,13 +103,13 @@ impl<'a> Parser<'a> {
         let mut lexer = Lexer::new(source, interner);
         let mut diagnostics = Diagnostics::new();
         let curr = lexer.next_token(&mut diagnostics);
-        let estimated_nodes = (source.len() / 8).max(16);
+        let n = (source.len() / 8).max(16);
         Self {
             lexer,
             curr,
             peeked: None,
             prev_span: Span::default(),
-            arena: AstArena::with_capacity(estimated_nodes, estimated_nodes),
+            arena: AstArena::with_capacity(n, n),
             diagnostics,
         }
     }
@@ -51,32 +119,24 @@ impl<'a> Parser<'a> {
         let start = self.curr.span;
         let mut items = Vec::new();
         while self.curr.kind != TokenKind::Eof {
-            if self.curr.kind == TokenKind::Semi {
-                self.advance();
+            if self.eat(TokenKind::Semi) {
                 continue;
             }
             let before = self.curr.span;
-            let item = self.parse_top_level_item();
-            items.push(item);
-            // Guarantee forward progress on malformed tokens.
+            items.push(self.parse_top_level_item());
             if self.curr.span == before && self.curr.kind != TokenKind::Eof {
                 self.advance();
             }
         }
-        let range = self.arena.alloc_list(&items);
-        let span = start.merge(self.prev_span);
-        let root = self.arena.alloc(
+        let items = self.arena.alloc_list(&items);
+        let root = self.alloc_from(
+            start,
             AstNode::Module {
-                items: range,
+                items,
             },
-            span,
         );
         (root, self.arena, self.diagnostics)
     }
-
-    // -------------------------------------------------------------------------
-    // Token stream helpers
-    // -------------------------------------------------------------------------
 
     #[inline]
     pub(super) fn advance(&mut self) -> Token {
@@ -109,81 +169,90 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn expect(&mut self, kind: TokenKind, code: &str, msg: &str) -> bool {
-        if self.curr.kind == kind {
-            self.advance();
+    pub(super) fn error_code(&mut self, code: &str) {
+        self.diagnostics.error(self.lexer.source(), code, diag_msg(code), self.curr.span);
+    }
+
+    pub(super) fn expect(&mut self, kind: TokenKind, code: &str) -> bool {
+        if self.eat(kind) {
             true
         } else {
-            self.error_here(code, msg);
+            self.error_code(code);
             false
         }
     }
 
-    pub(super) fn expect_ident(&mut self, code: &str, msg: &str) -> Option<(Symbol, Span)> {
+    pub(super) fn expect_ident(&mut self, code: &str) -> Option<(Symbol, Span)> {
         if let TokenKind::Ident(sym) = self.curr.kind {
             let span = self.curr.span;
             self.advance();
             Some((sym, span))
         } else {
-            self.error_here(code, msg);
+            self.error_code(code);
             None
         }
     }
 
-    pub(super) fn error_here(&mut self, code: &str, msg: impl Into<String>) {
-        self.diagnostics.error(self.lexer.source(), code, msg, self.curr.span);
-    }
-
-    pub(super) fn alloc_error(&mut self, span: Span) -> AstId {
-        self.arena.alloc(AstNode::Error, span)
-    }
-
-    /// Skips tokens until a likely statement or item boundary for error recovery.
-    pub(super) fn synchronize(&mut self) {
-        while self.curr.kind != TokenKind::Eof {
-            match self.curr.kind {
-                TokenKind::Semi => {
-                    self.advance();
-                    return;
-                }
-                TokenKind::KwEnd
-                | TokenKind::KwElse
-                | TokenKind::KwElif
-                | TokenKind::KwCase
-                | TokenKind::KwFn
-                | TokenKind::KwStruct
-                | TokenKind::KwRef
-                | TokenKind::KwEnum
-                | TokenKind::KwInterface
-                | TokenKind::KwLet
-                | TokenKind::KwVar
-                | TokenKind::KwConst
-                | TokenKind::KwIf
-                | TokenKind::KwWhile
-                | TokenKind::KwFor
-                | TokenKind::KwReturn
-                | TokenKind::KwImport
-                | TokenKind::KwPub
-                | TokenKind::At => return,
-                _ => {
-                    self.advance();
-                }
-            }
+    pub(super) fn expect_ident_or_sync(
+        &mut self,
+        start: Span,
+        code: &str,
+    ) -> Result<Symbol, AstId> {
+        if let Some((sym, _)) = self.expect_ident(code) {
+            Ok(sym)
+        } else {
+            self.synchronize();
+            Err(self.arena.alloc(AstNode::Error, start.merge(self.prev_span)))
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Shared parsing helpers
-    // -------------------------------------------------------------------------
+    #[inline]
+    pub(super) fn alloc_from(&mut self, start: Span, node: AstNode) -> AstId {
+        self.arena.alloc(node, start.merge(self.prev_span))
+    }
 
-    /// Parses a comma-separated list of items terminated by `close` (or `Eof`),
-    /// then expects `close`. The caller has already consumed the opening delimiter.
-    /// Returning `None` from `parse_item` stops the loop early (e.g. on syntax error).
+    #[inline]
+    pub(super) fn alloc_merged(&mut self, start: Span, end_id: AstId, node: AstNode) -> AstId {
+        self.arena.alloc(node, start.merge(self.arena.span(end_id)))
+    }
+
+    pub(super) fn synchronize(&mut self) {
+        while self.curr.kind != TokenKind::Eof {
+            if self.eat(TokenKind::Semi) {
+                return;
+            }
+            if matches!(
+                self.curr.kind,
+                TokenKind::KwEnd
+                    | TokenKind::KwElse
+                    | TokenKind::KwElif
+                    | TokenKind::KwCase
+                    | TokenKind::KwFn
+                    | TokenKind::KwStruct
+                    | TokenKind::KwRef
+                    | TokenKind::KwEnum
+                    | TokenKind::KwInterface
+                    | TokenKind::KwLet
+                    | TokenKind::KwVar
+                    | TokenKind::KwConst
+                    | TokenKind::KwIf
+                    | TokenKind::KwWhile
+                    | TokenKind::KwFor
+                    | TokenKind::KwReturn
+                    | TokenKind::KwImport
+                    | TokenKind::KwPub
+                    | TokenKind::At
+            ) {
+                return;
+            }
+            self.advance();
+        }
+    }
+
     pub(super) fn parse_comma_list<F>(
         &mut self,
         close: TokenKind,
         close_code: &str,
-        close_msg: &str,
         mut parse_item: F,
     ) -> AstRange
     where
@@ -199,49 +268,56 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect(close, close_code, close_msg);
+        self.expect(close, close_code);
         self.arena.alloc_list(&items)
     }
 
-    /// Parses `.ident` segments following an already-parsed leading `(Symbol, Span)`.
-    pub(super) fn parse_ident_path_tail(
-        &mut self,
-        first: (Symbol, Span),
-        seg_code: &str,
-        seg_msg: &str,
-    ) -> AstRange {
+    pub(super) fn parse_end_block_items<F>(&mut self, mut parse_item: F) -> AstRange
+    where
+        F: FnMut(&mut Self) -> Option<AstId>,
+    {
+        let mut items = Vec::new();
+        while !matches!(self.curr.kind, TokenKind::KwEnd | TokenKind::RBrace | TokenKind::Eof) {
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            let Some(item) = parse_item(self) else {
+                self.synchronize();
+                break;
+            };
+            items.push(item);
+        }
+        self.arena.alloc_list(&items)
+    }
+
+    pub(super) fn parse_ident_path_tail(&mut self, first: (Symbol, Span), code: &str) -> AstRange {
         let mut segments = vec![self.arena.alloc(AstNode::Ident(first.0), first.1)];
         while self.eat(TokenKind::Dot) {
-            if let Some((seg, seg_span)) = self.expect_ident(seg_code, seg_msg) {
-                segments.push(self.arena.alloc(AstNode::Ident(seg), seg_span));
-            } else {
+            let Some((seg, seg_span)) = self.expect_ident(code) else {
                 break;
-            }
+            };
+            segments.push(self.arena.alloc(AstNode::Ident(seg), seg_span));
         }
         self.arena.alloc_list(&segments)
     }
 
-    /// Parses an optional `-> Type` return type annotation.
     pub(super) fn parse_opt_ret_type(&mut self) -> Option<AstId> {
         self.eat(TokenKind::Arrow).then(|| self.parse_type())
     }
 
-    /// Parses an optional `: Type` type annotation.
     pub(super) fn parse_opt_type_ann(&mut self) -> Option<AstId> {
         self.eat(TokenKind::Colon).then(|| self.parse_type())
     }
 
-    /// Emits an error if the current token is `{` (on `end`-closed constructs).
-    pub(super) fn reject_lbrace(&mut self, code: &str, msg: &str, consume: bool) {
+    pub(super) fn reject_lbrace(&mut self, code: &str, consume: bool) {
         if self.curr.kind == TokenKind::LBrace {
-            self.error_here(code, msg);
+            self.error_code(code);
             if consume {
                 self.advance();
             }
         }
     }
 
-    /// Returns `Some(sym)` if the current tokens are `arena struct`.
     pub(super) fn is_arena_struct_start(&mut self) -> Option<Symbol> {
         if let TokenKind::Ident(sym) = self.curr.kind
             && self.lexer.interner().resolve(sym) == "arena"

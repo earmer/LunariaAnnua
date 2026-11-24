@@ -56,21 +56,18 @@ pub fn compile_source(name: &str, source: &str) -> Result<CompileOutput, Compile
 /// Compiles a `.luna` entry file and all its transitive `import` dependencies on disk.
 pub fn compile_file(entry_path: &Path) -> Result<CompileOutput, CompileError> {
     let mut diags = CompilerDiagnostics::new();
-    let graph = match ModuleResolver::resolve_file(entry_path, &mut diags) {
-        Ok(g) => g,
-        Err(msg) => {
-            diags.error(
-                entry_path.to_string_lossy(),
-                b"",
-                "E2000",
-                msg,
-                lunaria_syntax::Span::new(0, 0),
-            );
-            return Err(CompileError {
-                diagnostics: diags,
-            });
+    let graph = ModuleResolver::resolve_file(entry_path, &mut diags).map_err(|msg| {
+        diags.error(
+            entry_path.to_string_lossy(),
+            b"",
+            "E2000",
+            msg,
+            lunaria_syntax::Span::new(0, 0),
+        );
+        CompileError {
+            diagnostics: diags.clone(),
         }
-    };
+    })?;
     compile_graph(graph, diags)
 }
 
@@ -93,21 +90,18 @@ fn compile_graph(
 
     let arc_results = run_arc_for_program(&graph, &checked);
 
-    let module = match generate_module(&graph, &checked) {
-        Ok(m) => m,
-        Err(msg) => {
-            diags.error(
-                &graph.get(graph.entry).path,
-                b"",
-                "E4001",
-                msg,
-                lunaria_syntax::Span::new(0, 0),
-            );
-            return Err(CompileError {
-                diagnostics: diags,
-            });
+    let module = generate_module(&graph, &checked).map_err(|msg| {
+        diags.error(
+            &graph.get(graph.entry).path,
+            b"",
+            "E4001",
+            msg,
+            lunaria_syntax::Span::new(0, 0),
+        );
+        CompileError {
+            diagnostics: diags.clone(),
         }
-    };
+    })?;
 
     let bytecode = module.encode();
     Ok(CompileOutput {

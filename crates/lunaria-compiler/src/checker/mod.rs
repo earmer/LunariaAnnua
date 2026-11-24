@@ -100,7 +100,7 @@ impl FnInfo {
 }
 
 /// Type-checked program metadata produced by [`check_program`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CheckedProgram {
     pub structs: Vec<StructInfo>,
     pub enums: Vec<EnumInfo>,
@@ -168,19 +168,7 @@ impl<'a> TypeChecker<'a> {
         Self {
             graph,
             diags,
-            program: CheckedProgram {
-                structs: Vec::new(),
-                enums: Vec::new(),
-                interfaces: Vec::new(),
-                functions: Vec::new(),
-                struct_map: HashMap::new(),
-                enum_map: HashMap::new(),
-                expr_types: HashMap::new(),
-                call_targets: HashMap::new(),
-                module_types: HashMap::new(),
-                module_fns: HashMap::new(),
-                methods: HashMap::new(),
-            },
+            program: CheckedProgram::default(),
             scopes: Vec::new(),
             current_module: graph.entry,
             current_fn: None,
@@ -190,6 +178,10 @@ impl<'a> TypeChecker<'a> {
 
     pub(super) fn module(&self, id: ModuleId) -> &'a LoadedModule {
         self.graph.get(id)
+    }
+
+    pub(super) fn sym(&self, id: ModuleId, s: lunaria_syntax::Symbol) -> String {
+        self.module(id).interner.resolve(s).to_string()
     }
 
     pub(super) fn err(&mut self, module: ModuleId, code: &str, msg: impl Into<String>, span: Span) {
@@ -239,12 +231,11 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(super) fn push_scope(&mut self) {
+    pub(super) fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(HashMap::new());
-    }
-
-    pub(super) fn pop_scope(&mut self) {
+        let r = f(self);
         self.scopes.pop();
+        r
     }
 
     pub(super) fn define_var(&mut self, name: String, ty: Type) {
@@ -254,12 +245,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(super) fn lookup_var(&self, name: &str) -> Option<Type> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(ty) = scope.get(name) {
-                return Some(ty.clone());
-            }
-        }
-        None
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
     pub(super) fn lookup_struct_field_type(&self, ty: &Type, field_name: &str) -> Option<Type> {
@@ -273,23 +259,13 @@ impl<'a> TypeChecker<'a> {
 }
 
 pub(super) fn types_compatible(expected: &Type, found: &Type) -> bool {
-    if expected == found
+    expected == found
         || matches!(expected, Type::Unknown | Type::Error)
         || matches!(found, Type::Unknown | Type::Error)
-    {
-        return true;
-    }
-    if expected.is_int() && found.is_int() {
-        return true;
-    }
-    if expected.is_float() && found.is_float() {
-        return true;
-    }
-    if let Type::Optional(inner) = expected {
-        return types_compatible(inner, found);
-    }
-    if let Type::Result(inner) = expected {
-        return types_compatible(inner, found);
-    }
-    false
+        || (expected.is_int() && found.is_int())
+        || (expected.is_float() && found.is_float())
+        || match expected {
+            Type::Optional(inner) | Type::Result(inner) => types_compatible(inner, found),
+            _ => false,
+        }
 }

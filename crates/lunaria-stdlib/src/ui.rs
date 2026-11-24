@@ -12,13 +12,9 @@ use serde::{Deserialize, Serialize};
 /// Semantic zoom level-of-detail (LOD) buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LodLevel {
-    /// Micro halo anchor (furthest zoom out).
     Anchor,
-    /// Compact capsule card.
     Capsule,
-    /// Interactive gravity cluster.
     Cluster,
-    /// Full multi-column bento workbench (closest zoom in).
     Workbench,
 }
 
@@ -65,9 +61,7 @@ pub enum DrawerEdge {
 /// Overlay presentation mode for [`Portal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortalMode {
-    /// In-place depth-of-field cloud popup.
     CloudPopup,
-    /// Viewport-edge snapped drawer.
     EdgeDrawer {
         edge: DrawerEdge,
     },
@@ -103,6 +97,14 @@ pub struct SlotNode {
     pub children: Vec<SlotNode>,
 }
 
+macro_rules! style_setters {
+    (pair: $($pfn:ident => $pfield:ident),* ; quad: $($qfn:ident => $qfield:ident),* ; enum: $($efn:ident => $efield:ident : $ety:ty),* $(,)?) => {
+        $(pub fn $pfn(mut self, a: f32, b: f32) -> Self { self.style.$pfield = [a, b]; self })*
+        $(pub fn $qfn(mut self, all: f32) -> Self { self.style.$qfield = [all; 4]; self })*
+        $(pub fn $efn(mut self, val: $ety) -> Self { self.style.$efield = val as u8; self })*
+    };
+}
+
 impl SlotNode {
     pub fn new(kind: SlotKind) -> Self {
         Self {
@@ -113,75 +115,68 @@ impl SlotNode {
         }
     }
 
-    pub fn row() -> Self {
-        let mut node = Self::new(SlotKind::Row);
+    fn flex(kind: SlotKind, init: impl FnOnce(&mut LunariaUiStyle)) -> Self {
+        let mut node = Self::new(kind);
         node.style.display = DisplayMode::Flex as u8;
-        node.style.flex_dir = FlexDirection::Row as u8;
+        init(&mut node.style);
         node
     }
 
+    pub fn row() -> Self {
+        Self::flex(SlotKind::Row, |s| s.flex_dir = FlexDirection::Row as u8)
+    }
     pub fn column() -> Self {
-        let mut node = Self::new(SlotKind::Column);
-        node.style.display = DisplayMode::Flex as u8;
-        node.style.flex_dir = FlexDirection::Column as u8;
-        node
+        Self::flex(SlotKind::Column, |s| s.flex_dir = FlexDirection::Column as u8)
     }
 
     pub fn bento_grid(columns: u32, snap: bool) -> Self {
-        let mut node = Self::new(SlotKind::BentoGrid {
-            columns: columns.max(1),
-            snap,
-        });
-        node.style.display = DisplayMode::Flex as u8;
-        node.style.flex_dir = FlexDirection::Row as u8;
-        node.style.flex_wrap = FlexWrap::Wrap as u8;
-        node
+        Self::flex(
+            SlotKind::BentoGrid {
+                columns: columns.max(1),
+                snap,
+            },
+            |s| {
+                s.flex_dir = FlexDirection::Row as u8;
+                s.flex_wrap = FlexWrap::Wrap as u8;
+            },
+        )
     }
 
     pub fn gravity_cluster(attraction: f32, repulsion: f32) -> Self {
-        let mut node = Self::new(SlotKind::GravityCluster {
-            attraction,
-            repulsion,
-        });
-        node.style.display = DisplayMode::Flex as u8;
-        node.style.position = PositionMode::Relative as u8;
-        node
+        Self::flex(
+            SlotKind::GravityCluster {
+                attraction,
+                repulsion,
+            },
+            |s| {
+                s.position = PositionMode::Relative as u8;
+            },
+        )
     }
 
     pub fn portal(mode: PortalMode) -> Self {
-        let mut node = Self::new(SlotKind::Portal {
-            mode,
-        });
-        node.style.display = DisplayMode::Flex as u8;
-        node.style.position = PositionMode::Absolute as u8;
-        node
+        Self::flex(
+            SlotKind::Portal {
+                mode,
+            },
+            |s| s.position = PositionMode::Absolute as u8,
+        )
     }
 
     pub fn text(content: impl Into<String>) -> Self {
         Self::new(SlotKind::Text(content.into()))
     }
-
     pub fn image(rid: HandleKey) -> Self {
         Self::new(SlotKind::Image(rid))
     }
-
     pub fn custom(name: impl Into<String>) -> Self {
         Self::new(SlotKind::Custom(name.into()))
     }
 
-    pub fn size(mut self, width: f32, height: f32) -> Self {
-        self.style.size = [width, height];
-        self
-    }
-
-    pub fn min_size(mut self, width: f32, height: f32) -> Self {
-        self.style.min_size = [width, height];
-        self
-    }
-
-    pub fn padding(mut self, all: f32) -> Self {
-        self.style.padding = [all, all, all, all];
-        self
+    style_setters! {
+        pair: size => size, min_size => min_size, gap_xy => gap;
+        quad: padding => padding, margin => margin;
+        enum: align_items => align_items: AlignItems, justify_content => justify_content: JustifyContent, position => position: PositionMode
     }
 
     pub fn padding_xy(mut self, horizontal: f32, vertical: f32) -> Self {
@@ -189,46 +184,17 @@ impl SlotNode {
         self
     }
 
-    pub fn margin(mut self, all: f32) -> Self {
-        self.style.margin = [all, all, all, all];
-        self
+    pub fn gap(self, gap: f32) -> Self {
+        self.gap_xy(gap, gap)
     }
-
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.style.gap = [gap, gap];
-        self
-    }
-
-    pub fn gap_xy(mut self, width: f32, height: f32) -> Self {
-        self.style.gap = [width, height];
-        self
-    }
-
-    pub fn align_items(mut self, align: AlignItems) -> Self {
-        self.style.align_items = align as u8;
-        self
-    }
-
-    pub fn justify_content(mut self, justify: JustifyContent) -> Self {
-        self.style.justify_content = justify as u8;
-        self
-    }
-
-    pub fn position(mut self, pos: PositionMode) -> Self {
-        self.style.position = pos as u8;
-        self
-    }
-
     pub fn shader(mut self, shader_rid: HandleKey) -> Self {
         self.shader = Some(shader_rid);
         self
     }
-
     pub fn child(mut self, child: SlotNode) -> Self {
         self.children.push(child);
         self
     }
-
     pub fn children(mut self, iter: impl IntoIterator<Item = SlotNode>) -> Self {
         self.children.extend(iter);
         self
@@ -240,11 +206,8 @@ impl SlotNode {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Result<UiLayoutTree, LayoutError> {
-        let mut styles = Vec::new();
-        let mut parents = Vec::new();
-        let mut kinds = Vec::new();
+        let (mut styles, mut parents, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
         flatten_node(self, -1, &mut styles, &mut parents, &mut kinds);
-
         let rects = compute_ui_layout(&styles, &parents, viewport_width, viewport_height)?;
         let nodes = kinds
             .into_iter()
@@ -256,7 +219,6 @@ impl SlotNode {
                 rect: Rect::from(rect),
             })
             .collect();
-
         Ok(UiLayoutTree {
             nodes,
         })
@@ -294,60 +256,29 @@ pub struct UiLayoutTree {
 }
 
 impl UiLayoutTree {
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
-    pub fn root(&self) -> Option<&LaidOutNode> {
-        self.nodes.first()
+    impl_accessors! {
+        pub fn len(&self) -> usize { self.nodes.len() }
+        pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+        pub fn root(&self) -> Option<&LaidOutNode> { self.nodes.first() }
     }
 }
 
-/// Convenience builder for horizontal flex rows.
-pub struct Row;
-
-impl Row {
-    pub fn build() -> SlotNode {
-        SlotNode::row()
-    }
+macro_rules! ui_builder {
+    ($($doc:literal, $name:ident => $method:ident ($($arg:ident : $ty:ty),*));* $(;)?) => {
+        $(
+            #[doc = $doc]
+            pub struct $name;
+            impl $name {
+                pub fn build($($arg: $ty),*) -> SlotNode { SlotNode::$method($($arg),*) }
+            }
+        )*
+    };
 }
 
-/// Convenience builder for vertical flex columns.
-pub struct Column;
-
-impl Column {
-    pub fn build() -> SlotNode {
-        SlotNode::column()
-    }
-}
-
-/// Convenience builder for magnetic bento grids.
-pub struct BentoGrid;
-
-impl BentoGrid {
-    pub fn build(columns: u32, snap: bool) -> SlotNode {
-        SlotNode::bento_grid(columns, snap)
-    }
-}
-
-/// Convenience builder for unbounded gravity clusters.
-pub struct GravityCluster;
-
-impl GravityCluster {
-    pub fn build(attraction: f32, repulsion: f32) -> SlotNode {
-        SlotNode::gravity_cluster(attraction, repulsion)
-    }
-}
-
-/// Convenience builder for Z-axis overlay portals.
-pub struct Portal;
-
-impl Portal {
-    pub fn build(mode: PortalMode) -> SlotNode {
-        SlotNode::portal(mode)
-    }
+ui_builder! {
+    "Convenience builder for horizontal flex rows.", Row => row();
+    "Convenience builder for vertical flex columns.", Column => column();
+    "Convenience builder for magnetic bento grids.", BentoGrid => bento_grid(columns: u32, snap: bool);
+    "Convenience builder for unbounded gravity clusters.", GravityCluster => gravity_cluster(attraction: f32, repulsion: f32);
+    "Convenience builder for Z-axis overlay portals.", Portal => portal(mode: PortalMode);
 }

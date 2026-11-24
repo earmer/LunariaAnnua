@@ -45,23 +45,19 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                         if op == AssignOp::Assign {
                             self.emit_expr_into(value, dst)?;
                         } else {
-                            let mark = self.regs.reg_top();
-                            let rhs = self.regs.alloc_temp()?;
-                            self.emit_expr_into(value, rhs)?;
                             let is_float = self.local_types.get(name).is_some_and(Type::is_float);
-                            let opc = match (op, is_float) {
-                                (AssignOp::AddAssign, false) => Opcode::AddI64,
-                                (AssignOp::SubAssign, false) => Opcode::SubI64,
-                                (AssignOp::MulAssign, false) => Opcode::MulI64,
-                                (AssignOp::DivAssign, false) => Opcode::DivI64,
-                                (AssignOp::AddAssign, true) => Opcode::AddF64,
-                                (AssignOp::SubAssign, true) => Opcode::SubF64,
-                                (AssignOp::MulAssign, true) => Opcode::MulF64,
-                                (AssignOp::DivAssign, true) => Opcode::DivF64,
-                                _ => Opcode::AddI64,
-                            };
-                            self.emit(Instruction::abc(opc, dst, dst, rhs));
-                            self.regs.free_temps_to(mark);
+                            self.with_temps(|this| -> Result<(), String> {
+                                let rhs = this.regs.alloc_temp()?;
+                                this.emit_expr_into(value, rhs)?;
+                                let bin_op = match op {
+                                    AssignOp::SubAssign => BinOp::Sub,
+                                    AssignOp::MulAssign => BinOp::Mul,
+                                    AssignOp::DivAssign => BinOp::Div,
+                                    _ => BinOp::Add,
+                                };
+                                this.abc(super::bin_arith_opc(bin_op, is_float), dst, dst, rhs);
+                                Ok(())
+                            })?;
                         }
                     }
                 }
@@ -69,34 +65,27 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             AstNode::Return {
                 value,
             } => {
-                let mark = self.regs.reg_top();
                 let width = self.cg.slot_width(&self.ret_ty);
-                if let Some(vid) = value {
-                    let dst = self.regs.alloc_range(width.max(1))?;
-                    self.emit_expr_into(vid, dst)?;
-                    // For multi-slot return values, push slots 1..width in reverse onto ctx stack.
-                    for i in (1..width).rev() {
-                        self.emit(Instruction::abc(Opcode::CtxPush, dst + i, 0, 0));
+                self.with_temps(|this| -> Result<(), String> {
+                    if let Some(vid) = value {
+                        let dst = this.regs.alloc_range(width.max(1))?;
+                        this.emit_expr_into(vid, dst)?;
+                        for i in (1..width).rev() {
+                            this.abc(Opcode::CtxPush, dst + i, 0, 0);
+                        }
+                        this.abc(Opcode::Ret, dst, 0, 0);
+                    } else {
+                        this.ret_zero()?;
                     }
-                    self.emit(Instruction::abc(Opcode::Ret, dst, 0, 0));
-                } else {
-                    let z = self.regs.alloc_temp()?;
-                    self.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
-                    self.emit(Instruction::abc(Opcode::Ret, z, 0, 0));
-                }
-                self.regs.free_temps_to(mark);
+                    Ok(())
+                })?;
             }
             AstNode::While {
                 cond,
                 body,
             } => {
                 let head_pc = self.current_pc();
-                let mark = self.regs.reg_top();
-                let cond_reg = self.regs.alloc_temp()?;
-                self.emit_expr_into(cond, cond_reg)?;
-                let exit_jmp = self.emit(Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, 0));
-                self.regs.free_temps_to(mark);
-
+                let (cond_reg, exit_jmp) = self.emit_cond_jump(cond)?;
                 self.loops.push(LoopContext {
                     head_pc,
                     break_patches: Vec::new(),
@@ -110,7 +99,6 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 body,
                 ..
             } => {
-                // Support `for i in start..end do ... end` and `start..=end`.
                 if let AstNode::Binary {
                     op: op @ (BinOp::Range | BinOp::RangeInclusive),
                     lhs,
@@ -121,13 +109,12 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                     let bname = self.module.interner.resolve(binding).to_string();
                     let idx_reg = self.regs.alloc_local(bname.clone(), 1)?;
                     self.local_types.insert(bname, Type::I64);
-                    let end_reg = self.regs.alloc_temp()?;
-                    let step_reg = self.regs.alloc_temp()?;
-                    let cond_reg = self.regs.alloc_temp()?;
+                    let (end_reg, step_reg, cond_reg) =
+                        (self.regs.alloc_temp()?, self.regs.alloc_temp()?, self.regs.alloc_temp()?);
 
                     self.emit_expr_into(lhs, idx_reg)?;
                     self.emit_expr_into(rhs, end_reg)?;
-                    self.emit(Instruction::ad_signed(Opcode::LoadImm, step_reg, 1));
+                    self.imm(step_reg, 1);
 
                     let head_pc = self.current_pc();
                     let cmp_op = if op == BinOp::RangeInclusive {
@@ -135,7 +122,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                     } else {
                         Opcode::CmpLtI64
                     };
-                    self.emit(Instruction::abc(cmp_op, cond_reg, idx_reg, end_reg));
+                    self.abc(cmp_op, cond_reg, idx_reg, end_reg);
                     let exit_jmp = self.emit(Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, 0));
 
                     self.loops.push(LoopContext {
@@ -143,7 +130,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                         break_patches: Vec::new(),
                     });
                     self.emit_stmt(body)?;
-                    self.emit(Instruction::abc(Opcode::AddI64, idx_reg, idx_reg, step_reg));
+                    self.abc(Opcode::AddI64, idx_reg, idx_reg, step_reg);
                     self.finish_loop(head_pc, exit_jmp, cond_reg);
                     self.regs.free_local_regs(scope);
                 }
@@ -171,12 +158,11 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 ) {
                     self.emit_stmt(expr)?;
                 } else {
-                    let mark = self.regs.reg_top();
-                    let ty = self.expr_type(expr);
-                    let w = self.cg.slot_width(&ty).max(1);
-                    let tmp = self.regs.alloc_range(w)?;
-                    self.emit_expr_into(expr, tmp)?;
-                    self.regs.free_temps_to(mark);
+                    self.with_temps(|this| -> Result<(), String> {
+                        let ty = this.expr_type(expr);
+                        let tmp = this.regs.alloc_range(this.cg.slot_width(&ty).max(1))?;
+                        this.emit_expr_into(expr, tmp)
+                    })?;
                 }
             }
             AstNode::If {
@@ -185,72 +171,70 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 else_branch,
                 ..
             } => {
-                let mark = self.regs.reg_top();
-                let cond_reg = self.regs.alloc_temp()?;
-                self.emit_expr_into(cond, cond_reg)?;
-                let else_jmp = self.emit(Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, 0));
-                self.regs.free_temps_to(mark);
-
+                let (cond_reg, else_jmp) = self.emit_cond_jump(cond)?;
                 self.emit_stmt(then_branch)?;
                 if let Some(eb) = else_branch {
                     let end_jmp = self.emit(Instruction::e(Opcode::Jmp, 0));
-                    let else_pc = self.current_pc();
-                    self.patch_jump_ad(else_jmp, cond_reg, Opcode::JmpIfNot, else_pc);
+                    self.patch_jump_ad(else_jmp, cond_reg, self.current_pc());
                     self.emit_stmt(eb)?;
-                    let end_pc = self.current_pc();
-                    self.patch_jump_e(end_jmp, Opcode::Jmp, end_pc);
+                    self.patch_jump_e(end_jmp, self.current_pc());
                 } else {
-                    let end_pc = self.current_pc();
-                    self.patch_jump_ad(else_jmp, cond_reg, Opcode::JmpIfNot, end_pc);
+                    self.patch_jump_ad(else_jmp, cond_reg, self.current_pc());
                 }
             }
             AstNode::Match {
                 scrutinee,
                 arms,
-            } => {
-                let mark = self.regs.reg_top();
-                let scr_reg = self.regs.alloc_temp()?;
-                self.emit_expr_into(scrutinee, scr_reg)?;
-                let scr_ty = self.expr_type(scrutinee);
+            } => self.with_temps(|this| -> Result<(), String> {
+                let scr_reg = this.regs.alloc_temp()?;
+                this.emit_expr_into(scrutinee, scr_reg)?;
+                let scr_ty = this.expr_type(scrutinee);
                 let mut end_jumps = Vec::new();
-                for &aid in self.module.arena.slice(arms) {
+                for &aid in this.module.arena.slice(arms) {
                     if let AstNode::MatchArm {
                         pattern,
                         body,
                         ..
-                    } = *self.module.arena.get(aid)
+                    } = *this.module.arena.get(aid)
                     {
-                        if let Some(tag) = self.pattern_tag(pattern, &scr_ty) {
-                            let tag_reg = self.regs.alloc_temp()?;
-                            let eq_reg = self.regs.alloc_temp()?;
-                            self.emit(Instruction::ad_signed(Opcode::LoadImm, tag_reg, tag as i16));
-                            self.emit(Instruction::abc(Opcode::CmpEq, eq_reg, scr_reg, tag_reg));
-                            let next_jmp =
-                                self.emit(Instruction::ad_signed(Opcode::JmpIfNot, eq_reg, 0));
-                            self.emit_stmt(body)?;
-                            end_jumps.push(self.emit(Instruction::e(Opcode::Jmp, 0)));
-                            let next_pc = self.current_pc();
-                            self.patch_jump_ad(next_jmp, eq_reg, Opcode::JmpIfNot, next_pc);
+                        let next_jmp = if let Some(tag) = this.pattern_tag(pattern, &scr_ty) {
+                            let (tag_reg, eq_reg) =
+                                (this.regs.alloc_temp()?, this.regs.alloc_temp()?);
+                            this.imm(tag_reg, tag as i16);
+                            this.abc(Opcode::CmpEq, eq_reg, scr_reg, tag_reg);
+                            let j = this.emit(Instruction::ad_signed(Opcode::JmpIfNot, eq_reg, 0));
+                            Some((j, eq_reg))
                         } else {
-                            self.emit_stmt(body)?;
-                            end_jumps.push(self.emit(Instruction::e(Opcode::Jmp, 0)));
+                            None
+                        };
+                        this.emit_stmt(body)?;
+                        end_jumps.push(this.emit(Instruction::e(Opcode::Jmp, 0)));
+                        if let Some((j, eq_reg)) = next_jmp {
+                            this.patch_jump_ad(j, eq_reg, this.current_pc());
                         }
                     }
                 }
-                let end_pc = self.current_pc();
+                let end_pc = this.current_pc();
                 for ej in end_jumps {
-                    self.patch_jump_e(ej, Opcode::Jmp, end_pc);
+                    this.patch_jump_e(ej, end_pc);
                 }
-                self.regs.free_temps_to(mark);
-            }
-            _ => {
-                let mark = self.regs.reg_top();
-                let tmp = self.regs.alloc_temp()?;
-                self.emit_expr_into(stmt_id, tmp)?;
-                self.regs.free_temps_to(mark);
-            }
+                Ok(())
+            })?,
+            _ => self.with_temps(|this| -> Result<(), String> {
+                let tmp = this.regs.alloc_temp()?;
+                this.emit_expr_into(stmt_id, tmp)
+            })?,
         }
         Ok(())
+    }
+
+    fn emit_cond_jump(&mut self, cond: AstId) -> Result<(u8, usize), String> {
+        self.with_temps(|this| {
+            let c = this.regs.alloc_temp()?;
+            this.emit_expr_into(cond, c)?;
+            let jmp = this.emit(Instruction::ad_signed(Opcode::JmpIfNot, c, 0));
+            Ok((c, jmp))
+        })
     }
 
     fn pattern_tag(&self, pat_id: AstId, scr_ty: &Type) -> Option<u32> {

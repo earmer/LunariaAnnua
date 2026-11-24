@@ -116,16 +116,49 @@ unsafe extern "C" {
 /// # Safety
 /// `ctx` must be null or point to a valid `VmContext` whose `arc_heap` is uniquely accessible.
 unsafe fn arc_heap_mut<'a>(ctx: *mut VmContext) -> Option<&'a mut ArcHeap> {
-    if ctx.is_null() {
-        return None;
+    // SAFETY: `ctx` is null or points to a valid active `VmContext`.
+    let ctx_ref = unsafe { ctx.as_ref()? };
+    // SAFETY: `arc_heap` is null or uniquely accessed while the VM is running.
+    unsafe { ctx_ref.arc_heap.cast::<ArcHeap>().as_mut() }
+}
+
+/// Validates `ctx` and `out`, runs `f`, and writes the result into `*out`.
+///
+/// # Safety
+/// `ctx` must be null or a valid `VmContext`, and `out` must be null or writable.
+unsafe fn with_ctx_out(
+    ctx: *mut VmContext,
+    out: *mut u64,
+    f: impl FnOnce(&mut VmContext) -> Result<u64, u32>,
+) -> u32 {
+    // SAFETY: caller guarantees `ctx` is null or valid, and `out` is null or writable.
+    let (Some(c), Some(slot)) = (unsafe { ctx.as_mut() }, unsafe { out.as_mut() }) else {
+        return STATUS_TRAP_OOB;
+    };
+    match f(c) {
+        Ok(val) => {
+            *slot = val;
+            STATUS_OK
+        }
+        Err(code) => code,
     }
-    // SAFETY: `ctx` was checked non-null and is owned by the active VM invocation.
-    let heap_ptr = unsafe { (*ctx).arc_heap }.cast::<ArcHeap>();
-    if heap_ptr.is_null() {
-        return None;
+}
+
+/// Runs `f` on a non-zero `obj_ptr` if `ctx` has a valid `ArcHeap`.
+///
+/// # Safety
+/// `ctx` must be null or a valid `VmContext` pointer.
+unsafe fn with_arc_obj(
+    ctx: *mut VmContext,
+    obj_ptr: u64,
+    f: impl FnOnce(&mut ArcHeap, *mut ArcObject),
+) {
+    // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
+    if obj_ptr != 0
+        && let Some(heap) = (unsafe { arc_heap_mut(ctx) })
+    {
+        f(heap, obj_ptr as usize as *mut ArcObject);
     }
-    // SAFETY: `heap_ptr` is non-null and uniquely accessed while the VM is running.
-    Some(unsafe { &mut *heap_ptr })
 }
 
 /// Allocates a zeroed ARC object of `size` bytes on `ctx->arc_heap`.
@@ -138,22 +171,15 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
     size: u64,
     out_ptr: *mut u64,
 ) -> u32 {
-    if ctx.is_null() || out_ptr.is_null() {
-        return STATUS_TRAP_OOB;
-    }
-    // SAFETY: `ctx` is a valid active `VmContext` pointer.
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
-        return STATUS_TRAP_OOM;
-    };
-    let Ok(byte_len) = usize::try_from(size) else {
-        return STATUS_TRAP_OOM;
-    };
-    let obj = heap.alloc_zeroed(byte_len);
-    // SAFETY: `out_ptr` was checked non-null and points to a valid `u64` slot.
+    // SAFETY: caller upholds `ctx` and `out_ptr` validity.
     unsafe {
-        *out_ptr = obj as usize as u64;
+        with_ctx_out(ctx, out_ptr, |c| {
+            // SAFETY: `c.arc_heap` is uniquely accessed while the VM is running.
+            let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
+            let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
+            Ok(heap.alloc_zeroed(byte_len) as usize as u64)
+        })
     }
-    STATUS_OK
 }
 
 /// Increments the non-atomic `u32` refcount of an ARC object.
@@ -162,13 +188,8 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
 /// `ctx` must be a valid `VmContext` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_rt_rc_inc(ctx: *mut VmContext, obj_ptr: u64) {
-    if obj_ptr == 0 {
-        return;
-    }
     // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    if let Some(heap) = unsafe { arc_heap_mut(ctx) } {
-        heap.rc_inc(obj_ptr as usize as *mut ArcObject);
-    }
+    unsafe { with_arc_obj(ctx, obj_ptr, ArcHeap::rc_inc) };
 }
 
 /// Decrements the non-atomic `u32` refcount of an ARC object, freeing it if `rc == 0`.
@@ -177,13 +198,8 @@ pub unsafe extern "C" fn lunaria_rt_rc_inc(ctx: *mut VmContext, obj_ptr: u64) {
 /// `ctx` must be a valid `VmContext` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_rt_rc_dec(ctx: *mut VmContext, obj_ptr: u64) {
-    if obj_ptr == 0 {
-        return;
-    }
     // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    if let Some(heap) = unsafe { arc_heap_mut(ctx) } {
-        heap.rc_dec(obj_ptr as usize as *mut ArcObject);
-    }
+    unsafe { with_arc_obj(ctx, obj_ptr, ArcHeap::rc_dec) };
 }
 
 /// Creates a `SlotMap` weak reference (`HandleKey`) for a live ARC object.
@@ -196,19 +212,14 @@ pub unsafe extern "C" fn lunaria_rt_weak_new(
     obj_ptr: u64,
     out_key: *mut u64,
 ) -> u32 {
-    if ctx.is_null() || out_key.is_null() {
-        return STATUS_TRAP_OOB;
-    }
-    // SAFETY: `ctx` is a valid active `VmContext` pointer.
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
-        return STATUS_TRAP_OOM;
-    };
-    let key_raw = heap.make_weak(obj_ptr as usize as *mut ArcObject).map_or(0, |k| k.raw());
-    // SAFETY: `out_key` was checked non-null and points to a valid `u64` slot.
+    // SAFETY: caller upholds `ctx` and `out_key` validity.
     unsafe {
-        *out_key = key_raw;
+        with_ctx_out(ctx, out_key, |c| {
+            // SAFETY: `c.arc_heap` is uniquely accessed while the VM is running.
+            let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
+            Ok(heap.make_weak(obj_ptr as usize as *mut ArcObject).map_or(0, |k| k.raw()))
+        })
     }
-    STATUS_OK
 }
 
 /// Upgrades a `SlotMap` weak handle; returns the strong pointer (with `rc += 1`) or `0` if dead.
@@ -238,32 +249,19 @@ pub unsafe extern "C" fn lunaria_rt_arena_alloc(
     align_shift: u64,
     out_ptr: *mut u64,
 ) -> u32 {
-    if ctx.is_null() || out_ptr.is_null() {
-        return STATUS_TRAP_OOB;
-    }
-    // SAFETY: `ctx` was checked non-null and is owned by the active VM invocation.
-    let arena_ptr = unsafe { (*ctx).frame_arena }.cast::<FrameArena>();
-    if arena_ptr.is_null() {
-        return STATUS_TRAP_OOM;
-    }
-    let Ok(byte_len) = usize::try_from(size) else {
-        return STATUS_TRAP_OOM;
-    };
-    let shift = u32::try_from(align_shift).unwrap_or(64);
-    let Some(align) = 1_usize.checked_shl(shift) else {
-        return STATUS_TRAP_OOB;
-    };
-    let Ok(layout) = Layout::from_size_align(byte_len, align) else {
-        return STATUS_TRAP_OOB;
-    };
-    // SAFETY: `arena_ptr` is non-null and valid for the duration of the VM invocation.
-    let arena = unsafe { &*arena_ptr };
-    let Some(ptr) = arena.alloc_layout(layout) else {
-        return STATUS_TRAP_OOM;
-    };
-    // SAFETY: `out_ptr` was checked non-null and points to a valid `u64` slot.
+    // SAFETY: caller upholds `ctx` and `out_ptr` validity.
     unsafe {
-        *out_ptr = ptr.as_ptr() as usize as u64;
+        with_ctx_out(ctx, out_ptr, |c| {
+            // SAFETY: `c.frame_arena` is valid for the duration of the VM invocation.
+            let arena = c.frame_arena.cast::<FrameArena>().as_ref().ok_or(STATUS_TRAP_OOM)?;
+            let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
+            let align = u32::try_from(align_shift)
+                .ok()
+                .and_then(|s| 1_usize.checked_shl(s))
+                .ok_or(STATUS_TRAP_OOB)?;
+            let layout = Layout::from_size_align(byte_len, align).map_err(|_| STATUS_TRAP_OOB)?;
+            let ptr = arena.alloc_layout(layout).ok_or(STATUS_TRAP_OOM)?;
+            Ok(ptr.as_ptr() as usize as u64)
+        })
     }
-    STATUS_OK
 }

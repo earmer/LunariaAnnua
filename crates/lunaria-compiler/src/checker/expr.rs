@@ -13,52 +13,36 @@ impl<'a> TypeChecker<'a> {
         let span = m.arena.span(expr_id);
 
         let ty = match node {
-            AstNode::IntLit(_) => {
-                if let Some(exp) = expected
-                    && exp.is_int()
-                {
-                    exp.clone()
-                } else {
-                    Type::I64
-                }
-            }
-            AstNode::FloatLit(_) => {
-                if let Some(exp) = expected
-                    && exp.is_float()
-                {
-                    exp.clone()
-                } else {
-                    Type::F64
-                }
-            }
+            AstNode::IntLit(_) => expected.filter(|e| e.is_int()).cloned().unwrap_or(Type::I64),
+            AstNode::FloatLit(_) => expected.filter(|e| e.is_float()).cloned().unwrap_or(Type::F64),
             AstNode::StrLit(_) => Type::Str,
             AstNode::BoolLit(_) => Type::Bool,
-            AstNode::NilLit => expected.cloned().unwrap_or(Type::Unknown),
-            AstNode::Ident(sym) => {
-                let name = m.interner.resolve(sym).to_string();
-                if let Some(vty) = self.lookup_var(&name) {
-                    vty
-                } else if let Some(&target_mod) = m.imports.get(&name) {
-                    Type::Module(target_mod)
-                } else if let Some(&fid) = self.program.module_fns.get(&(mod_id, name.clone())) {
-                    self.fn_signature_type(fid)
-                } else if let Some(ty) = self.program.module_types.get(&(mod_id, name)) {
-                    ty.clone()
-                } else {
-                    Type::Unknown
-                }
-            }
-            AstNode::EnumShorthand {
+            AstNode::NilLit
+            | AstNode::EnumShorthand {
                 ..
             } => expected.cloned().unwrap_or(Type::Unknown),
+            AstNode::Ident(sym) => {
+                let name = self.sym(mod_id, sym);
+                self.lookup_var(&name)
+                    .or_else(|| m.imports.get(&name).map(|&id| Type::Module(id)))
+                    .or_else(|| {
+                        self.program
+                            .module_fns
+                            .get(&(mod_id, name.clone()))
+                            .map(|&fid| self.fn_signature_type(fid))
+                    })
+                    .or_else(|| self.program.module_types.get(&(mod_id, name)).cloned())
+                    .unwrap_or(Type::Unknown)
+            }
             AstNode::Unary {
                 op,
                 operand,
             } => {
                 let oty = self.check_expr(operand, expected);
-                match op {
-                    UnaryOp::Not => Type::Bool,
-                    UnaryOp::Neg | UnaryOp::BitNot => oty,
+                if op == UnaryOp::Not {
+                    Type::Bool
+                } else {
+                    oty
                 }
             }
             AstNode::Binary {
@@ -82,17 +66,9 @@ impl<'a> TypeChecker<'a> {
                         Type::Optional(inner) => *inner,
                         _ => rty,
                     },
-                    _ => {
-                        if lty.is_float() || rty.is_float() {
-                            if lty == Type::F32 || rty == Type::F32 {
-                                Type::F32
-                            } else {
-                                Type::F64
-                            }
-                        } else {
-                            lty
-                        }
-                    }
+                    _ if lty == Type::F32 || rty == Type::F32 => Type::F32,
+                    _ if lty.is_float() || rty.is_float() => Type::F64,
+                    _ => lty,
                 }
             }
             AstNode::StructLit {
@@ -103,8 +79,7 @@ impl<'a> TypeChecker<'a> {
                 if matches!(sty, Type::RefStruct(_)) {
                     self.mark_current_alloc();
                 }
-                let field_ids: Vec<AstId> = m.arena.slice(fields).to_vec();
-                for fid in field_ids {
+                for fid in m.arena.slice(fields).to_vec() {
                     if let AstNode::StructLitField {
                         name: fname,
                         value,
@@ -120,9 +95,8 @@ impl<'a> TypeChecker<'a> {
             AstNode::ArrayLit {
                 elems,
             } => {
-                let elem_ids: Vec<AstId> = m.arena.slice(elems).to_vec();
                 let mut elem_ty = Type::Unknown;
-                for eid in elem_ids {
+                for eid in m.arena.slice(elems).to_vec() {
                     elem_ty = self.check_expr(eid, None);
                 }
                 match expected {
@@ -141,10 +115,8 @@ impl<'a> TypeChecker<'a> {
                 entries,
             } => {
                 self.mark_current_alloc();
-                let entry_ids: Vec<AstId> = m.arena.slice(entries).to_vec();
-                let mut kt = Type::Unknown;
-                let mut vt = Type::Unknown;
-                for eid in entry_ids {
+                let (mut kt, mut vt) = (Type::Unknown, Type::Unknown);
+                for eid in m.arena.slice(entries).to_vec() {
                     if let AstNode::MapEntry {
                         key,
                         value,
@@ -161,7 +133,7 @@ impl<'a> TypeChecker<'a> {
                 field,
             } => {
                 let obj_ty = self.check_expr(object, None);
-                let field_name = m.interner.resolve(field).to_string();
+                let field_name = self.sym(mod_id, field);
                 match obj_ty {
                     Type::Module(target_mod) => {
                         if let Some(&fid) =
@@ -171,12 +143,12 @@ impl<'a> TypeChecker<'a> {
                             let fn_ty = self.fn_signature_type(fid);
                             self.check_fn_visibility(mod_id, target_mod, is_pub, &field_name, span);
                             fn_ty
-                        } else if let Some(ty) =
-                            self.program.module_types.get(&(target_mod, field_name))
-                        {
-                            ty.clone()
                         } else {
-                            Type::Unknown
+                            self.program
+                                .module_types
+                                .get(&(target_mod, field_name))
+                                .cloned()
+                                .unwrap_or(Type::Unknown)
                         }
                     }
                     other => {
@@ -190,7 +162,7 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let obj_ty = self.check_expr(object, None);
                 let _ = self.check_expr(index, None);
-                let is_slice_range = matches!(
+                let is_slice = matches!(
                     self.module(mod_id).arena.get(index),
                     AstNode::FullRange
                         | AstNode::Binary {
@@ -198,17 +170,12 @@ impl<'a> TypeChecker<'a> {
                             ..
                         }
                 );
-                if is_slice_range {
-                    match obj_ty {
-                        Type::Slice(e) | Type::DynArray(e) => Type::Slice(e),
-                        other => other,
-                    }
-                } else {
-                    match obj_ty {
-                        Type::Slice(e) | Type::DynArray(e) => *e,
-                        Type::Map(_, v) => *v,
-                        _ => Type::Unknown,
-                    }
+                match (is_slice, obj_ty) {
+                    (true, Type::Slice(e) | Type::DynArray(e)) => Type::Slice(e),
+                    (true, other) => other,
+                    (false, Type::Slice(e) | Type::DynArray(e)) => *e,
+                    (false, Type::Map(_, v)) => *v,
+                    _ => Type::Unknown,
                 }
             }
             AstNode::Cast {
@@ -238,16 +205,17 @@ impl<'a> TypeChecker<'a> {
                 else_branch,
             } => {
                 let cty = self.check_expr(cond, None);
-                self.push_scope();
-                if let Some(cap_sym) = capture {
-                    let inner = match cty {
-                        Type::Optional(t) | Type::Weak(t) => *t,
-                        other => other,
-                    };
-                    self.define_var(m.interner.resolve(cap_sym).to_string(), inner);
-                }
-                self.check_stmt(then_branch);
-                self.pop_scope();
+                self.with_scope(|this| {
+                    if let Some(cap_sym) = capture {
+                        let inner = match cty {
+                            Type::Optional(t) | Type::Weak(t) => *t,
+                            other => other,
+                        };
+                        let cname = this.sym(mod_id, cap_sym);
+                        this.define_var(cname, inner);
+                    }
+                    this.check_stmt(then_branch);
+                });
                 if let Some(eb) = else_branch {
                     self.check_stmt(eb);
                 }
@@ -258,21 +226,20 @@ impl<'a> TypeChecker<'a> {
                 arms,
             } => {
                 let sty = self.check_expr(scrutinee, None);
-                let arm_ids: Vec<AstId> = m.arena.slice(arms).to_vec();
-                for aid in arm_ids {
+                for aid in m.arena.slice(arms).to_vec() {
                     if let AstNode::MatchArm {
                         pattern,
                         guard,
                         body,
                     } = *m.arena.get(aid)
                     {
-                        self.push_scope();
-                        self.bind_pattern(pattern, &sty);
-                        if let Some(g) = guard {
-                            let _ = self.check_expr(g, Some(&Type::Bool));
-                        }
-                        self.check_stmt(body);
-                        self.pop_scope();
+                        self.with_scope(|this| {
+                            this.bind_pattern(pattern, &sty);
+                            if let Some(g) = guard {
+                                let _ = this.check_expr(g, Some(&Type::Bool));
+                            }
+                            this.check_stmt(body);
+                        });
                     }
                 }
                 Type::Unit
@@ -282,58 +249,49 @@ impl<'a> TypeChecker<'a> {
                 ret_type,
                 body,
             } => {
-                self.push_scope();
-                let mut ptys = Vec::new();
-                for &pid in m.arena.slice(params) {
-                    if let AstNode::Param {
-                        name,
-                        ty,
-                        ..
-                    } = *m.arena.get(pid)
-                    {
-                        let pty = ty.map_or(Type::I64, |tid| self.resolve_type(mod_id, tid));
-                        self.define_var(m.interner.resolve(name).to_string(), pty.clone());
-                        ptys.push(pty);
+                let param_ids = m.arena.slice(params).to_vec();
+                self.with_scope(|this| {
+                    let mut ptys = Vec::new();
+                    for pid in param_ids {
+                        if let AstNode::Param {
+                            name,
+                            ty,
+                            ..
+                        } = *this.module(mod_id).arena.get(pid)
+                        {
+                            let pty = ty.map_or(Type::I64, |tid| this.resolve_type(mod_id, tid));
+                            let pname = this.sym(mod_id, name);
+                            this.define_var(pname, pty.clone());
+                            ptys.push(pty);
+                        }
                     }
-                }
-                let rty = ret_type.map_or(Type::Unknown, |tid| self.resolve_type(mod_id, tid));
-                let prev_ret = std::mem::replace(&mut self.current_ret, rty.clone());
-                self.check_stmt(body);
-                self.current_ret = prev_ret;
-                self.pop_scope();
-                Type::Fn {
-                    params: ptys,
-                    ret: Box::new(rty),
-                }
+                    let rty = ret_type.map_or(Type::Unknown, |tid| this.resolve_type(mod_id, tid));
+                    let prev_ret = std::mem::replace(&mut this.current_ret, rty.clone());
+                    this.check_stmt(body);
+                    this.current_ret = prev_ret;
+                    Type::Fn {
+                        params: ptys,
+                        ret: Box::new(rty),
+                    }
+                })
             }
             AstNode::Try {
                 expr,
-            } => {
-                let ety = self.check_expr(expr, None);
-                match ety {
-                    Type::Result(inner) => *inner,
-                    other => other,
-                }
-            }
+            } => unwrap_result(self.check_expr(expr, None)),
             AstNode::Catch {
                 expr,
                 binding,
                 handler,
             } => {
                 let ety = self.check_expr(expr, expected);
-                self.push_scope();
-                if let Some(bsym) = binding {
-                    self.define_var(
-                        m.interner.resolve(bsym).to_string(),
-                        Type::BuiltinNamed("Error".to_string()),
-                    );
-                }
-                self.check_stmt(handler);
-                self.pop_scope();
-                match ety {
-                    Type::Result(inner) => *inner,
-                    other => other,
-                }
+                self.with_scope(|this| {
+                    if let Some(bsym) = binding {
+                        let bname = this.sym(mod_id, bsym);
+                        this.define_var(bname, Type::BuiltinNamed("Error".to_string()));
+                    }
+                    this.check_stmt(handler);
+                });
+                unwrap_result(ety)
             }
             _ => Type::Unknown,
         };
@@ -358,48 +316,40 @@ impl<'a> TypeChecker<'a> {
             return ty;
         }
 
-        // Resolve direct function, module-qualified function, or receiver method call.
         let resolved_fn = self.resolve_callee(callee);
-        let ret_ty = if let Some(fid) = resolved_fn {
+        let (params, ret_ty) = if let Some(fid) = resolved_fn {
             self.program.call_targets.insert((mod_id, call_id), fid);
             self.record_call_edge(fid);
             let f = self.program.functions[fid.0].clone();
             self.check_fn_visibility(mod_id, f.module, f.is_pub, &f.name, span);
-            for (i, &aid) in arg_ids.iter().enumerate() {
-                if let AstNode::CallArg {
-                    name,
-                    value,
-                } = *m.arena.get(aid)
-                {
-                    let expected = if let Some(nsym) = name {
-                        let nstr = m.interner.resolve(nsym);
-                        f.params.iter().find(|p| p.name == nstr).map(|p| &p.ty)
-                    } else {
-                        f.params.get(i).map(|p| &p.ty)
-                    };
-                    let _ = self.check_expr(value, expected);
-                }
-            }
-            f.ret
+            (Some(f.params), f.ret)
         } else {
-            let cty = self.check_expr(callee, None);
-            for &aid in &arg_ids {
-                if let AstNode::CallArg {
-                    value,
-                    ..
-                } = *m.arena.get(aid)
-                {
-                    let _ = self.check_expr(value, None);
-                }
-            }
-            match cty {
+            let ret = match self.check_expr(callee, None) {
                 Type::Fn {
                     ret,
                     ..
                 } => *ret,
                 other => other,
-            }
+            };
+            (None, ret)
         };
+
+        for (i, &aid) in arg_ids.iter().enumerate() {
+            if let AstNode::CallArg {
+                name,
+                value,
+            } = *self.module(mod_id).arena.get(aid)
+            {
+                let expected = params.as_ref().and_then(|ps| {
+                    name.and_then(|nsym| {
+                        let nstr = self.module(mod_id).interner.resolve(nsym);
+                        ps.iter().find(|p| p.name == nstr).map(|p| &p.ty)
+                    })
+                    .or_else(|| ps.get(i).map(|p| &p.ty))
+                });
+                let _ = self.check_expr(value, expected);
+            }
+        }
 
         if let Some(tb) = trailing_block {
             self.check_stmt(tb);
@@ -414,50 +364,43 @@ impl<'a> TypeChecker<'a> {
             return None;
         };
         let name = m.interner.resolve(sym);
+        let arg_val = |aid| match *m.arena.get(aid) {
+            AstNode::CallArg {
+                value,
+                ..
+            } => Some(value),
+            _ => None,
+        };
         match name {
-            "arena_alloc" => {
-                for &aid in arg_ids {
-                    if let AstNode::CallArg {
-                        value,
-                        ..
-                    } = *m.arena.get(aid)
-                    {
-                        let vty = self.check_expr(value, None);
-                        if !vty.is_arena_pod() {
-                            self.err(
-                                mod_id,
-                                "E3103",
-                                format!(
-                                    "cannot allocate non-POD ARC-managed type `{vty}` in FrameArena"
-                                ),
-                                span,
-                            );
-                        }
-                        return Some(vty);
+            "arena_alloc" => Some(match arg_ids.first().copied().and_then(arg_val) {
+                Some(val) => {
+                    let vty = self.check_expr(val, None);
+                    if !vty.is_arena_pod() {
+                        self.err(
+                            mod_id,
+                            "E3103",
+                            format!(
+                                "cannot allocate non-POD ARC-managed type `{vty}` in FrameArena"
+                            ),
+                            span,
+                        );
                     }
+                    vty
                 }
-                Some(Type::Unit)
-            }
+                None => Type::Unit,
+            }),
             "weak" => {
-                if let Some(&aid) = arg_ids.first()
-                    && let AstNode::CallArg {
-                        value,
-                        ..
-                    } = *m.arena.get(aid)
-                {
-                    let vty = self.check_expr(value, None);
-                    return Some(Type::Weak(Box::new(vty)));
-                }
-                Some(Type::Weak(Box::new(Type::Unknown)))
+                let inner = arg_ids
+                    .first()
+                    .copied()
+                    .and_then(arg_val)
+                    .map_or(Type::Unknown, |v| self.check_expr(v, None));
+                Some(Type::Weak(Box::new(inner)))
             }
             "err" => {
                 for &aid in arg_ids {
-                    if let AstNode::CallArg {
-                        value,
-                        ..
-                    } = *m.arena.get(aid)
-                    {
-                        let _ = self.check_expr(value, Some(&Type::Str));
+                    if let Some(val) = arg_val(aid) {
+                        let _ = self.check_expr(val, Some(&Type::Str));
                     }
                 }
                 Some(self.current_ret.clone())
@@ -476,15 +419,14 @@ impl<'a> TypeChecker<'a> {
         let m = self.module(mod_id);
         match *m.arena.get(callee) {
             AstNode::Ident(sym) => {
-                let name = m.interner.resolve(sym).to_string();
-                self.program.module_fns.get(&(mod_id, name)).copied()
+                self.program.module_fns.get(&(mod_id, self.sym(mod_id, sym))).copied()
             }
             AstNode::FieldAccess {
                 object,
                 field,
             } => {
                 let obj_ty = self.check_expr(object, None);
-                let field_name = m.interner.resolve(field).to_string();
+                let field_name = self.sym(mod_id, field);
                 match obj_ty {
                     Type::Module(target_mod) => {
                         self.program.module_fns.get(&(target_mod, field_name)).copied()
@@ -494,5 +436,12 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         }
+    }
+}
+
+fn unwrap_result(ty: Type) -> Type {
+    match ty {
+        Type::Result(inner) => *inner,
+        other => other,
     }
 }

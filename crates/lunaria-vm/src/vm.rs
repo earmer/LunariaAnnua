@@ -236,21 +236,27 @@ impl Vm {
     }
 }
 
+/// Resolves a register slot pointer at `abs_slot` after bounds validation.
+///
+/// # Safety
+/// `ctx` must be null or a valid `VmContext` pointer passed into a [`HostFn`].
+unsafe fn host_reg_slot(ctx: *const VmContext, abs_slot: u32) -> Result<*mut u64, u32> {
+    // SAFETY: `ctx` is null or valid for the duration of the host call.
+    let c = unsafe { ctx.as_ref() }.ok_or(STATUS_TRAP_OOB)?;
+    if abs_slot >= c.regs_cap || c.regs_base.is_null() {
+        return Err(STATUS_TRAP_OOB);
+    }
+    // SAFETY: `abs_slot < c.regs_cap` and `c.regs_base` is valid.
+    Ok(unsafe { c.regs_base.add(abs_slot as usize) })
+}
+
 /// Helper for host functions to read a register at `abs_slot` safely.
 ///
 /// # Safety
 /// `ctx` must be a valid `VmContext` pointer passed into a [`HostFn`].
 pub unsafe fn host_read_reg(ctx: *const VmContext, abs_slot: u32) -> Result<u64, u32> {
-    if ctx.is_null() {
-        return Err(STATUS_TRAP_OOB);
-    }
-    // SAFETY: `ctx` is non-null and valid for the duration of the host call.
-    let c = unsafe { &*ctx };
-    if abs_slot >= c.regs_cap || c.regs_base.is_null() {
-        return Err(STATUS_TRAP_OOB);
-    }
-    // SAFETY: `abs_slot < c.regs_cap` and `c.regs_base` is valid.
-    Ok(unsafe { *c.regs_base.add(abs_slot as usize) })
+    // SAFETY: `host_reg_slot` validates `ctx` and bounds before returning the slot pointer.
+    Ok(unsafe { *host_reg_slot(ctx, abs_slot)? })
 }
 
 /// Helper for host functions to write a register at `abs_slot` safely.
@@ -258,17 +264,7 @@ pub unsafe fn host_read_reg(ctx: *const VmContext, abs_slot: u32) -> Result<u64,
 /// # Safety
 /// `ctx` must be a valid `VmContext` pointer passed into a [`HostFn`].
 pub unsafe fn host_write_reg(ctx: *mut VmContext, abs_slot: u32, value: u64) -> Result<(), u32> {
-    if ctx.is_null() {
-        return Err(STATUS_TRAP_OOB);
-    }
-    // SAFETY: `ctx` is non-null and valid for the duration of the host call.
-    let c = unsafe { &mut *ctx };
-    if abs_slot >= c.regs_cap || c.regs_base.is_null() {
-        return Err(STATUS_TRAP_OOB);
-    }
-    // SAFETY: `abs_slot < c.regs_cap` and `c.regs_base` is valid and writable.
-    unsafe {
-        *c.regs_base.add(abs_slot as usize) = value;
-    }
+    // SAFETY: `host_reg_slot` validates `ctx` and bounds before returning the writable slot pointer.
+    unsafe { *host_reg_slot(ctx, abs_slot)? = value };
     Ok(())
 }
