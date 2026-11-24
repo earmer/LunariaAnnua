@@ -70,6 +70,25 @@ static inline uint64_t arithmetic_shr(uint64_t value, uint64_t amount) {
     return ((value ^ sign) >> shift) ^ sign;
 }
 
+/* A slice holds the array handle plus packed u32 start and length. Resolve
+   the current buffer on every access so push can reallocate it. */
+static inline int array_view(VmContext *ctx, const uint64_t *reg, unsigned slice,
+                             ArrayBuffer *buffer, uint32_t *start, uint32_t *len) {
+    *start = 0;
+    if (reg[0] == 0) {
+        *buffer = (ArrayBuffer){0};
+    } else if (lunaria_rt_array_buffer(ctx, reg[0], buffer) != STATUS_OK) {
+        return 0;
+    }
+    *len = buffer->len;
+    if (slice) {
+        *start = (uint32_t)(reg[1] >> 32);
+        *len = (uint32_t)reg[1];
+        return *start <= buffer->len && *len <= buffer->len - *start;
+    }
+    return 1;
+}
+
 static inline int pc_in_bounds(const VmContext *ctx, int64_t target_idx) {
     return target_idx >= 0 && (uint64_t)target_idx < (uint64_t)ctx->code_len;
 }
@@ -180,6 +199,18 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_STORE_FIELD] = op_store_field,
     [OP_LOAD_ARENA_FIELD] = op_load_arena_field,
     [OP_STORE_ARENA_FIELD] = op_store_arena_field,
+    [OP_ARRAY_NEW] = op_array_new,
+    [OP_ARRAY_LOAD] = op_array_load,
+    [OP_ARRAY_STORE] = op_array_store,
+    [OP_ARRAY_LEN] = op_array_len,
+    [OP_ARRAY_SLICE] = op_array_slice,
+    [OP_ARRAY_PUSH] = op_array_push,
+    [OP_LOAD_STR] = op_load_str,
+    [OP_CMP_EQ_STR] = op_cmp_eq_str,
+    [OP_CMP_EQ_F64] = op_cmp_eq_f64,
+    [OP_CMP_LT_F64] = op_cmp_lt_f64,
+    [OP_CMP_LE_F64] = op_cmp_le_f64,
+    [OP_MAP_FIND] = op_map_find,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -222,7 +253,11 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_ADD_I64_IMM, &&L_OP_LOOP_IF_LT_I64, &&L_OP_LOOP_IF_LE_I64,
         &&L_OP_LOOP_IF_LT_I64_CONST, &&L_OP_MOV2,
         &&L_OP_REM_I64, &&L_OP_BIT_AND, &&L_OP_BIT_OR, &&L_OP_BIT_XOR, &&L_OP_SHL, &&L_OP_SHR,
-        &&L_OP_LOAD_FIELD, &&L_OP_STORE_FIELD, &&L_OP_LOAD_ARENA_FIELD, &&L_OP_STORE_ARENA_FIELD
+        &&L_OP_LOAD_FIELD, &&L_OP_STORE_FIELD, &&L_OP_LOAD_ARENA_FIELD, &&L_OP_STORE_ARENA_FIELD,
+        &&L_OP_ARRAY_NEW, &&L_OP_ARRAY_LOAD, &&L_OP_ARRAY_STORE,
+        &&L_OP_ARRAY_LEN, &&L_OP_ARRAY_SLICE, &&L_OP_ARRAY_PUSH,
+        &&L_OP_LOAD_STR, &&L_OP_CMP_EQ_STR, &&L_OP_CMP_EQ_F64,
+        &&L_OP_CMP_LT_F64, &&L_OP_CMP_LE_F64, &&L_OP_MAP_FIND
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

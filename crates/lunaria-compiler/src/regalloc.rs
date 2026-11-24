@@ -74,8 +74,12 @@ impl RegAllocator {
     /// Allocates a named local variable register (or `width` contiguous registers for structs).
     pub fn alloc_local(&mut self, name: impl Into<String>, width: u8) -> Result<u8, String> {
         let reg = self.alloc_range(width)?;
-        self.locals.push((name.into(), reg));
+        self.bind_local(name.into(), reg);
         Ok(reg)
+    }
+
+    pub(crate) fn bind_local(&mut self, name: String, reg: u8) {
+        self.locals.push((name, reg));
     }
 
     /// Looks up the base register of a named local variable (innermost binding wins).

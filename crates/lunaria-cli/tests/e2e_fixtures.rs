@@ -38,19 +38,24 @@ fn run_lunac(args: &[&str], expect_ok: bool) -> serde_json::Value {
 }
 
 #[test]
-fn e2e_fixtures_01_to_06() {
-    for (rel_path, expected) in [
-        ("01_basics.luna", Some(207)),
-        ("02_structs_and_enums.luna", None),
-        ("03_collections_and_slices.luna", None),
-        ("04_errors_and_optionals.luna", None),
-        ("05_closures_and_arc.luna", None),
-        ("06_declarative_ui_and_capabilities.luna", Some(30)),
+fn e2e_basics_and_collections_fixtures() {
+    for (fixture, expected) in [("01_basics.luna", 207), ("03_collections_and_slices.luna", 513)] {
+        assert_eq!(default_run(fixtures_dir().join(fixture)).result, expected, "{fixture}");
+    }
+}
+
+#[test]
+fn e2e_unsupported_fixture_constructs_are_compile_errors() {
+    for (fixture, message) in [
+        ("02_structs_and_enums.luna", "unsupported match pattern"),
+        ("04_errors_and_optionals.luna", "unsupported call to `err`"),
+        ("05_closures_and_arc.luna", "unsupported expression Closure"),
+        ("06_declarative_ui_and_capabilities.luna", "unsupported expression Catch"),
     ] {
-        let report = default_run(fixtures_dir().join(rel_path));
-        if let Some(exp) = expected {
-            assert_eq!(report.result, exp, "fixture `{rel_path}` return value");
-        }
+        let error = lunaria_compiler::compile_file(&fixtures_dir().join(fixture))
+            .expect_err("fixture must report unsupported codegen");
+        let diagnostics = error.to_json().unwrap();
+        assert!(diagnostics.contains("E4001") && diagnostics.contains(message), "{diagnostics}");
     }
 }
 

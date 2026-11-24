@@ -85,6 +85,18 @@ define_opcodes!(
     StoreField = 0x2F,
     LoadArenaField = 0x30,
     StoreArenaField = 0x31,
+    ArrayNew = 0x32,
+    ArrayLoad = 0x33,
+    ArrayStore = 0x34,
+    ArrayLen = 0x35,
+    ArraySlice = 0x36,
+    ArrayPush = 0x37,
+    LoadStr = 0x38,
+    CmpEqStr = 0x39,
+    CmpEqF64 = 0x3A,
+    CmpLtF64 = 0x3B,
+    CmpLeF64 = 0x3C,
+    MapFind = 0x3D,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

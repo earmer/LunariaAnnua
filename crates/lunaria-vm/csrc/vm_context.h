@@ -79,7 +79,19 @@ enum LunariaOpcode {
     OP_STORE_FIELD          = 0x2F,
     OP_LOAD_ARENA_FIELD     = 0x30,
     OP_STORE_ARENA_FIELD    = 0x31,
-    OP_COUNT                = 0x32
+    OP_ARRAY_NEW            = 0x32,
+    OP_ARRAY_LOAD           = 0x33,
+    OP_ARRAY_STORE          = 0x34,
+    OP_ARRAY_LEN            = 0x35,
+    OP_ARRAY_SLICE          = 0x36,
+    OP_ARRAY_PUSH           = 0x37,
+    OP_LOAD_STR             = 0x38,
+    OP_CMP_EQ_STR           = 0x39,
+    OP_CMP_EQ_F64           = 0x3A,
+    OP_CMP_LT_F64           = 0x3B,
+    OP_CMP_LE_F64           = 0x3C,
+    OP_MAP_FIND             = 0x3D,
+    OP_COUNT                = 0x3E
 };
 
 typedef struct VmContext VmContext;
@@ -160,6 +172,17 @@ uint32_t lunaria_vm_run(VmContext *ctx);
 uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint64_t *out_ptr);
 uint8_t *lunaria_rt_field(VmContext *ctx, uint64_t obj_ptr, uint8_t slot);
 uint8_t *lunaria_rt_arena_field(VmContext *ctx, uint64_t obj_ptr, uint8_t slot);
+typedef struct ArrayBuffer {
+    uint64_t *slots;
+    uint32_t len;
+    uint32_t width;
+} ArrayBuffer;
+
+uint32_t lunaria_rt_array_new(VmContext *ctx, uint8_t width, uint64_t *out_ptr);
+uint32_t lunaria_rt_array_buffer(VmContext *ctx, uint64_t obj, ArrayBuffer *out);
+uint32_t lunaria_rt_array_push(VmContext *ctx, uint64_t obj, const uint64_t *slots, uint8_t width);
+uint32_t lunaria_rt_load_str(VmContext *ctx, uint16_t constant, uint64_t *dst);
+uint32_t lunaria_rt_str_eq(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs);
 void     lunaria_rt_rc_inc(VmContext *ctx, uint64_t obj_ptr);
 void     lunaria_rt_rc_dec(VmContext *ctx, uint64_t obj_ptr);
 uint32_t lunaria_rt_weak_new(VmContext *ctx, uint64_t obj_ptr, uint64_t *out_key);

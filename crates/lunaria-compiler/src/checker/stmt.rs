@@ -128,14 +128,15 @@ impl<'a> TypeChecker<'a> {
                 iter,
                 body,
             } => {
-                let elem_ty = match self.check_expr(iter, None) {
-                    Type::Slice(e) | Type::DynArray(e) => *e,
-                    _ => Type::I64,
+                let (index_ty, elem_ty) = match self.check_expr(iter, None) {
+                    Type::Slice(e) | Type::DynArray(e) => (Type::I64, *e),
+                    Type::Map(k, v) => (*k, *v),
+                    _ => (Type::I64, Type::I64),
                 };
                 self.with_scope(|this| {
                     if let Some(idx_sym) = index {
                         let name = this.sym(mod_id, idx_sym);
-                        this.define_var(name, Type::I64);
+                        this.define_var(name, index_ty);
                     }
                     let bname = this.sym(mod_id, binding);
                     this.define_var(bname, elem_ty);

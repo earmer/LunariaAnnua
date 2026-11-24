@@ -1,6 +1,8 @@
 //! `.lbc` bytecode code generator targeting `lunaria_vm::Module`.
 
+mod collection;
 mod expr;
+mod map;
 mod stmt;
 
 use std::collections::{HashMap, HashSet};
@@ -35,6 +37,9 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
 
     // Reserve function metadata slots.
     let total_fns = base_idx + checked.functions.len();
+    if total_fns > 256 {
+        return Err("module exceeds the 256 bytecode function limit".into());
+    }
     cg.functions.resize(
         total_fns,
         FunctionMeta {
@@ -70,6 +75,12 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
 #[derive(Clone, Copy)]
 pub(super) enum Place {
     Slots(u8),
+    Element {
+        object: u8,
+        index: u8,
+        offset: u8,
+        slice: bool,
+    },
     Memory {
         object: u8,
         offset: u8,
@@ -81,6 +92,17 @@ impl Place {
     fn field(self, offset: u8) -> Self {
         match self {
             Self::Slots(base) => Self::Slots(base + offset),
+            Self::Element {
+                object,
+                index,
+                offset: base,
+                slice,
+            } => Self::Element {
+                object,
+                index,
+                offset: base + offset,
+                slice,
+            },
             Self::Memory {
                 object,
                 offset: base,
@@ -97,6 +119,7 @@ impl Place {
 pub(super) struct LoopContext {
     pub(super) head_pc: usize,
     pub(super) break_patches: Vec<usize>,
+    pub(super) continues: Option<Vec<usize>>,
 }
 
 pub(super) struct Codegen<'a> {
@@ -110,6 +133,17 @@ pub(super) struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
+    pub(super) fn intern_string(&mut self, value: &str) -> Result<u16, String> {
+        let index = u16::try_from(self.constants.len()).map_err(|_| "constant pool overflow")?;
+        self.constants.push(value.len() as u64);
+        for chunk in value.as_bytes().chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.constants.push(u64::from_le_bytes(word));
+        }
+        Ok(index)
+    }
+
     pub(super) fn intern_const(&mut self, bits: u64) -> Result<u16, String> {
         if let Some(&idx) = self.const_map.get(&bits) {
             return Ok(idx);
@@ -125,6 +159,8 @@ impl<'a> Codegen<'a> {
     pub(super) fn slot_width(&self, ty: &Type) -> u8 {
         match ty {
             Type::Unit => 0,
+            Type::Slice(_) | Type::Str => 2,
+            Type::Optional(inner) => self.slot_width(inner).max(1).saturating_add(1),
             Type::Struct(id) => {
                 if let Some(s) = self.checked.get_struct(*id) {
                     let sum = s
@@ -180,7 +216,6 @@ impl<'a> Codegen<'a> {
         let entry_pc = self.code.len() as u32;
 
         let mut regs = RegAllocator::new();
-        let mut local_types: HashMap<String, Type> = HashMap::new();
 
         let AstNode::FnDecl {
             receiver,
@@ -202,13 +237,11 @@ impl<'a> Codegen<'a> {
             let rname = m.interner.resolve(name).to_string();
             let w = self.slot_width(rty).max(1);
             regs.alloc_local(rname.clone(), w)?;
-            local_types.insert(rname, rty.clone());
         }
 
         for p in &f.params {
             let w = self.slot_width(&p.ty).max(1);
             regs.alloc_local(p.name.clone(), w)?;
-            local_types.insert(p.name.clone(), p.ty.clone());
         }
         let num_params = regs.reg_top();
         let ret_ty = f.ret.clone();
@@ -218,7 +251,6 @@ impl<'a> Codegen<'a> {
             module: m,
             mod_id,
             regs,
-            local_types,
             inline_arena: [false; 256],
             field_only: None,
             ret_ty,
@@ -244,7 +276,6 @@ pub(super) struct FnCodegen<'a, 'b> {
     pub(super) module: &'a LoadedModule,
     pub(super) mod_id: ModuleId,
     pub(super) regs: RegAllocator,
-    pub(super) local_types: HashMap<String, Type>,
     pub(super) inline_arena: [bool; 256],
     field_only: Option<HashSet<Symbol>>,
     pub(super) ret_ty: Type,
@@ -278,8 +309,12 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 
     pub(super) fn ret_zero(&mut self) -> Result<(), String> {
-        let z = self.regs.alloc_temp()?;
-        self.imm(z, 0);
+        let width = self.cg.slot_width(&self.ret_ty).max(1);
+        let z = self.regs.alloc_range(width)?;
+        self.emit_zero_range(z, width);
+        for i in (1..width).rev() {
+            self.abc(Opcode::CtxPush, z + i, 0, 0);
+        }
         self.abc(Opcode::Ret, z, 0, 0);
         Ok(())
     }
@@ -295,6 +330,12 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 
     pub(super) fn emit_mov_range(&mut self, dst: u8, src: u8, width: u8) {
+        if dst > src && dst - src < width {
+            for i in (0..width).rev() {
+                self.abc(Opcode::Mov, dst + i, src + i, 0);
+            }
+            return;
+        }
         if width == 2 && dst != src {
             self.abc(Opcode::Mov2, dst, src, 0);
             return;
@@ -311,8 +352,14 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         self.emit(Instruction::e(Opcode::JmpBack, off));
     }
 
-    pub(super) fn patch_jump_ad(&mut self, jmp_pc: usize, cond_reg: u8, target_pc: usize) {
-        let offset = (target_pc as isize - jmp_pc as isize) as i16;
+    pub(super) fn patch_jump_ad(
+        &mut self,
+        jmp_pc: usize,
+        cond_reg: u8,
+        target_pc: usize,
+    ) -> Result<(), String> {
+        let offset = i16::try_from(target_pc as isize - jmp_pc as isize)
+            .map_err(|_| "branch exceeds signed 16-bit range")?;
         let cmp = self.cg.code[jmp_pc - 1];
         let branch = match cmp.opcode() {
             Some(Opcode::CmpEq) => Some(Opcode::JmpUnlessEq),
@@ -323,9 +370,10 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         if let Some(branch) = branch.filter(|_| cmp.a() == cond_reg) {
             self.cg.code[jmp_pc - 1] = Instruction::abc(branch, cmp.b(), cmp.c(), 0);
             self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::Nop, 0, offset);
-            return;
+        } else {
+            self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, offset);
         }
-        self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, offset);
+        Ok(())
     }
 
     pub(super) fn patch_jump_e(&mut self, jmp_pc: usize, target_pc: usize) {
@@ -333,10 +381,15 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         self.cg.code[jmp_pc] = Instruction::e(Opcode::Jmp, offset);
     }
 
-    pub(super) fn finish_loop(&mut self, head_pc: usize, exit_jmp: usize, cond_reg: u8) {
+    pub(super) fn finish_loop(
+        &mut self,
+        head_pc: usize,
+        exit_jmp: usize,
+        cond_reg: u8,
+    ) -> Result<(), String> {
         let back_pc = self.current_pc();
         let after_pc = back_pc + 1;
-        self.patch_jump_ad(exit_jmp, cond_reg, after_pc);
+        self.patch_jump_ad(exit_jmp, cond_reg, after_pc)?;
         let guard = self.cg.code[exit_jmp - 1];
         let load = self.cg.code[head_pc];
         let back = match guard.opcode() {
@@ -371,6 +424,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 self.patch_jump_e(bp, after_pc);
             }
         }
+        Ok(())
     }
 
     pub(super) fn emit_trailing_block(&mut self, dst: u8, block: AstId) -> Result<(), String> {
@@ -408,13 +462,24 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         self.field_only
             .get_or_insert_with(|| {
                 let nodes = &self.module.arena.nodes;
-                let receivers: HashSet<_> = nodes
+                let callees: HashSet<_> = nodes
                     .iter()
                     .filter_map(|node| match node {
+                        AstNode::Call {
+                            callee,
+                            ..
+                        } => Some(callee.index()),
+                        _ => None,
+                    })
+                    .collect();
+                let receivers: HashSet<_> = nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, node)| match node {
                         AstNode::FieldAccess {
                             object,
                             ..
-                        } => Some(object.index()),
+                        } if !callees.contains(&id) => Some(object.index()),
                         _ => None,
                     })
                     .collect();
@@ -433,6 +498,11 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 field_only
             })
             .contains(&name)
+    }
+
+    pub(super) fn bind_local(&mut self, name: String, reg: u8, inline_arena: bool) {
+        self.regs.bind_local(name, reg);
+        self.inline_arena[usize::from(reg)] = inline_arena;
     }
 
     pub(super) fn emit_place(&mut self, id: AstId, writing: bool) -> Result<Place, String> {
@@ -465,6 +535,13 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             };
             return Ok(base.field(offset));
         }
+        if let AstNode::Index {
+            object,
+            index,
+        } = *self.module.arena.get(id)
+        {
+            return self.emit_element_place(object, index);
+        }
         if writing {
             return Err(format!("unsupported assignment target {:?}", self.module.arena.get(id)));
         }
@@ -476,6 +553,15 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     pub(super) fn load_place(&mut self, dst: u8, src: Place, width: u8) {
         match src {
             Place::Slots(reg) => self.emit_mov_range(dst, reg, width),
+            Place::Element {
+                object,
+                index,
+                offset,
+                slice,
+            } => {
+                self.abc(Opcode::ArrayLoad, dst, object, index);
+                self.abc(Opcode::Nop, width, offset, u8::from(slice));
+            }
             Place::Memory {
                 object,
                 offset,
@@ -496,6 +582,15 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     pub(super) fn store_place(&mut self, dst: Place, src: u8, width: u8) {
         match dst {
             Place::Slots(reg) => self.emit_mov_range(reg, src, width),
+            Place::Element {
+                object,
+                index,
+                offset,
+                slice,
+            } => {
+                self.abc(Opcode::ArrayStore, src, object, index);
+                self.abc(Opcode::Nop, width, offset, u8::from(slice));
+            }
             Place::Memory {
                 object,
                 offset,

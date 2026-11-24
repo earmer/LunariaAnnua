@@ -501,7 +501,7 @@ end
 #[test]
 fn invalid_assignment_target_is_a_compile_error() {
     let src = "pub fn main() -> i64\n (1 + 2) = 4\n return 0\nend";
-    let error = compile_source("assignment", src).err().expect("invalid target");
+    let error = compile_source("assignment", src).expect_err("invalid target");
     assert!(error.to_json().unwrap().contains("unsupported assignment target"));
 }
 
@@ -546,4 +546,161 @@ end
     );
     assert_eq!(vm.run(0), VmStatus::TrapOom);
     assert_eq!(vm.frame_arena().used(), 24);
+}
+
+#[test]
+fn vm_e2e_in_place_quicksort() {
+    let src = r#"
+fn quicksort(a: [..]i64, lo: i64, hi: i64)
+    if lo >= hi then
+        return
+    end
+    let pivot = a[hi]
+    var next = lo
+    for i in lo..hi do
+        if a[i] >= pivot then
+            continue
+        end
+        let old = a[next]
+        a[next] = a[i]
+        a[i] = old
+        next += 1
+    end
+    a[hi] = a[next]
+    a[next] = pivot
+    quicksort(a, lo, next - 1)
+    quicksort(a, next + 1, hi)
+end
+
+pub fn main() -> i64
+    let a = [4, -2, 7, 4, 0, -8, 1]
+    quicksort(a, 0, a.len - 1)
+    var signature = 0
+    for i, x in a do
+        signature = signature * 10 + (x + 8) + i
+    end
+    return signature
+end
+"#;
+    let expected = [-8, -2, 0, 1, 4, 4, 7]
+        .into_iter()
+        .enumerate()
+        .fold(0, |acc, (i, x)| acc * 10 + (x + 8) as u64 + i as u64);
+    assert_eq!(run_source(src), expected);
+}
+
+#[test]
+fn vm_e2e_struct_array_and_slice_aliasing() {
+    let src = r#"
+struct Priority
+    rank: i64
+    id: i64
+end
+
+fn window(a: [..]Priority) -> []Priority
+    return a[1..=2]
+end
+
+pub fn main() -> i64
+    var a: [..]Priority = [
+        Priority{ rank = 5, id = 1 },
+        Priority{ rank = 1, id = 2 },
+        Priority{ rank = 3, id = 3 },
+    ]
+    let view = window(a)
+    let last = view[1]
+    view[1] = view[0]
+    view[0] = last
+    for k in 0..20 do
+        a.push(Priority{ rank = k, id = 9 })
+    end
+    view[..][0].rank += 5
+    view[1].id = 7
+    var result = 0
+    for i, entry in view do
+        result = result * 100 + entry.rank * 10 + entry.id + i
+    end
+    if a.len() == 23 and view.len == 2 and a[1].rank == 8 and a[2].id == 7 then
+        return result
+    end
+    return -1
+end
+"#;
+    assert_eq!(run_source(src), 8318);
+}
+
+#[test]
+fn vm_e2e_array_scalar_element_types_and_empty_arrays() {
+    let src = r#"
+pub fn main() -> i64
+    var floats: [..]f64
+    let alias = floats
+    alias.push(-2.0)
+    floats[0] += 0.5
+    let flags: []bool = [false, true]
+    flags[0] = true
+    let empty: [..]i64 = []
+    if floats[0] < -1.0 and flags[0] and flags[1] and empty[..].len == 0 then
+        return 1
+    end
+    return 0
+end
+"#;
+    assert_eq!(run_source(src), 1);
+}
+
+#[test]
+fn vm_e2e_collection_bounds_errors() {
+    for statement in [
+        "let _ = a[-1]",
+        "let _ = a[2]",
+        "a[2] = 42",
+        "a[2] += 42",
+        "let _ = a[0..3]",
+        "let _ = a[0..=2]",
+        "let _ = a[1..0]",
+        "let _ = a[-1..1]",
+        "let _ = a[1..2][1]",
+        "let _ = a[1..1][0]",
+    ] {
+        let src = format!("pub fn main() -> i64\n var a = [4, 7]\n {statement}\n return 0\nend");
+        execute_source(&src, VmStatus::TrapOob);
+    }
+    for statement in ["let _ = a[false]", "a[0] = [3]", "let _ = [1, false]", "a[..] = a[..]"] {
+        let src = format!("pub fn main() -> i64\n var a = [4, 7]\n {statement}\n return 0\nend");
+        assert!(compile_source("bad collection operation", &src).is_err(), "{statement}");
+    }
+}
+
+#[test]
+fn vm_e2e_order_pipeline() {
+    let src = r#"
+ref struct Order
+    id: i64
+    amount: i64
+    settled: bool
+end
+fn settle(order: Order, surcharge: i64)
+    order.amount += surcharge
+    order.settled = true
+end
+pub fn main() -> i64
+    let orders = [Order{ id = 1, amount = 100 }, Order{ id = 2, amount = 250 }]
+    let by_name = { "first order with a heap string key" = orders[0] }
+    by_name["second"] = orders[1]
+    settle(by_name["first order with a heap string key"], 15)
+    settle(by_name["second"], 5)
+    var total = 0
+    for _, order in by_name do
+        if order.settled then
+            total += order.amount
+        end
+    end
+    if by_name.get("missing") |order| then
+        return order.id
+    end
+    return total
+end
+"#;
+    assert_eq!(run_source(src), 370);
 }

@@ -471,6 +471,168 @@ FIELD_OP(OP_LOAD_ARENA_FIELD, op_load_arena_field, lunaria_rt_arena_field,
 FIELD_OP(OP_STORE_ARENA_FIELD, op_store_arena_field, lunaria_rt_arena_field,
          memcpy(field, &base[a], sizeof(uint64_t)))
 
+OP_BEGIN(OP_ARRAY_NEW, op_array_new)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), width = LUNARIA_INSN_B(insn);
+    if (LUNARIA_UNLIKELY(a >= regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint32_t status = lunaria_rt_array_new(ctx, width, &base[a]);
+    if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, status);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_ARRAY_PUSH, op_array_push)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), width = LUNARIA_INSN_C(insn);
+    if (LUNARIA_UNLIKELY(a >= regs_left || width == 0 || (unsigned)b + width > regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    if (base[a] == 0) {
+        uint32_t status = lunaria_rt_array_new(ctx, width, &base[a]);
+        if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+            return trap_exit(ctx, pc, base, fuel, status);
+        }
+    }
+    uint32_t status = lunaria_rt_array_push(ctx, base[a], &base[b], width);
+    if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, status);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+#define ARRAY_ACCESS(op_enum, fn_name, transfer)                                  \
+    OP_BEGIN(op_enum, fn_name)                                                     \
+    if (LUNARIA_UNLIKELY(pc + 1 >= code_end)) {                                    \
+        return trap_oob(ctx, pc, base, fuel);                                      \
+    }                                                                              \
+    uint32_t insn = *pc, aux = pc[1];                                               \
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn);                      \
+    uint8_t c = LUNARIA_INSN_C(insn), width = LUNARIA_INSN_A(aux);                  \
+    uint8_t offset = LUNARIA_INSN_B(aux), slice = LUNARIA_INSN_C(aux) != 0;        \
+    if (LUNARIA_UNLIKELY(width == 0 || (unsigned)a + width > regs_left ||           \
+                         (unsigned)b + slice >= regs_left || c >= regs_left)) {   \
+        return trap_oob(ctx, pc, base, fuel);                                      \
+    }                                                                              \
+    ArrayBuffer buffer;                                                           \
+    uint32_t start, len;                                                           \
+    if (LUNARIA_UNLIKELY(!array_view(ctx, &base[b], slice, &buffer, &start, &len) || \
+                         base[c] >= len || (unsigned)offset + width > buffer.width)) { \
+        return trap_oob(ctx, pc, base, fuel);                                      \
+    }                                                                              \
+    uint64_t *element = buffer.slots + (start + (size_t)base[c]) * buffer.width + offset; \
+    transfer;                                                                      \
+    DISPATCH_TO(pc + 2);                                                           \
+    OP_END()
+
+ARRAY_ACCESS(OP_ARRAY_LOAD, op_array_load, memcpy(&base[a], element, width * sizeof(uint64_t)))
+ARRAY_ACCESS(OP_ARRAY_STORE, op_array_store, memcpy(element, &base[a], width * sizeof(uint64_t)))
+
+OP_BEGIN(OP_ARRAY_LEN, op_array_len)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn);
+    unsigned slice = LUNARIA_INSN_C(insn) != 0;
+    if (LUNARIA_UNLIKELY(a >= regs_left || (unsigned)b + slice >= regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    ArrayBuffer buffer;
+    uint32_t start, len;
+    if (LUNARIA_UNLIKELY(!array_view(ctx, &base[b], slice, &buffer, &start, &len))) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    base[a] = len;
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_ARRAY_SLICE, op_array_slice)
+    if (LUNARIA_UNLIKELY(pc + 1 >= code_end)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
+    uint8_t flags = LUNARIA_INSN_A(pc[1]);
+    unsigned slice = flags & 1u, inclusive = flags & 2u, full = flags & 4u;
+    if (LUNARIA_UNLIKELY((unsigned)a + 1 >= regs_left || (unsigned)b + slice >= regs_left ||
+                        (!full && (unsigned)c + 1 >= regs_left))) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    ArrayBuffer buffer;
+    uint32_t start, len;
+    if (LUNARIA_UNLIKELY(!array_view(ctx, &base[b], slice, &buffer, &start, &len))) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint64_t lo = full ? 0 : base[c], hi = full ? len : base[c + 1u];
+    if (LUNARIA_UNLIKELY(hi > len || (inclusive && hi == len))) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    hi += inclusive != 0;
+    if (LUNARIA_UNLIKELY(lo > hi)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    base[a] = base[b];
+    base[a + 1u] = ((lo + start) << 32) | (hi - lo);
+    DISPATCH_TO(pc + 2);
+OP_END()
+
+OP_BEGIN(OP_LOAD_STR, op_load_str)
+    uint32_t insn = *pc;
+    unsigned a = LUNARIA_INSN_A(insn);
+    if (LUNARIA_UNLIKELY(a + 1 >= regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint32_t status = lunaria_rt_load_str(ctx, LUNARIA_INSN_D(insn), &base[a]);
+    if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, status);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_CMP_EQ_STR, op_cmp_eq_str)
+    uint32_t insn = *pc;
+    unsigned a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
+    if (LUNARIA_UNLIKELY(a >= regs_left || b + 1 >= regs_left || c + 1 >= regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    base[a] = lunaria_rt_str_eq(ctx, &base[b], &base[c]);
+    DISPATCH_NEXT();
+OP_END()
+
+BINOP_ABC(OP_CMP_EQ_F64, op_cmp_eq_f64, bits_to_f64(base[b]) == bits_to_f64(base[c]))
+BINOP_ABC(OP_CMP_LT_F64, op_cmp_lt_f64, bits_to_f64(base[b]) < bits_to_f64(base[c]))
+BINOP_ABC(OP_CMP_LE_F64, op_cmp_le_f64, bits_to_f64(base[b]) <= bits_to_f64(base[c]))
+
+OP_BEGIN(OP_MAP_FIND, op_map_find)
+    if (LUNARIA_UNLIKELY(pc + 1 >= code_end)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint32_t insn = *pc;
+    unsigned a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
+    unsigned str_key = LUNARIA_INSN_A(pc[1]) != 0;
+    if (LUNARIA_UNLIKELY(a >= regs_left || b >= regs_left || c + str_key >= regs_left)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    ArrayBuffer buffer;
+    uint32_t start, len;
+    if (LUNARIA_UNLIKELY(!array_view(ctx, &base[b], 0, &buffer, &start, &len) ||
+                         (len && buffer.width <= 1 + str_key))) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    uint64_t result = UINT64_MAX;
+    /* shortcut: linear key lookup, use a hash index when maps need to scale. */
+    for (uint32_t i = 0; i < len; i++) {
+        const uint64_t *entry = buffer.slots + (size_t)i * buffer.width;
+        if (str_key ? lunaria_rt_str_eq(ctx, entry, &base[c]) : *entry == base[c]) {
+            result = i;
+            break;
+        }
+    }
+    base[a] = result;
+    DISPATCH_TO(pc + 2);
+OP_END()
+
+#undef ARRAY_ACCESS
 #undef FIELD_OP
 #undef BINOP_ABC
 #undef JMP_COND

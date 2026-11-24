@@ -15,7 +15,12 @@ impl<'a> TypeChecker<'a> {
         let ty = match node {
             AstNode::IntLit(_) => expected.filter(|e| e.is_int()).cloned().unwrap_or(Type::I64),
             AstNode::FloatLit(_) => expected.filter(|e| e.is_float()).cloned().unwrap_or(Type::F64),
-            AstNode::StrLit(_) => Type::Str,
+            AstNode::StrLit(sym) => {
+                if m.interner.resolve(sym).len() > lunaria_vm::SSO_MAX_LEN {
+                    self.mark_current_alloc();
+                }
+                Type::Str
+            }
             AstNode::BoolLit(_) => Type::Bool,
             AstNode::NilLit
             | AstNode::EnumShorthand {
@@ -95,38 +100,46 @@ impl<'a> TypeChecker<'a> {
             AstNode::ArrayLit {
                 elems,
             } => {
-                let mut elem_ty = Type::Unknown;
+                let annotated = match expected {
+                    Some(Type::Slice(elem) | Type::DynArray(elem)) => Some(elem.as_ref()),
+                    _ => None,
+                };
+                let mut elem_ty = annotated.cloned();
                 for eid in m.arena.slice(elems).to_vec() {
-                    elem_ty = self.check_expr(eid, None);
+                    let actual = self.check_expr(eid, elem_ty.as_ref());
+                    elem_ty.get_or_insert(actual);
                 }
-                match expected {
-                    Some(Type::Slice(e)) => Type::Slice(e.clone()),
-                    Some(Type::DynArray(e)) => {
-                        self.mark_current_alloc();
-                        Type::DynArray(e.clone())
-                    }
-                    _ => {
-                        self.mark_current_alloc();
-                        Type::DynArray(Box::new(elem_ty))
-                    }
+                self.mark_current_alloc();
+                if let Some(Type::Slice(_)) = expected {
+                    Type::Slice(Box::new(elem_ty.unwrap_or(Type::Unknown)))
+                } else {
+                    Type::DynArray(Box::new(elem_ty.unwrap_or(Type::Unknown)))
                 }
             }
             AstNode::MapLit {
                 entries,
             } => {
                 self.mark_current_alloc();
-                let (mut kt, mut vt) = (Type::Unknown, Type::Unknown);
+                let (mut kt, mut vt) = match expected {
+                    Some(Type::Map(key, value)) => (Some(*key.clone()), Some(*value.clone())),
+                    _ => (None, None),
+                };
                 for eid in m.arena.slice(entries).to_vec() {
                     if let AstNode::MapEntry {
                         key,
                         value,
                     } = *m.arena.get(eid)
                     {
-                        kt = self.check_expr(key, None);
-                        vt = self.check_expr(value, None);
+                        let found_key = self.check_expr(key, kt.as_ref());
+                        let found_value = self.check_expr(value, vt.as_ref());
+                        kt.get_or_insert(found_key);
+                        vt.get_or_insert(found_value);
                     }
                 }
-                Type::Map(Box::new(kt), Box::new(vt))
+                Type::Map(
+                    Box::new(kt.unwrap_or(Type::Unknown)),
+                    Box::new(vt.unwrap_or(Type::Unknown)),
+                )
             }
             AstNode::FieldAccess {
                 object,
@@ -151,6 +164,7 @@ impl<'a> TypeChecker<'a> {
                                 .unwrap_or(Type::Unknown)
                         }
                     }
+                    Type::Slice(_) | Type::DynArray(_) if field_name == "len" => Type::I64,
                     other => {
                         self.lookup_struct_field_type(&other, &field_name).unwrap_or(Type::Unknown)
                     }
@@ -314,6 +328,42 @@ impl<'a> TypeChecker<'a> {
 
         if let Some(ty) = self.check_builtin_call(callee, &arg_ids, span) {
             return ty;
+        }
+
+        if let AstNode::FieldAccess {
+            object,
+            field,
+        } = *m.arena.get(callee)
+        {
+            let receiver = self.check_expr(object, None);
+            let name = self.sym(mod_id, field);
+            let builtin = match (receiver, name.as_str()) {
+                (Type::Slice(_) | Type::DynArray(_), "len") => Some((Type::I64, None)),
+                (Type::DynArray(elem), "push") => {
+                    self.mark_current_alloc();
+                    Some((Type::Unit, Some(elem)))
+                }
+                (Type::Map(key, value), "get") => Some((Type::Optional(value), Some(key))),
+                _ => None,
+            };
+            if let Some((ret, arg_ty)) = builtin {
+                if arg_ids.len() != usize::from(arg_ty.is_some()) {
+                    self.err(mod_id, "E3002", format!("wrong argument count for `{name}`"), span);
+                }
+                for id in arg_ids {
+                    if let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module(mod_id).arena.get(id)
+                    {
+                        self.check_expr(value, arg_ty.as_deref());
+                    }
+                }
+                if let Some(tb) = trailing_block {
+                    self.check_stmt(tb);
+                }
+                return ret;
+            }
         }
 
         let resolved_fn = self.resolve_callee(callee);

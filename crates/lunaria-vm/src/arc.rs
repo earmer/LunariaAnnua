@@ -9,11 +9,17 @@ pub const SSO_MAX_LEN: usize = 14;
 
 const HEAP_STR_TAG: u8 = 0xFF;
 
+pub(crate) struct Array {
+    pub(crate) width: u8,
+    pub(crate) slots: Vec<u64>,
+}
+
 /// Heap-allocated object managed by [`ArcHeap`] with a non-atomic `u32` reference count.
 pub struct ArcObject {
     rc: u32,
     weak_key: Option<HandleKey>,
     payload: Vec<u8>,
+    array: Option<Array>,
 }
 
 impl ArcObject {
@@ -56,10 +62,25 @@ impl ArcHeap {
 
     /// Allocates an ARC object owning `payload` with `rc = 1`.
     pub fn alloc_bytes(&mut self, payload: Vec<u8>) -> *mut ArcObject {
+        self.alloc_object(payload, None)
+    }
+
+    pub(crate) fn alloc_array(&mut self, width: u8) -> *mut ArcObject {
+        self.alloc_object(
+            Vec::new(),
+            Some(Array {
+                width,
+                slots: Vec::new(),
+            }),
+        )
+    }
+
+    fn alloc_object(&mut self, payload: Vec<u8>, array: Option<Array>) -> *mut ArcObject {
         let mut obj = Box::new(ArcObject {
             rc: 1,
             weak_key: None,
             payload,
+            array,
         });
         let ptr = std::ptr::from_mut(&mut *obj);
         self.live.insert(ptr as usize, obj);
@@ -74,6 +95,10 @@ impl ArcHeap {
     /// Borrows the payload of a live object, or `None` if not live.
     pub fn payload(&self, ptr: *const ArcObject) -> Option<&[u8]> {
         self.live.get(&(ptr as usize)).map(|obj| obj.payload())
+    }
+
+    pub(crate) fn array_mut(&mut self, ptr: *const ArcObject) -> Option<&mut Array> {
+        self.live.get_mut(&(ptr as usize))?.array.as_mut()
     }
 
     pub(crate) fn payload_mut(&mut self, ptr: *const ArcObject) -> Option<&mut [u8]> {
@@ -164,6 +189,22 @@ impl LunaStr {
         Self {
             raw,
         }
+    }
+
+    pub(crate) fn from_slots(slots: &[u64; 2]) -> Self {
+        let mut raw = [0; 16];
+        raw[..8].copy_from_slice(&slots[0].to_le_bytes());
+        raw[8..].copy_from_slice(&slots[1].to_le_bytes());
+        Self {
+            raw,
+        }
+    }
+
+    pub(crate) fn slots(self) -> [u64; 2] {
+        [
+            u64::from_le_bytes(self.raw[..8].try_into().unwrap()),
+            u64::from_le_bytes(self.raw[8..].try_into().unwrap()),
+        ]
     }
 
     pub const fn is_inline(&self) -> bool {
