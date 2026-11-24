@@ -4,7 +4,6 @@
 use lunaria_vm::{DecodeError, Instruction, Module, Opcode, Vm, VmStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fmt;
 
 /// Static lifecycle capability guards (`SPECIFICATION.md` §7.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +68,8 @@ impl CompileError {
     }
 }
 
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "compile failed with {} diagnostic(s)", self.diagnostics.len())
     }
 }
@@ -95,15 +94,13 @@ impl ModuleCompiler for MockModuleCompiler {
         if trimmed.is_empty() {
             return Err(CompileError::single(1, 1, "E0001", "empty module source"));
         }
-        for (idx, line) in trimmed.lines().enumerate() {
-            if line.contains("ERROR") {
-                return Err(CompileError::single(
-                    (idx + 1) as u32,
-                    1,
-                    "E0002",
-                    "syntax error marker encountered",
-                ));
-            }
+        if let Some((idx, _)) = trimmed.lines().enumerate().find(|(_, l)| l.contains("ERROR")) {
+            return Err(CompileError::single(
+                (idx + 1) as u32,
+                1,
+                "E0002",
+                "syntax error marker encountered",
+            ));
         }
         let return_val = trimmed
             .lines()
@@ -131,17 +128,11 @@ pub enum RuntimeError {
     ModuleNotFound(String),
 }
 
-impl fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compile(err) => write!(f, "{err}"),
-            Self::Decode(err) => write!(f, "bytecode decode error: {err:?}"),
-            Self::ModuleNotFound(name) => write!(f, "module not loaded: {name}"),
-        }
-    }
-}
-
-impl std::error::Error for RuntimeError {}
+impl_display_error!(RuntimeError, self =>
+    Self::Compile(err) => |f: &mut std::fmt::Formatter<'_>| write!(f, "{err}"),
+    Self::Decode(err) => |f: &mut std::fmt::Formatter<'_>| write!(f, "bytecode decode error: {err:?}"),
+    Self::ModuleNotFound(name) => |f: &mut std::fmt::Formatter<'_>| write!(f, "module not loaded: {name}"),
+);
 
 /// Metadata returned when a module is compiled and loaded into [`HotReloadRuntime`].
 #[derive(Clone, Debug, PartialEq, Eq)]

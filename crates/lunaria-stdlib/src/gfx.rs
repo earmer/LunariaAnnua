@@ -6,7 +6,6 @@ use bytemuck::NoUninit;
 use lunaria_ffi::{StructLayoutSchema, UniformPacking};
 use lunaria_handles::{HandleKey, SlotMap};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
 use xxhash_rust::xxh64::xxh64;
 
 /// A single recorded graphics command inside [`RenderCommandBuffer`].
@@ -45,6 +44,16 @@ pub struct RenderCommandBuffer {
     commands: Vec<RenderCommand>,
 }
 
+macro_rules! push_cmds {
+    ($($fn:ident($($arg:ident : $ty:ty),*) => $variant:ident $({ $($field:ident),* })?),* $(,)?) => {
+        $(
+            pub fn $fn(&mut self, $($arg: $ty),*) {
+                self.commands.push(RenderCommand::$variant $({ $($field),* })?);
+            }
+        )*
+    };
+}
+
 impl RenderCommandBuffer {
     pub fn new() -> Self {
         Self::default()
@@ -56,69 +65,25 @@ impl RenderCommandBuffer {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.commands.len()
+    impl_accessors! {
+        pub fn len(&self) -> usize { self.commands.len() }
+        pub fn is_empty(&self) -> bool { self.commands.is_empty() }
+        pub fn commands(&self) -> &[RenderCommand] { &self.commands }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
-    }
-
-    pub fn commands(&self) -> &[RenderCommand] {
-        &self.commands
-    }
-
-    pub fn clear_screen(&mut self, color: Vec4) {
-        self.commands.push(RenderCommand::Clear {
-            color,
-        });
-    }
-
-    pub fn draw_rect(&mut self, rect: Rect, color: Vec4, radius: f32) {
-        self.commands.push(RenderCommand::DrawRect {
-            rect,
-            color,
-            radius,
-        });
-    }
-
-    pub fn draw_image(&mut self, rid: HandleKey, rect: Rect) {
-        self.commands.push(RenderCommand::DrawImage {
-            rid,
-            rect,
-        });
-    }
-
-    pub fn draw_shader(&mut self, shader_id: HandleKey, rect: Rect, uniforms: Vec<u8>) {
-        self.commands.push(RenderCommand::DrawShader {
-            shader_id,
-            rect,
-            uniforms,
-        });
+    push_cmds! {
+        clear_screen(color: Vec4) => Clear { color },
+        draw_rect(rect: Rect, color: Vec4, radius: f32) => DrawRect { rect, color, radius },
+        draw_image(rid: HandleKey, rect: Rect) => DrawImage { rid, rect },
+        draw_shader(shader_id: HandleKey, rect: Rect, uniforms: Vec<u8>) => DrawShader { shader_id, rect, uniforms },
+        push_clip(rect: Rect) => PushClip { rect },
+        pop_clip() => PopClip,
+        push_transform(matrix: Mat4) => PushTransform { matrix },
+        pop_transform() => PopTransform,
     }
 
     pub fn draw_shader_pod<T: NoUninit>(&mut self, shader_id: HandleKey, rect: Rect, uniforms: &T) {
         self.draw_shader(shader_id, rect, bytemuck::bytes_of(uniforms).to_vec());
-    }
-
-    pub fn push_clip(&mut self, rect: Rect) {
-        self.commands.push(RenderCommand::PushClip {
-            rect,
-        });
-    }
-
-    pub fn pop_clip(&mut self) {
-        self.commands.push(RenderCommand::PopClip);
-    }
-
-    pub fn push_transform(&mut self, matrix: Mat4) {
-        self.commands.push(RenderCommand::PushTransform {
-            matrix,
-        });
-    }
-
-    pub fn pop_transform(&mut self) {
-        self.commands.push(RenderCommand::PopTransform);
     }
 
     /// Delivers all recorded commands to `sink` and clears the buffer for the next frame.
@@ -137,16 +102,10 @@ pub enum VfsError {
     Io(String),
 }
 
-impl fmt::Display for VfsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound(path) => write!(f, "vfs path not found: {path}"),
-            Self::Io(msg) => write!(f, "vfs io error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for VfsError {}
+impl_display_error!(VfsError, self =>
+    Self::NotFound(path) => |f: &mut std::fmt::Formatter<'_>| write!(f, "vfs path not found: {path}"),
+    Self::Io(msg) => |f: &mut std::fmt::Formatter<'_>| write!(f, "vfs io error: {msg}"),
+);
 
 /// Trait-abstracted virtual filesystem (`std.vfs`) for asset and shader loading.
 pub trait VfsBackend {
@@ -223,12 +182,11 @@ impl<V: VfsBackend> ResourceLoader<V> {
         }
     }
 
-    pub fn vfs(&self) -> &V {
-        &self.vfs
+    impl_accessors! {
+        pub fn vfs(&self) -> &V { &self.vfs }
     }
-
-    pub fn vfs_mut(&mut self) -> &mut V {
-        &mut self.vfs
+    impl_accessors! {
+        pub fn vfs_mut(&mut self) -> &mut V { &mut self.vfs }
     }
 
     /// Requests a resource by VFS path, returning its `RID` immediately in `Pending` state.
@@ -243,36 +201,27 @@ impl<V: VfsBackend> ResourceLoader<V> {
 
     /// Resolves a single pending resource from the VFS backend.
     pub fn poll_one(&mut self, rid: HandleKey) -> Option<&ResourceState> {
-        let pending_path = {
-            let entry = self.slots.get(rid)?;
-            if matches!(entry.state, ResourceState::Pending) {
-                Some(entry.path.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(path) = pending_path {
-            let next_state = match self.vfs.read(&path) {
+        let path = self
+            .slots
+            .get(rid)
+            .and_then(|e| matches!(e.state, ResourceState::Pending).then(|| e.path.clone()));
+        if let Some(path) = path {
+            let next = match self.vfs.read(&path) {
                 Ok(bytes) => ResourceState::Ready(bytes),
                 Err(err) => ResourceState::Failed(err.to_string()),
             };
             self.pending.retain(|&k| k != rid);
-            let entry = self.slots.get_mut(rid)?;
-            entry.state = next_state;
+            self.slots.get_mut(rid)?.state = next;
         }
-        self.slots.get(rid).map(|e| &e.state)
+        self.state(rid)
     }
 
     /// Resolves all queued pending resources and returns the number processed.
     pub fn poll_all(&mut self) -> usize {
-        let queued = core::mem::take(&mut self.pending);
-        let mut processed = 0;
-        for rid in queued {
-            if self.poll_one(rid).is_some() {
-                processed += 1;
-            }
-        }
-        processed
+        core::mem::take(&mut self.pending)
+            .into_iter()
+            .filter(|&rid| self.poll_one(rid).is_some())
+            .count()
     }
 
     pub fn state(&self, rid: HandleKey) -> Option<&ResourceState> {
@@ -309,9 +258,7 @@ impl ShaderCache {
     /// Computes the `xxHash64` digest of `source` and returns an existing or newly cached handle.
     pub fn compile_or_get(&mut self, source: &str, packing: UniformPacking) -> HandleKey {
         let hash = xxh64(source.as_bytes(), 0);
-        if let Some(&rid) = self.by_hash.get(&hash)
-            && self.shaders.get(rid).is_some()
-        {
+        if let Some(&rid) = self.by_hash.get(&hash).filter(|&&r| self.shaders.get(r).is_some()) {
             return rid;
         }
         let rid = self.shaders.insert(CompiledShader {
@@ -329,14 +276,11 @@ impl ShaderCache {
 
     /// Verifies that `schema` matches the shader's [`UniformPacking`] slot offsets byte-for-byte.
     pub fn validate_uniforms(&self, id: HandleKey, schema: &StructLayoutSchema) -> bool {
-        self.shaders.get(id).is_some_and(|shader| shader.packing.verify_matches_schema(schema))
+        self.shaders.get(id).is_some_and(|s| s.packing.verify_matches_schema(schema))
     }
 
-    pub fn len(&self) -> usize {
-        self.by_hash.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_hash.is_empty()
+    impl_accessors! {
+        pub fn len(&self) -> usize { self.by_hash.len() }
+        pub fn is_empty(&self) -> bool { self.by_hash.is_empty() }
     }
 }
