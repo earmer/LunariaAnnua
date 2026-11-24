@@ -60,9 +60,8 @@ static inline int pc_in_bounds(const VmContext *ctx, int64_t target_idx) {
     return target_idx >= 0 && (uint64_t)target_idx < (uint64_t)ctx->code_len;
 }
 
-static inline int reg_in_bounds(const VmContext *ctx, const uint64_t *base, uint32_t reg) {
-    uint32_t off = (uint32_t)(base - ctx->regs_base);
-    return (uint64_t)off + (uint64_t)reg < (uint64_t)ctx->regs_cap;
+static inline int reg_in_bounds(uint32_t regs_left, uint32_t reg) {
+    return reg < regs_left;
 }
 
 static inline int validate_entry_ctx(VmContext *ctx) {
@@ -79,7 +78,8 @@ static inline int validate_entry_ctx(VmContext *ctx) {
 #if LUNARIA_USE_MUSTTAIL
 
 #define LUNARIA_MUSTTAIL __attribute__((musttail))
-#define OP_SIG VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel
+#define OP_SIG VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel, \
+               const uint32_t *code_end, uint32_t regs_left
 
 typedef uint32_t (*OpHandler)(OP_SIG);
 static const OpHandler k_dispatch_table[256];
@@ -87,20 +87,23 @@ static const OpHandler k_dispatch_table[256];
 #define OP_BEGIN(op_enum, fn_name) static uint32_t fn_name(OP_SIG) {
 #define OP_END()                   }
 
-#define DISPATCH_TO(next_pc)                                                       \
+#define DISPATCH_CHECKED(next_pc, check_start)                                     \
     do {                                                                           \
         const uint32_t *_npc = (next_pc);                                          \
-        if (LUNARIA_UNLIKELY(_npc < ctx->code_base ||                              \
-                             (uint64_t)(_npc - ctx->code_base) >= ctx->code_len)) { \
+        if (LUNARIA_UNLIKELY(_npc >= code_end || (check_start && _npc < ctx->code_base))) { \
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
         }                                                                          \
         uint8_t _op = LUNARIA_INSN_OP(*_npc);                                      \
-        LUNARIA_MUSTTAIL return k_dispatch_table[_op](ctx, _npc, base, fuel);      \
+        LUNARIA_MUSTTAIL return k_dispatch_table[_op](ctx, _npc, base, fuel, code_end, regs_left); \
     } while (0)
 
-#define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
+#define DISPATCH_TO(next_pc) DISPATCH_CHECKED(next_pc, 1)
+/* Dispatch starts at a valid pc, so fallthrough only needs the upper bound. */
+#define DISPATCH_NEXT() DISPATCH_CHECKED(pc + 1, 0)
 
 static uint32_t op_invalid(OP_SIG) {
+    (void)code_end;
+    (void)regs_left;
     return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
 }
 
@@ -110,6 +113,7 @@ static uint32_t op_invalid(OP_SIG) {
 #undef OP_END
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
+#undef DISPATCH_CHECKED
 
 static const OpHandler k_dispatch_table[256] = {
     [OP_NOP]          = op_nop,
@@ -155,7 +159,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
     uint64_t *base = ctx->regs_base + ctx->base_offset;
     int32_t fuel = ctx->fuel;
     uint8_t op = LUNARIA_INSN_OP(*pc);
-    return k_dispatch_table[op](ctx, pc, base, fuel);
+    return k_dispatch_table[op](ctx, pc, base, fuel, ctx->code_base + ctx->code_len,
+                                ctx->regs_cap - ctx->base_offset);
 }
 
 #else /* Fallback: Computed Goto or Switch loop with MAX_CALL_DEPTH = 256 */
@@ -168,6 +173,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
     const uint32_t *pc = ctx->code_base + ctx->pc_idx;
     uint64_t *base = ctx->regs_base + ctx->base_offset;
     int32_t fuel = ctx->fuel;
+    const uint32_t *code_end = ctx->code_base + ctx->code_len;
+    uint32_t regs_left = ctx->regs_cap - ctx->base_offset;
 
 #if LUNARIA_USE_COMPUTED_GOTO
     static const void *k_labels[OP_COUNT] = {
@@ -184,11 +191,10 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {
 #define OP_END()                   }
 
-#define DISPATCH_TO(next_pc)                                                       \
+#define DISPATCH_CHECKED(next_pc, check_start)                                     \
     do {                                                                           \
         const uint32_t *_npc = (next_pc);                                          \
-        if (LUNARIA_UNLIKELY(_npc < ctx->code_base ||                              \
-                             (uint64_t)(_npc - ctx->code_base) >= ctx->code_len)) { \
+        if (LUNARIA_UNLIKELY(_npc >= code_end || (check_start && _npc < ctx->code_base))) { \
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
         }                                                                          \
         pc = _npc;                                                                 \
@@ -199,7 +205,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         goto *k_labels[_op];                                                       \
     } while (0)
 
-#define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
+#define DISPATCH_TO(next_pc) DISPATCH_CHECKED(next_pc, 1)
+#define DISPATCH_NEXT() DISPATCH_CHECKED(pc + 1, 0)
 
     DISPATCH_TO(pc);
 #include "vm_ops.inc"
@@ -208,6 +215,7 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
 #undef OP_END
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
+#undef DISPATCH_CHECKED
 
 #else /* Switch loop */
 
@@ -221,8 +229,7 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
 #define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
 
     for (;;) {
-        if (LUNARIA_UNLIKELY(pc < ctx->code_base ||
-                             (uint64_t)(pc - ctx->code_base) >= ctx->code_len)) {
+        if (LUNARIA_UNLIKELY(pc < ctx->code_base || pc >= code_end)) {
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
         }
         switch (LUNARIA_INSN_OP(*pc)) {

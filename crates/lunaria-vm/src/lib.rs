@@ -181,6 +181,24 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_checks_fallthrough_and_shifted_register_window() {
+        run_code(vec![abc(Nop, 0, 0, 0)], VmStatus::TrapOob);
+
+        let mut vm = Vm::with_config(
+            &Module::new(
+                vec![fn_meta(2, 0, 1)],
+                vec![],
+                vec![abc(Call, 1, 0, 0), halt(), imm(1, 9), abc(Ret, 0, 0, 0)],
+            ),
+            VmConfig {
+                regs_cap: 2,
+                ..VmConfig::default()
+            },
+        );
+        assert_eq!(vm.run(0), VmStatus::TrapOob);
+    }
+
+    #[test]
     fn arc_heap_and_sso_strings() {
         let mut heap = ArcHeap::new();
 

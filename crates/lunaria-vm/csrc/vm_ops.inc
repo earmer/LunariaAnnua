@@ -15,9 +15,9 @@
     uint8_t a = LUNARIA_INSN_A(insn);                                              \
     uint8_t b = LUNARIA_INSN_B(insn);                                              \
     uint8_t c = LUNARIA_INSN_C(insn);                                              \
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) ||                           \
-                         !reg_in_bounds(ctx, base, b) ||                           \
-                         !reg_in_bounds(ctx, base, c))) {                          \
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) ||                           \
+                         !reg_in_bounds(regs_left, b) ||                           \
+                         !reg_in_bounds(regs_left, c))) {                          \
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                    \
     }                                                                              \
     base[a] = (expr);                                                              \
@@ -29,7 +29,7 @@
     uint32_t insn = *pc;                                                           \
     uint8_t a = LUNARIA_INSN_A(insn);                                              \
     int16_t d = LUNARIA_INSN_SD(insn);                                             \
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {                          \
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {                          \
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                    \
     }                                                                              \
     if (cond) {                                                                    \
@@ -47,6 +47,8 @@ OP_BEGIN(OP_NOP, op_nop)
 OP_END()
 
 OP_BEGIN(OP_HALT, op_halt)
+    (void)code_end;
+    (void)regs_left;
     return trap_exit(ctx, pc + 1, base, fuel, STATUS_OK);
 OP_END()
 
@@ -54,7 +56,7 @@ OP_BEGIN(OP_MOV, op_mov)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     base[a] = base[b];
@@ -65,7 +67,7 @@ OP_BEGIN(OP_LOAD_IMM, op_load_imm)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     int16_t d = LUNARIA_INSN_SD(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     base[a] = (uint64_t)(int64_t)d;
@@ -76,7 +78,7 @@ OP_BEGIN(OP_LOAD_CONST, op_load_const)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint16_t d = LUNARIA_INSN_D(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || (uint32_t)d >= ctx->consts_len)) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || (uint32_t)d >= ctx->consts_len)) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     base[a] = ctx->consts_base[d];
@@ -92,8 +94,8 @@ OP_BEGIN(OP_DIV_I64, op_div_i64)
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
     uint8_t c = LUNARIA_INSN_C(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b) ||
-                         !reg_in_bounds(ctx, base, c))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b) ||
+                         !reg_in_bounds(regs_left, c))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     int64_t lhs = (int64_t)base[b];
@@ -177,12 +179,13 @@ OP_BEGIN(OP_CALL, op_call)
     /* Re-anchor register window */
     ctx->base_offset = (uint32_t)new_base_offset;
     base = ctx->regs_base + ctx->base_offset;
+    regs_left = ctx->regs_cap - ctx->base_offset;
     DISPATCH_TO(ctx->code_base + entry.entry_pc);
 OP_END()
 
 OP_BEGIN(OP_RET, op_ret)
     uint8_t a = LUNARIA_INSN_A(*pc);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     uint64_t ret_val = base[a];
@@ -194,9 +197,10 @@ OP_BEGIN(OP_RET, op_ret)
     /* Re-anchor register window */
     ctx->base_offset = frame.base_offset;
     base = ctx->regs_base + ctx->base_offset;
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, frame.ret_reg))) {
+    if (LUNARIA_UNLIKELY((uint64_t)frame.base_offset + frame.ret_reg >= ctx->regs_cap)) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
+    regs_left = ctx->regs_cap - frame.base_offset;
     base[frame.ret_reg] = ret_val;
     DISPATCH_TO(ctx->code_base + frame.saved_pc);
 OP_END()
@@ -220,6 +224,12 @@ OP_BEGIN(OP_CALL_HOST, op_call_host)
     }
 
     /* Re-anchor after host call */
+    if (LUNARIA_UNLIKELY(ctx->pc_idx >= ctx->code_len || ctx->base_offset > ctx->regs_cap)) {
+        ctx->status = STATUS_TRAP_OOB;
+        return STATUS_TRAP_OOB;
+    }
+    code_end = ctx->code_base + ctx->code_len;
+    regs_left = ctx->regs_cap - ctx->base_offset;
     base = ctx->regs_base + ctx->base_offset;
     pc = ctx->code_base + ctx->pc_idx;
     fuel = ctx->fuel;
@@ -227,10 +237,11 @@ OP_BEGIN(OP_CALL_HOST, op_call_host)
 OP_END()
 
 OP_BEGIN(OP_YIELD, op_yield)
+    (void)code_end;
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     ctx->yield_value = base[a];
@@ -240,7 +251,7 @@ OP_END()
 
 OP_BEGIN(OP_CTX_PUSH, op_ctx_push)
     uint8_t a = LUNARIA_INSN_A(*pc);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     if (LUNARIA_UNLIKELY(ctx->ctx_len >= ctx->ctx_cap)) {
@@ -252,7 +263,7 @@ OP_END()
 
 OP_BEGIN(OP_CTX_POP, op_ctx_pop)
     uint8_t a = LUNARIA_INSN_A(*pc);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || ctx->ctx_len == 0u)) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || ctx->ctx_len == 0u)) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     base[a] = ctx->ctx_stack[--ctx->ctx_len];
@@ -263,7 +274,7 @@ OP_BEGIN(OP_ARC_ALLOC, op_arc_alloc)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     uint64_t ptr = 0u;
@@ -277,7 +288,7 @@ OP_END()
 
 OP_BEGIN(OP_RC_INC, op_rc_inc)
     uint8_t a = LUNARIA_INSN_A(*pc);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     lunaria_rt_rc_inc(ctx, base[a]);
@@ -286,7 +297,7 @@ OP_END()
 
 OP_BEGIN(OP_RC_DEC, op_rc_dec)
     uint8_t a = LUNARIA_INSN_A(*pc);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     lunaria_rt_rc_dec(ctx, base[a]);
@@ -297,7 +308,7 @@ OP_BEGIN(OP_WEAK_NEW, op_weak_new)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     uint64_t key = 0u;
@@ -313,7 +324,7 @@ OP_BEGIN(OP_WEAK_UPGRADE, op_weak_upgrade)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     base[a] = lunaria_rt_weak_upgrade(ctx, base[b]);
@@ -325,7 +336,7 @@ OP_BEGIN(OP_ARENA_ALLOC, op_arena_alloc)
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
     uint8_t c = LUNARIA_INSN_C(insn);
-    if (LUNARIA_UNLIKELY(!reg_in_bounds(ctx, base, a) || !reg_in_bounds(ctx, base, b))) {
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b))) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     uint64_t ptr = 0u;
