@@ -1,0 +1,25 @@
+arena struct DrawItem
+    a: i64
+    b: i64
+    c: i64
+    d: i64
+end
+
+pub fn main() -> i64
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 200000 do
+        let item = DrawItem{
+            a = i,
+            b = i + 1,
+            c = i + 2,
+            d = i + 3,
+        }
+        acc = acc + item.a + item.d
+        if acc > 1000000000 then
+            acc = acc - 1000000000
+        end
+        i = i + 1
+    end
+    return acc
+end

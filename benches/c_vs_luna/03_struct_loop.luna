@@ -1,0 +1,31 @@
+struct Vec2
+    x: i64
+    y: i64
+end
+
+fn (v: Vec2) dot(other: Vec2) -> i64
+    return v.x * other.x + v.y * other.y
+end
+
+fn (v: Vec2) step(k: i64) -> Vec2
+    let nx = v.y + k
+    let ny = v.x - k
+    return Vec2{ x = nx, y = ny }
+end
+
+pub fn main() -> i64
+    var a = Vec2{ x = 3, y = 4 }
+    var b = Vec2{ x = 5, y = 7 }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 200000 do
+        acc = acc + a.dot(b)
+        if acc > 1000000000 then
+            acc = acc - 1000000000
+        end
+        a = a.step(1)
+        b = b.step(2)
+        i = i + 1
+    end
+    return acc
+end

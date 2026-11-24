@@ -1,0 +1,21 @@
+fn bench_loop(limit: i64) -> i64
+    var acc: i64 = 1
+    var i: i64 = 1
+    while i <= limit do
+        let half = acc / 2
+        if (acc - half * 2) == 0 then
+            acc = half + i
+        else
+            acc = acc * 3 + 1
+        end
+        if acc > 1000000000 then
+            acc = acc - 1000000000
+        end
+        i = i + 1
+    end
+    return acc
+end
+
+pub fn main() -> i64
+    return bench_loop(1000000)
+end
