@@ -58,11 +58,7 @@ pub struct AstArena {
 impl AstArena {
     /// Creates a new empty AST arena.
     pub fn new() -> Self {
-        Self {
-            nodes: Vec::new(),
-            spans: Vec::new(),
-            extra: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Creates a new AST arena with pre-allocated capacity.

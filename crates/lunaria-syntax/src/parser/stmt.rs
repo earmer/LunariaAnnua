@@ -1,13 +1,17 @@
 use super::Parser;
-use crate::ast::{AstId, AstNode, AstRange};
+use crate::ast::{AstId, AstNode};
 use crate::token::TokenKind;
 
 impl<'a> Parser<'a> {
-    fn parse_block_stmts_until(&mut self, mut stop: impl FnMut(TokenKind) -> bool) -> AstRange {
+    pub(super) fn parse_block(
+        &mut self,
+        close_end: bool,
+        mut stop: impl FnMut(TokenKind) -> bool,
+    ) -> AstId {
+        let start = self.curr.span;
         let mut stmts = Vec::new();
         while self.curr.kind != TokenKind::Eof && !stop(self.curr.kind) {
-            if self.curr.kind == TokenKind::Semi {
-                self.advance();
+            if self.eat(TokenKind::Semi) {
                 continue;
             }
             let before = self.curr.span;
@@ -16,47 +20,20 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
-        self.arena.alloc_list(&stmts)
+        if close_end {
+            self.expect(TokenKind::KwEnd, "E1027");
+        }
+        let stmts = self.arena.alloc_list(&stmts);
+        self.alloc_from(
+            start,
+            AstNode::Block {
+                stmts,
+            },
+        )
     }
 
     pub(super) fn parse_block_until_end(&mut self) -> AstId {
-        let start = self.curr.span;
-        let stmts = self.parse_block_stmts_until(|k| k == TokenKind::KwEnd);
-        self.expect(TokenKind::KwEnd, "E1027", "expected `end` to close block");
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
-            AstNode::Block {
-                stmts,
-            },
-            span,
-        )
-    }
-
-    pub(super) fn parse_block_until_branch_end(&mut self) -> AstId {
-        let start = self.curr.span;
-        let stmts = self.parse_block_stmts_until(|k| {
-            matches!(k, TokenKind::KwEnd | TokenKind::KwElse | TokenKind::KwElif)
-        });
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
-            AstNode::Block {
-                stmts,
-            },
-            span,
-        )
-    }
-
-    pub(super) fn parse_block_until_case_or_end(&mut self) -> AstId {
-        let start = self.curr.span;
-        let stmts =
-            self.parse_block_stmts_until(|k| matches!(k, TokenKind::KwCase | TokenKind::KwEnd));
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
-            AstNode::Block {
-                stmts,
-            },
-            span,
-        )
+        self.parse_block(true, |k| k == TokenKind::KwEnd)
     }
 
     pub(super) fn parse_stmt(&mut self) -> AstId {
@@ -70,8 +47,12 @@ impl<'a> Parser<'a> {
             TokenKind::KwConst => self.parse_var_decl(false, true),
             TokenKind::KwWhile => self.parse_while_stmt(),
             TokenKind::KwFor => self.parse_for_stmt(),
-            TokenKind::KwReturn => self.parse_return_stmt(),
-            TokenKind::KwBreak => self.parse_break_stmt(),
+            TokenKind::KwReturn => self.parse_jump_stmt(|value| AstNode::Return {
+                value,
+            }),
+            TokenKind::KwBreak => self.parse_jump_stmt(|value| AstNode::Break {
+                value,
+            }),
             TokenKind::KwContinue => {
                 let span = self.curr.span;
                 self.advance();
@@ -92,19 +73,16 @@ impl<'a> Parser<'a> {
 
     fn parse_var_decl(&mut self, is_mut: bool, is_const: bool) -> AstId {
         let start = self.curr.span;
-        self.advance(); // `let` / `var` / `const`
-
-        let Some((name, _)) = self.expect_ident("E1028", "expected variable name") else {
-            self.synchronize();
-            return self.alloc_error(start.merge(self.prev_span));
+        self.advance();
+        let name = match self.expect_ident_or_sync(start, "E1028") {
+            Ok(n) => n,
+            Err(e) => return e,
         };
-
         let ty = self.parse_opt_type_ann();
         let init = self.eat(TokenKind::Eq).then(|| self.parse_expr());
-
         self.eat(TokenKind::Semi);
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.alloc_from(
+            start,
             AstNode::VarDecl {
                 is_mut,
                 is_const,
@@ -112,65 +90,58 @@ impl<'a> Parser<'a> {
                 ty,
                 init,
             },
-            span,
         )
     }
 
     fn parse_while_stmt(&mut self) -> AstId {
         let start = self.curr.span;
-        self.advance(); // `while`
+        self.advance();
         let cond = self.parse_binary_expr(false, 0);
-        self.expect(TokenKind::KwDo, "E1029", "expected `do` after `while` condition");
+        self.expect(TokenKind::KwDo, "E1029");
         let body = self.parse_block_until_end();
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.alloc_from(
+            start,
             AstNode::While {
                 cond,
                 body,
             },
-            span,
         )
     }
 
     fn parse_for_stmt(&mut self) -> AstId {
         let start = self.curr.span;
-        self.advance(); // `for`
-
-        let Some((first, _)) = self.expect_ident("E1030", "expected loop variable after `for`")
-        else {
-            self.synchronize();
-            return self.alloc_error(start.merge(self.prev_span));
+        self.advance();
+        let first = match self.expect_ident_or_sync(start, "E1030") {
+            Ok(n) => n,
+            Err(e) => return e,
         };
-
         let (index, binding) = if self.eat(TokenKind::Comma) {
-            let Some((second, _)) = self.expect_ident("E1031", "expected value binding after `,`")
-            else {
-                self.synchronize();
-                return self.alloc_error(start.merge(self.prev_span));
-            };
-            (Some(first), second)
+            match self.expect_ident_or_sync(start, "E1031") {
+                Ok(second) => (Some(first), second),
+                Err(e) => return e,
+            }
         } else {
             (None, first)
         };
-
-        self.expect(TokenKind::KwIn, "E1032", "expected `in` in `for` loop");
+        self.expect(TokenKind::KwIn, "E1032");
         let iter = self.parse_binary_expr(false, 0);
-        self.expect(TokenKind::KwDo, "E1033", "expected `do` after `for` iterator");
+        self.expect(TokenKind::KwDo, "E1033");
         let body = self.parse_block_until_end();
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.alloc_from(
+            start,
             AstNode::For {
                 index,
                 binding,
                 iter,
                 body,
             },
-            span,
         )
     }
 
-    fn parse_opt_stmt_value(&mut self) -> Option<AstId> {
-        if matches!(
+    fn parse_jump_stmt(&mut self, make: fn(Option<AstId>) -> AstNode) -> AstId {
+        let start = self.curr.span;
+        self.advance();
+        let value = if matches!(
             self.curr.kind,
             TokenKind::Semi
                 | TokenKind::KwEnd
@@ -182,35 +153,9 @@ impl<'a> Parser<'a> {
             None
         } else {
             Some(self.parse_expr())
-        }
-    }
-
-    fn parse_return_stmt(&mut self) -> AstId {
-        let start = self.curr.span;
-        self.advance(); // `return`
-        let value = self.parse_opt_stmt_value();
+        };
         self.eat(TokenKind::Semi);
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
-            AstNode::Return {
-                value,
-            },
-            span,
-        )
-    }
-
-    fn parse_break_stmt(&mut self) -> AstId {
-        let start = self.curr.span;
-        self.advance(); // `break`
-        let value = self.parse_opt_stmt_value();
-        self.eat(TokenKind::Semi);
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
-            AstNode::Break {
-                value,
-            },
-            span,
-        )
+        self.alloc_from(start, make(value))
     }
 
     fn parse_expr_or_assign_stmt(&mut self) -> AstId {
@@ -220,23 +165,21 @@ impl<'a> Parser<'a> {
             self.advance();
             let value = self.parse_expr();
             self.eat(TokenKind::Semi);
-            let span = start.merge(self.prev_span);
-            return self.arena.alloc(
+            return self.alloc_from(
+                start,
                 AstNode::Assign {
                     target: expr,
                     op,
                     value,
                 },
-                span,
             );
         }
         self.eat(TokenKind::Semi);
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.alloc_from(
+            start,
             AstNode::ExprStmt {
                 expr,
             },
-            span,
         )
     }
 }

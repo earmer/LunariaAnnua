@@ -13,62 +13,55 @@ impl<'a> Parser<'a> {
     pub fn parse_binary_expr(&mut self, allow_trailing_do: bool, min_prec: u8) -> AstId {
         let mut lhs = self.parse_unary_expr(allow_trailing_do);
         while let Some((op, prec)) = self.curr.kind.binary_op() {
-            if prec < min_prec {
-                break;
-            }
-            // Do not consume the closing `|` of an `if cond |val| then` payload capture.
-            if self.curr.kind == TokenKind::Pipe && self.peek().kind == TokenKind::KwThen {
+            if prec < min_prec
+                || (self.curr.kind == TokenKind::Pipe && self.peek().kind == TokenKind::KwThen)
+            {
                 break;
             }
             self.advance();
-            // Left-associative: pass `prec + 1`.
             let rhs = self.parse_binary_expr(false, prec + 1);
-            let span = self.arena.span(lhs).merge(self.arena.span(rhs));
-            lhs = self.arena.alloc(
+            lhs = self.alloc_merged(
+                self.arena.span(lhs),
+                rhs,
                 AstNode::Binary {
                     op,
                     lhs,
                     rhs,
                 },
-                span,
             );
         }
-
         if min_prec == 0 && self.curr.kind == TokenKind::KwCatch {
             lhs = self.parse_catch_tail(lhs);
         }
-
         lhs
     }
 
     fn parse_catch_tail(&mut self, expr: AstId) -> AstId {
         let start = self.arena.span(expr);
-        self.advance(); // `catch`
+        self.advance();
         let binding = if self.eat(TokenKind::Pipe) {
-            let sym =
-                self.expect_ident("E1034", "expected error binding name after `|`").map(|(s, _)| s);
-            self.expect(TokenKind::Pipe, "E1035", "expected `|` after error binding");
+            let sym = self.expect_ident("E1034").map(|(s, _)| s);
+            self.expect(TokenKind::Pipe, "E1035");
             sym
         } else {
             None
         };
         let handler = if binding.is_none()
-            && self.curr.kind != TokenKind::KwDo
-            && self.curr.kind != TokenKind::LBrace
+            && !matches!(self.curr.kind, TokenKind::KwDo | TokenKind::LBrace)
         {
             self.parse_binary_expr(true, 0)
         } else {
-            self.expect(TokenKind::KwDo, "E1061", "expected `do` after `catch` (not `{}`)");
+            self.expect(TokenKind::KwDo, "E1061");
             self.parse_block_until_end()
         };
-        let span = start.merge(self.arena.span(handler));
-        self.arena.alloc(
+        self.alloc_merged(
+            start,
+            handler,
             AstNode::Catch {
                 expr,
                 binding,
                 handler,
             },
-            span,
         )
     }
 
@@ -83,23 +76,23 @@ impl<'a> Parser<'a> {
         if let Some(op) = unary_op {
             self.advance();
             let operand = self.parse_unary_expr(allow_trailing_do);
-            let span = start.merge(self.arena.span(operand));
-            return self.arena.alloc(
+            return self.alloc_merged(
+                start,
+                operand,
                 AstNode::Unary {
                     op,
                     operand,
                 },
-                span,
             );
         }
         if self.eat(TokenKind::KwTry) {
             let expr = self.parse_unary_expr(allow_trailing_do);
-            let span = start.merge(self.arena.span(expr));
-            return self.arena.alloc(
+            return self.alloc_merged(
+                start,
+                expr,
                 AstNode::Try {
                     expr,
                 },
-                span,
             );
         }
         self.parse_postfix_expr(allow_trailing_do)
@@ -108,26 +101,21 @@ impl<'a> Parser<'a> {
     fn parse_postfix_expr(&mut self, allow_trailing_do: bool) -> AstId {
         let mut lhs = self.parse_primary_expr();
         loop {
+            let lhs_span = self.arena.span(lhs);
             match self.curr.kind {
-                TokenKind::LParen => {
-                    lhs = self.parse_call_expr(lhs);
-                }
+                TokenKind::LParen => lhs = self.parse_call_expr(lhs),
                 TokenKind::Dot => {
                     self.advance();
-                    if let Some((field, f_span)) =
-                        self.expect_ident("E1036", "expected field or method name after `.`")
-                    {
-                        let span = self.arena.span(lhs).merge(f_span);
-                        lhs = self.arena.alloc(
-                            AstNode::FieldAccess {
-                                object: lhs,
-                                field,
-                            },
-                            span,
-                        );
-                    } else {
+                    let Some((field, _)) = self.expect_ident("E1036") else {
                         break;
-                    }
+                    };
+                    lhs = self.alloc_from(
+                        lhs_span,
+                        AstNode::FieldAccess {
+                            object: lhs,
+                            field,
+                        },
+                    );
                 }
                 TokenKind::LBracket => {
                     self.advance();
@@ -136,45 +124,38 @@ impl<'a> Parser<'a> {
                     } else {
                         self.parse_expr()
                     };
-                    self.expect(
-                        TokenKind::RBracket,
-                        "E1037",
-                        "expected `]` after index expression",
-                    );
-                    let span = self.arena.span(lhs).merge(self.prev_span);
-                    lhs = self.arena.alloc(
+                    self.expect(TokenKind::RBracket, "E1037");
+                    lhs = self.alloc_from(
+                        lhs_span,
                         AstNode::Index {
                             object: lhs,
                             index,
                         },
-                        span,
                     );
                 }
                 TokenKind::KwAs => {
                     self.advance();
                     let ty = self.parse_type();
-                    let span = self.arena.span(lhs).merge(self.arena.span(ty));
-                    lhs = self.arena.alloc(
+                    lhs = self.alloc_merged(
+                        lhs_span,
+                        ty,
                         AstNode::Cast {
                             expr: lhs,
                             ty,
                         },
-                        span,
                     );
                 }
-                TokenKind::LBrace => {
-                    lhs = self.parse_struct_lit(Some(lhs));
-                }
+                TokenKind::LBrace => lhs = self.parse_struct_lit(Some(lhs)),
                 TokenKind::KwDo if allow_trailing_do => {
-                    self.advance(); // `do`
+                    self.advance();
                     let block = self.parse_block_until_end();
-                    let span = self.arena.span(lhs).merge(self.arena.span(block));
-                    lhs = self.arena.alloc(
+                    lhs = self.alloc_merged(
+                        lhs_span,
+                        block,
                         AstNode::TrailingBlock {
                             expr: lhs,
                             block,
                         },
-                        span,
                     );
                 }
                 _ => break,
@@ -185,146 +166,112 @@ impl<'a> Parser<'a> {
 
     fn parse_call_expr(&mut self, callee: AstId) -> AstId {
         let start = self.arena.span(callee);
-        self.advance(); // `(`
-        let args = self.parse_comma_list(
-            TokenKind::RParen,
-            "E1038",
-            "expected `)` after call arguments",
-            |p| {
-                let arg_start = p.curr.span;
-                let (name, value) = if let TokenKind::Ident(sym) = p.curr.kind
-                    && p.peek().kind == TokenKind::Eq
-                {
-                    p.advance(); // ident
-                    p.advance(); // `=`
-                    (Some(sym), p.parse_expr())
-                } else {
-                    (None, p.parse_expr())
-                };
-                let arg_span = arg_start.merge(p.arena.span(value));
-                Some(p.arena.alloc(
-                    AstNode::CallArg {
-                        name,
-                        value,
-                    },
-                    arg_span,
-                ))
-            },
-        );
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.advance();
+        let args = self.parse_comma_list(TokenKind::RParen, "E1038", |p| {
+            let arg_start = p.curr.span;
+            let name = if let TokenKind::Ident(sym) = p.curr.kind
+                && p.peek().kind == TokenKind::Eq
+            {
+                p.advance();
+                p.advance();
+                Some(sym)
+            } else {
+                None
+            };
+            let value = p.parse_expr();
+            Some(p.alloc_merged(
+                arg_start,
+                value,
+                AstNode::CallArg {
+                    name,
+                    value,
+                },
+            ))
+        });
+        self.alloc_from(
+            start,
             AstNode::Call {
                 callee,
                 args,
                 trailing_block: None,
             },
-            span,
         )
     }
 
     fn parse_struct_lit(&mut self, ty: Option<AstId>) -> AstId {
         let start = ty.map_or(self.curr.span, |id| self.arena.span(id));
-        self.advance(); // `{`
-        let fields = self.parse_comma_list(
-            TokenKind::RBrace,
-            "E1040",
-            "expected `}` after struct literal",
-            |p| {
-                let f_start = p.curr.span;
-                let (name, _) = p.expect_ident("E1039", "expected field name in struct literal")?;
-                let value = if p.eat(TokenKind::Eq) {
-                    p.parse_expr()
-                } else {
-                    // Shorthand `{ x, y }`
-                    p.arena.alloc(AstNode::Ident(name), f_start)
-                };
-                let f_span = f_start.merge(p.arena.span(value));
-                Some(p.arena.alloc(
-                    AstNode::StructLitField {
-                        name,
-                        value,
-                    },
-                    f_span,
-                ))
-            },
-        );
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.advance();
+        let fields = self.parse_comma_list(TokenKind::RBrace, "E1040", |p| {
+            let f_start = p.curr.span;
+            let (name, _) = p.expect_ident("E1039")?;
+            let value = if p.eat(TokenKind::Eq) {
+                p.parse_expr()
+            } else {
+                p.arena.alloc(AstNode::Ident(name), f_start)
+            };
+            Some(p.alloc_merged(
+                f_start,
+                value,
+                AstNode::StructLitField {
+                    name,
+                    value,
+                },
+            ))
+        });
+        self.alloc_from(
+            start,
             AstNode::StructLit {
                 ty,
                 fields,
             },
-            span,
         )
     }
 
     fn parse_brace_lit(&mut self) -> AstId {
         let start = self.curr.span;
-        // Lookahead: `{ ident = ... }` or `{ ident, ... }` is an anonymous struct literal;
-        // otherwise map literal `{ key = value, ... }`.
         if matches!(self.peek().kind, TokenKind::Ident(_)) {
             return self.parse_struct_lit(None);
         }
-        self.advance(); // `{`
-        let entries = self.parse_comma_list(
-            TokenKind::RBrace,
-            "E1042",
-            "expected `}` after map literal",
-            |p| {
-                let e_start = p.curr.span;
-                let key = p.parse_expr();
-                p.expect(TokenKind::Eq, "E1041", "expected `=` between map key and value");
-                let value = p.parse_expr();
-                let e_span = e_start.merge(p.arena.span(value));
-                Some(p.arena.alloc(
-                    AstNode::MapEntry {
-                        key,
-                        value,
-                    },
-                    e_span,
-                ))
-            },
-        );
-        let span = start.merge(self.prev_span);
-        self.arena.alloc(
+        self.advance();
+        let entries = self.parse_comma_list(TokenKind::RBrace, "E1042", |p| {
+            let e_start = p.curr.span;
+            let key = p.parse_expr();
+            p.expect(TokenKind::Eq, "E1041");
+            let value = p.parse_expr();
+            Some(p.alloc_merged(
+                e_start,
+                value,
+                AstNode::MapEntry {
+                    key,
+                    value,
+                },
+            ))
+        });
+        self.alloc_from(
+            start,
             AstNode::MapLit {
                 entries,
             },
-            span,
         )
     }
 
     fn parse_primary_expr(&mut self) -> AstId {
         let tok = self.curr;
+        let simple = match tok.kind {
+            TokenKind::IntLit(v) => Some(AstNode::IntLit(v)),
+            TokenKind::FloatLit(v) => Some(AstNode::FloatLit(v)),
+            TokenKind::StrLit(s) => Some(AstNode::StrLit(s)),
+            TokenKind::KwTrue => Some(AstNode::BoolLit(true)),
+            TokenKind::KwFalse => Some(AstNode::BoolLit(false)),
+            TokenKind::KwNil => Some(AstNode::NilLit),
+            TokenKind::Ident(sym) => Some(AstNode::Ident(sym)),
+            _ => None,
+        };
+        if let Some(node) = simple {
+            self.advance();
+            return self.arena.alloc(node, tok.span);
+        }
         match tok.kind {
-            TokenKind::IntLit(v) => {
-                self.advance();
-                self.arena.alloc(AstNode::IntLit(v), tok.span)
-            }
-            TokenKind::FloatLit(v) => {
-                self.advance();
-                self.arena.alloc(AstNode::FloatLit(v), tok.span)
-            }
-            TokenKind::StrLit(s) => {
-                self.advance();
-                self.arena.alloc(AstNode::StrLit(s), tok.span)
-            }
-            TokenKind::KwTrue => {
-                self.advance();
-                self.arena.alloc(AstNode::BoolLit(true), tok.span)
-            }
-            TokenKind::KwFalse => {
-                self.advance();
-                self.arena.alloc(AstNode::BoolLit(false), tok.span)
-            }
-            TokenKind::KwNil => {
-                self.advance();
-                self.arena.alloc(AstNode::NilLit, tok.span)
-            }
-            TokenKind::Ident(sym) => {
-                self.advance();
-                self.arena.alloc(AstNode::Ident(sym), tok.span)
-            }
             TokenKind::KwWeak => {
                 self.advance();
                 let sym = self.lexer.interner_mut().intern("weak");
@@ -332,41 +279,32 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Dot => {
                 self.advance();
-                if let Some((name, end_span)) =
-                    self.expect_ident("E1062", "expected enum variant name after `.`")
-                {
-                    let span = tok.span.merge(end_span);
-                    self.arena.alloc(
+                if let Some((name, _)) = self.expect_ident("E1062") {
+                    self.alloc_from(
+                        tok.span,
                         AstNode::EnumShorthand {
                             name,
                         },
-                        span,
                     )
                 } else {
-                    self.alloc_error(tok.span)
+                    self.arena.alloc(AstNode::Error, tok.span)
                 }
             }
             TokenKind::LParen => {
                 self.advance();
                 let expr = self.parse_expr();
-                self.expect(TokenKind::RParen, "E1043", "expected `)` after expression");
+                self.expect(TokenKind::RParen, "E1043");
                 expr
             }
             TokenKind::LBracket => {
-                let start = tok.span;
                 self.advance();
-                let elems = self.parse_comma_list(
-                    TokenKind::RBracket,
-                    "E1044",
-                    "expected `]` after array literal",
-                    |p| Some(p.parse_expr()),
-                );
-                let span = start.merge(self.prev_span);
-                self.arena.alloc(
+                let elems =
+                    self.parse_comma_list(TokenKind::RBracket, "E1044", |p| Some(p.parse_expr()));
+                self.alloc_from(
+                    tok.span,
                     AstNode::ArrayLit {
                         elems,
                     },
-                    span,
                 )
             }
             TokenKind::LBrace => self.parse_brace_lit(),
@@ -375,9 +313,9 @@ impl<'a> Parser<'a> {
             TokenKind::KwFn => self.parse_fn_closure(),
             TokenKind::Pipe | TokenKind::PipePipe => self.parse_pipe_closure(),
             _ => {
-                self.error_here("E1045", "expected expression");
+                self.error_code("E1045");
                 self.advance();
-                self.alloc_error(tok.span)
+                self.arena.alloc(AstNode::Error, tok.span)
             }
         }
     }

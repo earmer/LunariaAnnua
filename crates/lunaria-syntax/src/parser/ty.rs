@@ -1,126 +1,90 @@
 use super::Parser;
 use crate::ast::{AstId, AstNode};
+use crate::span::Span;
 use crate::token::TokenKind;
 
 impl<'a> Parser<'a> {
+    fn parse_prefix_type(&mut self, start: Span, make: fn(AstId) -> AstNode) -> AstId {
+        self.advance();
+        let inner = self.parse_type();
+        self.alloc_merged(start, inner, make(inner))
+    }
+
     /// Parses a `.luna` type expression (`[]T`, `[..]T`, `[K]V`, `?T`, `!T`, `weak ?T`, `fn(...) -> R`, named).
     pub fn parse_type(&mut self) -> AstId {
         let start = self.curr.span;
         match self.curr.kind {
-            TokenKind::KwWeak => {
-                self.advance();
-                let inner = self.parse_type();
-                let span = start.merge(self.arena.span(inner));
-                self.arena.alloc(
-                    AstNode::TypeWeak {
-                        inner,
-                    },
-                    span,
-                )
-            }
-            TokenKind::Question => {
-                self.advance();
-                let inner = self.parse_type();
-                let span = start.merge(self.arena.span(inner));
-                self.arena.alloc(
-                    AstNode::TypeOptional {
-                        inner,
-                    },
-                    span,
-                )
-            }
-            TokenKind::Bang => {
-                self.advance();
-                let inner = self.parse_type();
-                let span = start.merge(self.arena.span(inner));
-                self.arena.alloc(
-                    AstNode::TypeResult {
-                        inner,
-                    },
-                    span,
-                )
-            }
+            TokenKind::KwWeak => self.parse_prefix_type(start, |inner| AstNode::TypeWeak {
+                inner,
+            }),
+            TokenKind::Question => self.parse_prefix_type(start, |inner| AstNode::TypeOptional {
+                inner,
+            }),
+            TokenKind::Bang => self.parse_prefix_type(start, |inner| AstNode::TypeResult {
+                inner,
+            }),
             TokenKind::LBracket => {
                 self.advance();
                 if self.eat(TokenKind::RBracket) {
                     let elem = self.parse_type();
-                    let span = start.merge(self.arena.span(elem));
-                    self.arena.alloc(
+                    self.alloc_merged(
+                        start,
+                        elem,
                         AstNode::TypeSlice {
                             elem,
                         },
-                        span,
                     )
                 } else if self.eat(TokenKind::DotDot) {
-                    self.expect(
-                        TokenKind::RBracket,
-                        "E1021",
-                        "expected `]` in dynamic array type `[..]T`",
-                    );
+                    self.expect(TokenKind::RBracket, "E1021");
                     let elem = self.parse_type();
-                    let span = start.merge(self.arena.span(elem));
-                    self.arena.alloc(
+                    self.alloc_merged(
+                        start,
+                        elem,
                         AstNode::TypeDynArray {
                             elem,
                         },
-                        span,
                     )
                 } else {
                     let key = self.parse_type();
-                    self.expect(
-                        TokenKind::RBracket,
-                        "E1022",
-                        "expected `]` after map key type `[K]V`",
-                    );
+                    self.expect(TokenKind::RBracket, "E1022");
                     let value = self.parse_type();
-                    let span = start.merge(self.arena.span(value));
-                    self.arena.alloc(
+                    self.alloc_merged(
+                        start,
+                        value,
                         AstNode::TypeMap {
                             key,
                             value,
                         },
-                        span,
                     )
                 }
             }
             TokenKind::KwFn => {
                 self.advance();
-                self.expect(TokenKind::LParen, "E1023", "expected `(` in function type");
-                let params = self.parse_comma_list(
-                    TokenKind::RParen,
-                    "E1024",
-                    "expected `)` in function type",
-                    |p| Some(p.parse_type()),
-                );
+                self.expect(TokenKind::LParen, "E1023");
+                let params =
+                    self.parse_comma_list(TokenKind::RParen, "E1024", |p| Some(p.parse_type()));
                 let ret = self.parse_opt_ret_type();
-                let span = start.merge(self.prev_span);
-                self.arena.alloc(
+                self.alloc_from(
+                    start,
                     AstNode::TypeFn {
                         params,
                         ret,
                     },
-                    span,
                 )
             }
             TokenKind::Ident(sym) => {
-                let first_span = self.curr.span;
                 self.advance();
-                let path = self.parse_ident_path_tail(
-                    (sym, first_span),
-                    "E1025",
-                    "expected type segment after `.`",
-                );
-                let span = start.merge(self.prev_span);
-                self.arena.alloc(
+                let path = self.parse_ident_path_tail((sym, start), "E1025");
+                self.alloc_from(
+                    start,
                     AstNode::TypeNamed {
                         path,
                     },
-                    span,
                 )
             }
             _ => {
-                self.error_here("E1026", "expected type");
-                self.alloc_error(start)
+                self.error_code("E1026");
+                self.arena.alloc(AstNode::Error, start)
             }
         }
     }

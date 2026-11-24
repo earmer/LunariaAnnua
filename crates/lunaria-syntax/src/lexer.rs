@@ -2,6 +2,45 @@ use crate::diagnostic::Diagnostics;
 use crate::span::{Interner, Span};
 use crate::token::{Token, TokenKind};
 
+const KEYWORDS: &[(&[u8], TokenKind)] = &[
+    (b"let", TokenKind::KwLet),
+    (b"var", TokenKind::KwVar),
+    (b"const", TokenKind::KwConst),
+    (b"fn", TokenKind::KwFn),
+    (b"struct", TokenKind::KwStruct),
+    (b"ref", TokenKind::KwRef),
+    (b"enum", TokenKind::KwEnum),
+    (b"interface", TokenKind::KwInterface),
+    (b"match", TokenKind::KwMatch),
+    (b"case", TokenKind::KwCase),
+    (b"if", TokenKind::KwIf),
+    (b"then", TokenKind::KwThen),
+    (b"else", TokenKind::KwElse),
+    (b"elif", TokenKind::KwElif),
+    (b"elseif", TokenKind::KwElif),
+    (b"while", TokenKind::KwWhile),
+    (b"for", TokenKind::KwFor),
+    (b"in", TokenKind::KwIn),
+    (b"do", TokenKind::KwDo),
+    (b"end", TokenKind::KwEnd),
+    (b"return", TokenKind::KwReturn),
+    (b"break", TokenKind::KwBreak),
+    (b"continue", TokenKind::KwContinue),
+    (b"try", TokenKind::KwTry),
+    (b"catch", TokenKind::KwCatch),
+    (b"import", TokenKind::KwImport),
+    (b"as", TokenKind::KwAs),
+    (b"pub", TokenKind::KwPub),
+    (b"weak", TokenKind::KwWeak),
+    (b"inline", TokenKind::KwInline),
+    (b"true", TokenKind::KwTrue),
+    (b"false", TokenKind::KwFalse),
+    (b"nil", TokenKind::KwNil),
+    (b"and", TokenKind::KwAnd),
+    (b"or", TokenKind::KwOr),
+    (b"not", TokenKind::KwNot),
+];
+
 /// Zero-allocation streaming lexer over `&[u8]` with `lasso` string interning.
 pub struct Lexer<'a> {
     src: &'a [u8],
@@ -37,27 +76,11 @@ impl<'a> Lexer<'a> {
         self.interner
     }
 
-    /// Returns the current byte without advancing, or `None` at EOF.
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
 
-    /// Returns the byte at `pos + offset` without advancing.
-    #[inline]
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.src.get(self.pos + offset).copied()
-    }
-
-    /// Advances by one byte and returns it.
-    #[inline]
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    /// Consumes `expected` if it is the next byte.
     #[inline]
     fn eat(&mut self, expected: u8) -> bool {
         if self.peek() == Some(expected) {
@@ -68,66 +91,65 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Skips whitespace and comments (`-- ...`, `// ...`, and nested `/* ... */`).
+    #[inline]
+    fn eat_pair(&mut self, a: u8, b: u8) -> bool {
+        if self.src.get(self.pos..self.pos + 2) == Some(&[a, b]) {
+            self.pos += 2;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn eat_map(&mut self, opts: &[(u8, TokenKind)], fallback: TokenKind) -> TokenKind {
+        for &(b, kind) in opts {
+            if self.eat(b) {
+                return kind;
+            }
+        }
+        fallback
+    }
+
+    #[inline]
+    fn skip_while(&mut self, mut pred: impl FnMut(u8) -> bool) {
+        while let Some(b) = self.peek() {
+            if !pred(b) {
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn err(&self, diags: &mut Diagnostics, start: u32, code: &str, msg: &str) -> TokenKind {
+        diags.error(self.src, code, msg, Span::new(start, self.pos as u32));
+        TokenKind::Error
+    }
+
     fn skip_trivia(&mut self, diags: &mut Diagnostics) {
         loop {
-            while let Some(b) = self.peek() {
-                if b.is_ascii_whitespace() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-
-            if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'-') {
-                self.pos += 2;
-                while let Some(b) = self.peek() {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
-                }
+            self.skip_while(|b| b.is_ascii_whitespace());
+            if self.eat_pair(b'-', b'-') || self.eat_pair(b'/', b'/') {
+                self.skip_while(|b| b != b'\n');
                 continue;
             }
-
-            if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'/') {
-                self.pos += 2;
-                while let Some(b) = self.peek() {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'*') {
-                let start = self.pos as u32;
-                self.pos += 2;
+            if self.eat_pair(b'/', b'*') {
+                let start = (self.pos - 2) as u32;
                 let mut depth = 1u32;
                 while depth > 0 {
-                    match (self.peek(), self.peek_at(1)) {
-                        (Some(b'/'), Some(b'*')) => {
-                            self.pos += 2;
-                            depth += 1;
-                        }
-                        (Some(b'*'), Some(b'/')) => {
-                            self.pos += 2;
-                            depth -= 1;
-                        }
-                        (Some(_), _) => {
-                            self.pos += 1;
-                        }
-                        (None, _) => {
-                            let span = Span::new(start, self.pos as u32);
-                            diags.error(self.src, "E0001", "unterminated block comment", span);
-                            break;
-                        }
+                    if self.eat_pair(b'/', b'*') {
+                        depth += 1;
+                    } else if self.eat_pair(b'*', b'/') {
+                        depth -= 1;
+                    } else if self.pos < self.src.len() {
+                        self.pos += 1;
+                    } else {
+                        self.err(diags, start, "E0001", "unterminated block comment");
+                        break;
                     }
                 }
                 continue;
             }
-
             break;
         }
     }
@@ -135,14 +157,14 @@ impl<'a> Lexer<'a> {
     /// Scans and returns the next token.
     pub fn next_token(&mut self, diags: &mut Diagnostics) -> Token {
         self.skip_trivia(diags);
-
         let start = self.pos as u32;
-        let Some(b) = self.bump() else {
+        let Some(b) = self.peek() else {
             return Token {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start),
             };
         };
+        self.pos += 1;
 
         let kind = match b {
             b'(' => TokenKind::LParen,
@@ -154,126 +176,33 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
-            b'?' => {
-                if self.eat(b'?') {
-                    TokenKind::QuestionQuestion
-                } else {
-                    TokenKind::Question
-                }
-            }
             b'@' => TokenKind::At,
             b'~' => TokenKind::Tilde,
             b'^' => TokenKind::Caret,
-
-            b'.' => {
-                if self.eat(b'.') {
-                    if self.eat(b'=') {
-                        TokenKind::DotDotEq
-                    } else {
-                        TokenKind::DotDot
-                    }
-                } else {
-                    TokenKind::Dot
-                }
-            }
-
-            b'+' => {
-                if self.eat(b'=') {
-                    TokenKind::PlusEq
-                } else {
-                    TokenKind::Plus
-                }
-            }
-            b'-' => {
-                if self.eat(b'>') {
-                    TokenKind::Arrow
-                } else if self.eat(b'=') {
-                    TokenKind::MinusEq
-                } else {
-                    TokenKind::Minus
-                }
-            }
-            b'*' => {
-                if self.eat(b'=') {
-                    TokenKind::StarEq
-                } else {
-                    TokenKind::Star
-                }
-            }
-            b'/' => {
-                if self.eat(b'=') {
-                    TokenKind::SlashEq
-                } else {
-                    TokenKind::Slash
-                }
-            }
-            b'%' => {
-                if self.eat(b'=') {
-                    TokenKind::PercentEq
-                } else {
-                    TokenKind::Percent
-                }
-            }
+            b'?' => self.eat_map(&[(b'?', TokenKind::QuestionQuestion)], TokenKind::Question),
+            b'+' => self.eat_map(&[(b'=', TokenKind::PlusEq)], TokenKind::Plus),
+            b'*' => self.eat_map(&[(b'=', TokenKind::StarEq)], TokenKind::Star),
+            b'/' => self.eat_map(&[(b'=', TokenKind::SlashEq)], TokenKind::Slash),
+            b'%' => self.eat_map(&[(b'=', TokenKind::PercentEq)], TokenKind::Percent),
+            b'!' => self.eat_map(&[(b'=', TokenKind::BangEq)], TokenKind::Bang),
+            b'&' => self.eat_map(&[(b'&', TokenKind::AmpAmp)], TokenKind::Amp),
+            b'|' => self.eat_map(&[(b'|', TokenKind::PipePipe)], TokenKind::Pipe),
+            b'-' => self
+                .eat_map(&[(b'>', TokenKind::Arrow), (b'=', TokenKind::MinusEq)], TokenKind::Minus),
             b'=' => {
-                if self.eat(b'=') {
-                    TokenKind::EqEq
-                } else if self.eat(b'>') {
-                    TokenKind::FatArrow
-                } else {
-                    TokenKind::Eq
-                }
+                self.eat_map(&[(b'=', TokenKind::EqEq), (b'>', TokenKind::FatArrow)], TokenKind::Eq)
             }
-            b'!' => {
-                if self.eat(b'=') {
-                    TokenKind::BangEq
-                } else {
-                    TokenKind::Bang
-                }
+            b'<' => self.eat_map(&[(b'=', TokenKind::LtEq), (b'<', TokenKind::Shl)], TokenKind::Lt),
+            b'>' => self.eat_map(&[(b'=', TokenKind::GtEq), (b'>', TokenKind::Shr)], TokenKind::Gt),
+            b'.' if self.eat(b'.') => {
+                self.eat_map(&[(b'=', TokenKind::DotDotEq)], TokenKind::DotDot)
             }
-            b'<' => {
-                if self.eat(b'=') {
-                    TokenKind::LtEq
-                } else if self.eat(b'<') {
-                    TokenKind::Shl
-                } else {
-                    TokenKind::Lt
-                }
-            }
-            b'>' => {
-                if self.eat(b'=') {
-                    TokenKind::GtEq
-                } else if self.eat(b'>') {
-                    TokenKind::Shr
-                } else {
-                    TokenKind::Gt
-                }
-            }
-            b'&' => {
-                if self.eat(b'&') {
-                    TokenKind::AmpAmp
-                } else {
-                    TokenKind::Amp
-                }
-            }
-            b'|' => {
-                if self.eat(b'|') {
-                    TokenKind::PipePipe
-                } else {
-                    TokenKind::Pipe
-                }
-            }
-
+            b'.' => TokenKind::Dot,
             b'"' => self.lex_string(start, diags),
             b'0'..=b'9' => self.lex_number(start, b, diags),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(start),
-
-            _ => {
-                let span = Span::new(start, self.pos as u32);
-                diags.error(self.src, "E0002", format!("unexpected character 0x{b:02X}"), span);
-                TokenKind::Error
-            }
+            _ => self.err(diags, start, "E0002", &format!("unexpected character 0x{b:02X}")),
         };
-
         Token {
             kind,
             span: Span::new(start, self.pos as u32),
@@ -281,237 +210,108 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_ident_or_keyword(&mut self, start: u32) -> TokenKind {
-        while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
+        self.skip_while(|b| b.is_ascii_alphanumeric() || b == b'_');
         let slice = &self.src[start as usize..self.pos];
-        match slice {
-            b"let" => TokenKind::KwLet,
-            b"var" => TokenKind::KwVar,
-            b"const" => TokenKind::KwConst,
-            b"fn" => TokenKind::KwFn,
-            b"struct" => TokenKind::KwStruct,
-            b"ref" => TokenKind::KwRef,
-            b"enum" => TokenKind::KwEnum,
-            b"interface" => TokenKind::KwInterface,
-            b"match" => TokenKind::KwMatch,
-            b"case" => TokenKind::KwCase,
-            b"if" => TokenKind::KwIf,
-            b"then" => TokenKind::KwThen,
-            b"else" => TokenKind::KwElse,
-            b"elif" | b"elseif" => TokenKind::KwElif,
-            b"while" => TokenKind::KwWhile,
-            b"for" => TokenKind::KwFor,
-            b"in" => TokenKind::KwIn,
-            b"do" => TokenKind::KwDo,
-            b"end" => TokenKind::KwEnd,
-            b"return" => TokenKind::KwReturn,
-            b"break" => TokenKind::KwBreak,
-            b"continue" => TokenKind::KwContinue,
-            b"try" => TokenKind::KwTry,
-            b"catch" => TokenKind::KwCatch,
-            b"import" => TokenKind::KwImport,
-            b"as" => TokenKind::KwAs,
-            b"pub" => TokenKind::KwPub,
-            b"weak" => TokenKind::KwWeak,
-            b"inline" => TokenKind::KwInline,
-            b"true" => TokenKind::KwTrue,
-            b"false" => TokenKind::KwFalse,
-            b"nil" => TokenKind::KwNil,
-            b"and" => TokenKind::KwAnd,
-            b"or" => TokenKind::KwOr,
-            b"not" => TokenKind::KwNot,
-            _ => {
-                // Identifiers are strictly ASCII bytes, so UTF-8 conversion is infallible.
-                let text = core::str::from_utf8(slice).unwrap_or("");
-                TokenKind::Ident(self.interner.intern(text))
-            }
+        if let Some(&(_, kw)) = KEYWORDS.iter().find(|&&(kw, _)| kw == slice) {
+            return kw;
         }
+        let text = core::str::from_utf8(slice).unwrap_or("");
+        TokenKind::Ident(self.interner.intern(text))
     }
 
     fn lex_number(&mut self, start: u32, first: u8, diags: &mut Diagnostics) -> TokenKind {
-        if first == b'0' {
-            match self.peek() {
-                Some(b'x' | b'X') => {
-                    self.pos += 1;
-                    return self.lex_radix_int(start, 16, diags);
-                }
-                Some(b'b' | b'B') => {
-                    self.pos += 1;
-                    return self.lex_radix_int(start, 2, diags);
-                }
-                Some(b'o' | b'O') => {
-                    self.pos += 1;
-                    return self.lex_radix_int(start, 8, diags);
-                }
-                _ => {}
+        if first == b'0'
+            && let Some(radix) = match self.peek() {
+                Some(b'x' | b'X') => Some(16),
+                Some(b'b' | b'B') => Some(2),
+                Some(b'o' | b'O') => Some(8),
+                _ => None,
             }
+        {
+            self.pos += 1;
+            let digits_start = self.pos;
+            self.skip_while(|b| b == b'_' || (b as char).is_digit(radix));
+            let raw = &self.src[digits_start..self.pos];
+            if !raw.iter().any(|&b| b != b'_') {
+                return self.err(diags, start, "E0005", "expected digits after radix prefix");
+            }
+            return self.parse_int(start, raw, i64::from(radix), diags);
         }
 
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() || b == b'_' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-
+        self.skip_while(|b| b.is_ascii_digit() || b == b'_');
         let mut is_float = false;
-        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+        if self.peek() == Some(b'.')
+            && self.src.get(self.pos + 1).is_some_and(|c| c.is_ascii_digit())
+        {
             is_float = true;
             self.pos += 1;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() || b == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.skip_while(|b| b.is_ascii_digit() || b == b'_');
         }
-
         if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() || b == b'_' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.skip_while(|b| b.is_ascii_digit() || b == b'_');
         }
 
         let raw = &self.src[start as usize..self.pos];
-        let text = core::str::from_utf8(raw).unwrap_or("");
-        if is_float {
-            let clean: String = text.chars().filter(|&c| c != '_').collect();
-            match clean.parse::<f64>() {
-                Ok(val) => TokenKind::FloatLit(val),
-                Err(_) => {
-                    let span = Span::new(start, self.pos as u32);
-                    diags.error(self.src, "E0003", "invalid float literal", span);
-                    TokenKind::Error
-                }
-            }
-        } else {
-            let mut value: i64 = 0;
-            for &b in raw {
-                if b == b'_' {
-                    continue;
-                }
-                let digit = i64::from(b - b'0');
-                match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
-                    Some(next) => value = next,
-                    None => {
-                        let span = Span::new(start, self.pos as u32);
-                        diags.error(self.src, "E0004", "integer literal overflow", span);
-                        return TokenKind::Error;
-                    }
-                }
-            }
-            TokenKind::IntLit(value)
+        if !is_float {
+            return self.parse_int(start, raw, 10, diags);
+        }
+        let clean: String =
+            core::str::from_utf8(raw).unwrap_or("").chars().filter(|&c| c != '_').collect();
+        match clean.parse::<f64>() {
+            Ok(val) => TokenKind::FloatLit(val),
+            Err(_) => self.err(diags, start, "E0003", "invalid float literal"),
         }
     }
 
-    fn lex_radix_int(&mut self, start: u32, radix: u32, diags: &mut Diagnostics) -> TokenKind {
-        let digits_start = self.pos;
+    fn parse_int(&self, start: u32, raw: &[u8], radix: i64, diags: &mut Diagnostics) -> TokenKind {
         let mut value: i64 = 0;
-        let mut has_digit = false;
-
-        while let Some(b) = self.peek() {
-            if b == b'_' {
-                self.pos += 1;
+        for &b in raw {
+            let Some(digit) = (b as char).to_digit(radix as u32) else {
                 continue;
-            }
-            let Some(digit) = (b as char).to_digit(radix) else {
-                break;
             };
-            self.pos += 1;
-            has_digit = true;
-            match value.checked_mul(i64::from(radix)).and_then(|v| v.checked_add(i64::from(digit)))
-            {
-                Some(next) => value = next,
-                None => {
-                    let span = Span::new(start, self.pos as u32);
-                    diags.error(self.src, "E0004", "integer literal overflow", span);
-                    return TokenKind::Error;
-                }
-            }
+            let Some(next) = value.checked_mul(radix).and_then(|v| v.checked_add(i64::from(digit)))
+            else {
+                return self.err(diags, start, "E0004", "integer literal overflow");
+            };
+            value = next;
         }
-
-        if !has_digit || self.pos == digits_start {
-            let span = Span::new(start, self.pos as u32);
-            diags.error(self.src, "E0005", "expected digits after radix prefix", span);
-            return TokenKind::Error;
-        }
-
         TokenKind::IntLit(value)
     }
 
     fn lex_string(&mut self, start: u32, diags: &mut Diagnostics) -> TokenKind {
         let content_start = self.pos;
         let mut has_escape = false;
-
         while let Some(b) = self.peek() {
             match b {
                 b'"' => {
-                    let content_end = self.pos;
+                    let raw = &self.src[content_start..self.pos];
                     self.pos += 1;
-                    if !has_escape {
-                        let slice = &self.src[content_start..content_end];
-                        let text = match core::str::from_utf8(slice) {
-                            Ok(s) => s,
-                            Err(_) => {
-                                let span = Span::new(start, self.pos as u32);
-                                diags.error(
-                                    self.src,
-                                    "E0006",
-                                    "invalid UTF-8 in string literal",
-                                    span,
-                                );
-                                return TokenKind::Error;
-                            }
-                        };
-                        return TokenKind::StrLit(self.interner.intern(text));
-                    }
-                    let unescaped = match unescape_string(&self.src[content_start..content_end]) {
-                        Ok(s) => s,
-                        Err(msg) => {
-                            let span = Span::new(start, self.pos as u32);
-                            diags.error(self.src, "E0007", msg, span);
-                            return TokenKind::Error;
-                        }
+                    let text = if !has_escape {
+                        core::str::from_utf8(raw)
+                            .map(str::to_owned)
+                            .map_err(|_| ("E0006", "invalid UTF-8 in string literal"))
+                    } else {
+                        unescape_string(raw).map_err(|msg| ("E0007", msg))
                     };
-                    return TokenKind::StrLit(self.interner.intern(&unescaped));
+                    return match text {
+                        Ok(s) => TokenKind::StrLit(self.interner.intern(&s)),
+                        Err((code, msg)) => self.err(diags, start, code, msg),
+                    };
                 }
                 b'\\' => {
                     has_escape = true;
-                    self.pos += 1;
-                    if self.peek().is_some() {
-                        self.pos += 1;
-                    }
+                    self.pos += 1 + usize::from(self.peek().is_some());
                 }
-                b'\n' => {
-                    let span = Span::new(start, self.pos as u32);
-                    diags.error(self.src, "E0008", "unterminated string literal", span);
-                    return TokenKind::Error;
-                }
-                _ => {
-                    self.pos += 1;
-                }
+                b'\n' => break,
+                _ => self.pos += 1,
             }
         }
-
-        let span = Span::new(start, self.pos as u32);
-        diags.error(self.src, "E0008", "unterminated string literal", span);
-        TokenKind::Error
+        self.err(diags, start, "E0008", "unterminated string literal")
     }
 }
 
@@ -524,16 +324,16 @@ fn unescape_string(bytes: &[u8]) -> Result<String, &'static str> {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('0') => out.push('\0'),
+        out.push(match chars.next() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('\\') => '\\',
+            Some('"') => '"',
+            Some('0') => '\0',
             Some(_) => return Err("unknown escape sequence"),
             None => return Err("unterminated escape sequence"),
-        }
+        });
     }
     Ok(out)
 }
