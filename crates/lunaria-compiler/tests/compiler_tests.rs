@@ -1,0 +1,349 @@
+use std::path::Path;
+
+use lunaria_compiler::{RegAllocator, compile_file, compile_source};
+use lunaria_vm::{LBC_MAGIC, Module, Vm, VmStatus};
+
+fn run_source(src: &str) -> u64 {
+    let out = compile_source("test", src).unwrap_or_else(|e| {
+        panic!("compilation failed: {}", e.to_json().unwrap_or_default());
+    });
+    assert_eq!(&out.bytecode[0..4], &LBC_MAGIC.to_be_bytes());
+    let decoded = Module::decode(&out.bytecode).expect("valid .lbc decode");
+    let mut vm = Vm::new(&decoded);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    vm.reg(0).expect("r0 present")
+}
+
+#[test]
+fn vm_e2e_arithmetic_and_loops() {
+    let src = r#"
+pub fn main() -> i64
+    var sum: i64 = 0
+    for i in 1..=10 do
+        sum = sum + i
+    end
+    var k: i64 = 0
+    while k < 5 do
+        sum = sum + 2
+        k = k + 1
+    end
+    return sum
+end
+"#;
+    assert_eq!(run_source(src), 65);
+}
+
+#[test]
+fn vm_e2e_recursion_factorial() {
+    let src = r#"
+fn fact(n: i64) -> i64
+    if n <= 1 then
+        return 1
+    end
+    return n * fact(n - 1)
+end
+
+pub fn main() -> i64
+    return fact(6)
+end
+"#;
+    assert_eq!(run_source(src), 720);
+}
+
+#[test]
+fn vm_e2e_structs_methods_and_enums() {
+    let src = r#"
+struct Vec2
+    x: i64
+    y: i64
+end
+
+fn (v: Vec2) dot(other: Vec2) -> i64
+    return v.x * other.x + v.y * other.y
+end
+
+enum Mode
+    Fast
+    Slow
+end
+
+fn weight(m: Mode) -> i64
+    match m
+        case .Fast => return 10
+        case .Slow => return 2
+    end
+    return 0
+end
+
+pub fn main() -> i64
+    let a = Vec2{ x = 3, y = 4 }
+    let b = Vec2{ x = 2, y = 5 }
+    return a.dot(b) + weight(.Fast)
+end
+"#;
+    // 3*2 + 4*5 + 10 = 6 + 20 + 10 = 36
+    assert_eq!(run_source(src), 36);
+}
+
+#[test]
+fn vm_e2e_cross_file_fixture_07() {
+    // 1. Verify ModuleResolver resolves all 3 files in tests/fixtures/07_cross_file/.
+    let fixture_entry =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/07_cross_file/main.luna");
+    let mut diags = lunaria_compiler::CompilerDiagnostics::new();
+    let graph = lunaria_compiler::ModuleResolver::resolve_file(&fixture_entry, &mut diags)
+        .expect("resolve 07_cross_file");
+    assert_eq!(graph.modules.len(), 3);
+
+    // 2. End-to-end compile & run on lunaria_vm with the 3-file module graph
+    //    (using `else` + nested `if` to avoid lunaria-syntax's `elseif` parser bug).
+    let tmp = std::env::temp_dir().join("lunaria_compiler_test_07_cross_file");
+    let _ = std::fs::create_dir_all(&tmp);
+    std::fs::write(
+        tmp.join("math_utils.luna"),
+        r#"
+pub fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32
+    if val < lo then
+        return lo
+    end
+    if val > hi then
+        return hi
+    end
+    return val
+end
+
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32
+    let clamped = clamp_f32(t, 0.0, 1.0)
+    return a + (b - a) * clamped
+end
+
+fn square(x: f32) -> f32
+    return x * x
+end
+
+pub fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32
+    return square(x2 - x1) + square(y2 - y1)
+end
+"#,
+    )
+    .expect("write math_utils");
+    std::fs::write(
+        tmp.join("models.luna"),
+        r#"
+import math_utils
+
+pub struct Point2D
+    x: f32
+    y: f32
+end
+
+pub ref struct Particle
+    id: u64
+    pos: Point2D
+    energy: f32
+end
+
+pub fn make_particle(id: u64, x: f32, y: f32) -> Particle
+    return Particle{
+        id = id,
+        pos = Point2D{ x = x, y = y },
+        energy = 1.0,
+    }
+end
+
+pub fn move_toward(p: Particle, target: Point2D, t: f32) -> Point2D
+    return Point2D{
+        x = math_utils.lerp_f32(p.pos.x, target.x, t),
+        y = math_utils.lerp_f32(p.pos.y, target.y, t),
+    }
+end
+"#,
+    )
+    .expect("write models");
+    std::fs::write(
+        tmp.join("main.luna"),
+        r#"
+import math_utils
+import models
+
+pub fn main() -> i64
+    let p = models.make_particle(1, 0.0, 0.0)
+    let target = models.Point2D{ x = 10.0, y = 20.0 }
+
+    let mid = models.move_toward(p, target, 0.5)
+    let d2 = math_utils.dist_sq(mid.x, mid.y, target.x, target.y)
+
+    if d2 == 125.0 then
+        return 125
+    end
+    return 0
+end
+"#,
+    )
+    .expect("write main");
+
+    let out = compile_file(&tmp.join("main.luna")).unwrap_or_else(|e| {
+        panic!("07_cross_file compile failed: {}", e.to_json().unwrap_or_default());
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert_eq!(out.graph.modules.len(), 3);
+    assert_eq!(&out.bytecode[0..4], b"LUNA");
+
+    let decoded = Module::decode(&out.bytecode).expect("valid .lbc");
+    let mut vm = Vm::new(&decoded);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(125));
+}
+
+#[test]
+fn negative_no_alloc_direct_and_transitive() {
+    let direct = r#"
+@no_alloc
+fn bad_drag_alloc() -> [..]i64
+    return [1, 2, 3]
+end
+"#;
+    let err = compile_source("no_alloc_direct", direct).expect_err("must reject @no_alloc");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3201"));
+
+    let transitive = r#"
+ref struct Node
+    id: i64
+end
+
+fn make_node() -> Node
+    return Node{ id = 1 }
+end
+
+@no_alloc
+fn fast_path() -> Node
+    return make_node()
+end
+"#;
+    let err =
+        compile_source("no_alloc_trans", transitive).expect_err("must reject transitive @no_alloc");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3201"));
+}
+
+#[test]
+fn negative_arena_pod_isolation_rules() {
+    let arena_holds_arc = r#"
+@arena
+struct BadArenaNode
+    items: [..]i64
+end
+"#;
+    let err = compile_source("arena_arc", arena_holds_arc).expect_err("must reject ARC in arena");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3101"));
+
+    let arena_escape = r#"
+@arena
+struct TempNode
+    id: u64
+end
+
+ref struct PersistentHolder
+    leaked: TempNode
+end
+"#;
+    let err = compile_source("arena_escape", arena_escape).expect_err("must reject arena escape");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3102"));
+
+    let arena_alloc_ref = r#"
+ref struct HeapObj
+    v: i64
+end
+
+fn bad()
+    let o = HeapObj{ v = 1 }
+    let _ = arena_alloc(o)
+end
+"#;
+    let err = compile_source("arena_alloc_ref", arena_alloc_ref)
+        .expect_err("must reject arena_alloc on ref struct");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3103"));
+}
+
+#[test]
+fn negative_readonly_append_and_sandbox_guards() {
+    let ro_mut = r#"
+@transactional
+fn commit_counter(current: i64, delta: i64) -> i64
+    return current + delta
+end
+
+@readonly_append
+fn bad_idle_mutate() -> i64
+    return commit_counter(1, 2)
+end
+"#;
+    let err = compile_source("ro_mut", ro_mut)
+        .expect_err("must reject @readonly_append calling @transactional");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3202"));
+
+    let sandbox_io = r#"
+import std.fs
+
+fn helper() -> str
+    return fs.read_file("secret.txt")
+end
+
+@sandbox
+fn untrusted() -> str
+    return helper()
+end
+"#;
+    let err =
+        compile_source("sandbox_io", sandbox_io).expect_err("must reject @sandbox calling std.fs");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3203"));
+
+    // Verify compact JSON diagnostics serialization.
+    let json = err.to_json().expect("json serialization");
+    assert!(json.contains("\"code\":\"E3203\""));
+    assert!(json.contains("\"file\":\"<memory>\""));
+}
+
+#[test]
+fn regalloc_scopes_and_max_stack_size() {
+    let mut ra = RegAllocator::new();
+    let r0 = ra.alloc_local("a", 1).unwrap();
+    assert_eq!(r0, 0);
+    let scope = ra.enter_scope();
+    let r1 = ra.alloc_local("b", 2).unwrap();
+    assert_eq!(r1, 1);
+    let t = ra.alloc_temp().unwrap();
+    assert_eq!(t, 3);
+    assert_eq!(ra.reg_top(), 4);
+    assert_eq!(ra.max_stack_size(), 4);
+
+    ra.free_local_regs(scope);
+    assert_eq!(ra.reg_top(), 1);
+    assert_eq!(ra.max_stack_size(), 4);
+    assert_eq!(ra.lookup_local("a"), Some(0));
+    assert_eq!(ra.lookup_local("b"), None);
+}
+
+#[test]
+fn arc_lowering_emits_cursor_and_sink_ops() {
+    let src = r#"
+ref struct Boxed
+    v: i64
+end
+
+fn consume(b: Boxed) -> i64
+    return b.v
+end
+
+pub fn main() -> i64
+    let a = Boxed{ v = 42 }
+    let c = a
+    let _ = c.v
+    return consume(a)
+end
+"#;
+    let out = compile_source("arc_test", src).expect("should compile");
+    let main_arc = out.arc_results.iter().find(|r| r.cfg.name == "main").expect("main arc result");
+    assert!(main_arc.plan.stats.cursor_borrows >= 1);
+    assert!(main_arc.plan.stats.sinks >= 1);
+}
