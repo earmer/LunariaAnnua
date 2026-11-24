@@ -1,0 +1,17 @@
+[package]
+name = "lunaria-vm"
+description = "32-bit register VM and C99 musttail dispatch kernel for Lunaria"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lunaria-handles = { path = "../lunaria-handles" }
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

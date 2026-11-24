@@ -1,0 +1,274 @@
+//! Safe high-level [`Vm`] wrapper owning registers, call frames, ARC heap, and frame arena.
+
+use lunaria_handles::FrameArena;
+
+use crate::{
+    arc::ArcHeap,
+    bytecode::Module,
+    context::{
+        CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_OOB, VmContext,
+        VmStatus, lunaria_vm_run,
+    },
+};
+
+/// Default register stack capacity (4096 64-bit slots = 32 KiB).
+pub const DEFAULT_REGS_CAP: usize = 4096;
+
+/// Default context stack capacity (`CTX_PUSH` / `CTX_POP`).
+pub const DEFAULT_CTX_CAP: usize = 256;
+
+/// Default loop/call fuel budget.
+pub const DEFAULT_FUEL: i32 = 100_000;
+
+/// Configuration for constructing a [`Vm`].
+#[derive(Clone, Copy, Debug)]
+pub struct VmConfig {
+    pub regs_cap: usize,
+    pub frames_cap: usize,
+    pub ctx_cap: usize,
+    pub arena_capacity: usize,
+    pub initial_fuel: i32,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            regs_cap: DEFAULT_REGS_CAP,
+            frames_cap: MAX_CALL_DEPTH,
+            ctx_cap: DEFAULT_CTX_CAP,
+            arena_capacity: 64 * 1024,
+            initial_fuel: DEFAULT_FUEL,
+        }
+    }
+}
+
+/// High-level Lunaria virtual machine instance.
+pub struct Vm {
+    code: Vec<u32>,
+    constants: Vec<u64>,
+    func_table: Vec<FuncEntry>,
+    regs: Vec<u64>,
+    frames: Vec<CallFrame>,
+    ctx_stack: Vec<u64>,
+    host_fns: Vec<HostFn>,
+    arc_heap: Box<ArcHeap>,
+    frame_arena: Box<FrameArena>,
+    pc_idx: u32,
+    base_offset: u32,
+    frame_count: u32,
+    ctx_len: u32,
+    fuel: i32,
+    status: VmStatus,
+    yield_value: u64,
+    yield_reg: u32,
+}
+
+impl Vm {
+    pub fn new(module: &Module) -> Self {
+        Self::with_config(module, VmConfig::default())
+    }
+
+    pub fn with_config(module: &Module, config: VmConfig) -> Self {
+        let code = module.code.iter().map(|i| i.raw()).collect();
+        let func_table = module
+            .functions
+            .iter()
+            .map(|f| FuncEntry {
+                entry_pc: f.entry_pc,
+                max_stack_size: u32::from(f.max_stack_size),
+            })
+            .collect();
+        let frames_cap = config.frames_cap.min(MAX_CALL_DEPTH);
+
+        Self {
+            code,
+            constants: module.constants.clone(),
+            func_table,
+            regs: vec![0_u64; config.regs_cap],
+            frames: vec![CallFrame::default(); frames_cap],
+            ctx_stack: vec![0_u64; config.ctx_cap],
+            host_fns: Vec::new(),
+            arc_heap: Box::new(ArcHeap::new()),
+            frame_arena: Box::new(FrameArena::with_capacity(config.arena_capacity)),
+            pc_idx: 0,
+            base_offset: 0,
+            frame_count: 0,
+            ctx_len: 0,
+            fuel: config.initial_fuel,
+            status: VmStatus::Ok,
+            yield_value: 0,
+            yield_reg: 0,
+        }
+    }
+
+    /// Registers a host function and returns its 16-bit table index for `OP_CALL_HOST`.
+    pub fn register_host_fn(&mut self, func: HostFn) -> u16 {
+        let id = u16::try_from(self.host_fns.len()).expect("host function table full");
+        self.host_fns.push(func);
+        id
+    }
+
+    /// Sets the remaining fuel budget.
+    pub fn set_fuel(&mut self, fuel: i32) {
+        self.fuel = fuel;
+    }
+
+    /// Returns the remaining fuel budget.
+    pub fn fuel(&self) -> i32 {
+        self.fuel
+    }
+
+    /// Returns the last VM execution status.
+    pub fn status(&self) -> VmStatus {
+        self.status
+    }
+
+    /// Returns the value yielded by the most recent `OP_YIELD`.
+    pub fn yield_value(&self) -> u64 {
+        self.yield_value
+    }
+
+    /// Reads register `idx` relative to the current frame's `base_offset`.
+    pub fn reg(&self, idx: usize) -> Option<u64> {
+        let slot = (self.base_offset as usize).checked_add(idx)?;
+        self.regs.get(slot).copied()
+    }
+
+    /// Writes register `idx` relative to the current frame's `base_offset`.
+    pub fn set_reg(&mut self, idx: usize, value: u64) -> bool {
+        let Some(slot) = (self.base_offset as usize).checked_add(idx) else {
+            return false;
+        };
+        if let Some(cell) = self.regs.get_mut(slot) {
+            *cell = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn arc_heap(&self) -> &ArcHeap {
+        &self.arc_heap
+    }
+
+    pub fn arc_heap_mut(&mut self) -> &mut ArcHeap {
+        &mut self.arc_heap
+    }
+
+    pub fn frame_arena(&self) -> &FrameArena {
+        &self.frame_arena
+    }
+
+    pub fn frame_arena_mut(&mut self) -> &mut FrameArena {
+        &mut self.frame_arena
+    }
+
+    /// Starts execution at `entry_pc` (resetting call frames and register window).
+    pub fn run(&mut self, entry_pc: u32) -> VmStatus {
+        self.pc_idx = entry_pc;
+        self.base_offset = 0;
+        self.frame_count = 0;
+        self.ctx_len = 0;
+        self.status = VmStatus::Ok;
+        self.exec_kernel()
+    }
+
+    /// Resumes a stackless coroutine suspended with [`VmStatus::Yielded`].
+    ///
+    /// If `resume_value` is `Some(v)`, writes `v` into the destination register specified by `OP_YIELD`.
+    pub fn resume(&mut self, resume_value: Option<u64>) -> VmStatus {
+        if self.status != VmStatus::Yielded {
+            self.status = VmStatus::TrapOob;
+            return self.status;
+        }
+        if let Some(val) = resume_value {
+            let dst = self.yield_reg as usize;
+            if !self.set_reg(dst, val) {
+                self.status = VmStatus::TrapOob;
+                return self.status;
+            }
+        }
+        self.status = VmStatus::Ok;
+        self.exec_kernel()
+    }
+
+    fn exec_kernel(&mut self) -> VmStatus {
+        let mut ctx = VmContext {
+            code_base: self.code.as_ptr(),
+            regs_base: self.regs.as_mut_ptr(),
+            consts_base: self.constants.as_ptr(),
+            frames_base: self.frames.as_mut_ptr(),
+            host_fns: self.host_fns.as_ptr(),
+            func_table: self.func_table.as_ptr(),
+            arc_heap: (&mut *self.arc_heap as *mut ArcHeap).cast(),
+            frame_arena: (&mut *self.frame_arena as *mut FrameArena).cast(),
+            ctx_stack: self.ctx_stack.as_mut_ptr(),
+            yield_value: self.yield_value,
+            code_len: self.code.len() as u32,
+            pc_idx: self.pc_idx,
+            regs_cap: self.regs.len() as u32,
+            base_offset: self.base_offset,
+            consts_len: self.constants.len() as u32,
+            frames_cap: self.frames.len() as u32,
+            frame_count: self.frame_count,
+            fuel: self.fuel,
+            status: STATUS_OK,
+            yield_reg: self.yield_reg,
+            host_fns_len: self.host_fns.len() as u32,
+            func_table_len: self.func_table.len() as u32,
+            ctx_cap: self.ctx_stack.len() as u32,
+            ctx_len: self.ctx_len,
+        };
+
+        // SAFETY: all pointers in `ctx` point to valid buffers owned by `self`
+        // for the entire duration of `lunaria_vm_run`, and lengths match their capacities.
+        let raw_status = unsafe { lunaria_vm_run(&mut ctx) };
+
+        self.pc_idx = ctx.pc_idx;
+        self.base_offset = ctx.base_offset;
+        self.frame_count = ctx.frame_count;
+        self.ctx_len = ctx.ctx_len;
+        self.fuel = ctx.fuel;
+        self.yield_value = ctx.yield_value;
+        self.yield_reg = ctx.yield_reg;
+        self.status = VmStatus::from_u32(raw_status);
+        self.status
+    }
+}
+
+/// Helper for host functions to read a register at `abs_slot` safely.
+///
+/// # Safety
+/// `ctx` must be a valid `VmContext` pointer passed into a [`HostFn`].
+pub unsafe fn host_read_reg(ctx: *const VmContext, abs_slot: u32) -> Result<u64, u32> {
+    if ctx.is_null() {
+        return Err(STATUS_TRAP_OOB);
+    }
+    // SAFETY: `ctx` is non-null and valid for the duration of the host call.
+    let c = unsafe { &*ctx };
+    if abs_slot >= c.regs_cap || c.regs_base.is_null() {
+        return Err(STATUS_TRAP_OOB);
+    }
+    // SAFETY: `abs_slot < c.regs_cap` and `c.regs_base` is valid.
+    Ok(unsafe { *c.regs_base.add(abs_slot as usize) })
+}
+
+/// Helper for host functions to write a register at `abs_slot` safely.
+///
+/// # Safety
+/// `ctx` must be a valid `VmContext` pointer passed into a [`HostFn`].
+pub unsafe fn host_write_reg(ctx: *mut VmContext, abs_slot: u32, value: u64) -> Result<(), u32> {
+    if ctx.is_null() {
+        return Err(STATUS_TRAP_OOB);
+    }
+    // SAFETY: `ctx` is non-null and valid for the duration of the host call.
+    let c = unsafe { &mut *ctx };
+    if abs_slot >= c.regs_cap || c.regs_base.is_null() {
+        return Err(STATUS_TRAP_OOB);
+    }
+    // SAFETY: `abs_slot < c.regs_cap` and `c.regs_base` is valid and writable.
+    unsafe {
+        *c.regs_base.add(abs_slot as usize) = value;
+    }
+    Ok(())
+}
