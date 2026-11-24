@@ -155,6 +155,7 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_LOOP_IF_LT_I64]    = op_loop_if_lt_i64,
     [OP_LOOP_IF_LE_I64]    = op_loop_if_le_i64,
     [OP_LOOP_IF_LT_I64_CONST] = op_loop_if_lt_i64_const,
+    [OP_MOV2]                = op_mov2,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -195,7 +196,7 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC,
         &&L_OP_JMP_UNLESS_EQ, &&L_OP_JMP_UNLESS_LT_I64, &&L_OP_JMP_UNLESS_LE_I64,
         &&L_OP_ADD_I64_IMM, &&L_OP_LOOP_IF_LT_I64, &&L_OP_LOOP_IF_LE_I64,
-        &&L_OP_LOOP_IF_LT_I64_CONST
+        &&L_OP_LOOP_IF_LT_I64_CONST, &&L_OP_MOV2
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

@@ -246,6 +246,10 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 
     pub(super) fn emit_mov_range(&mut self, dst: u8, src: u8, width: u8) {
+        if width == 2 && dst != src {
+            self.abc(Opcode::Mov2, dst, src, 0);
+            return;
+        }
         for i in 0..width {
             if dst + i != src + i {
                 self.abc(Opcode::Mov, dst + i, src + i, 0);

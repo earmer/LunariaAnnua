@@ -74,6 +74,7 @@ define_opcodes!(
     LoopIfLtI64 = 0x24,
     LoopIfLeI64 = 0x25,
     LoopIfLtI64Const = 0x26,
+    Mov2 = 0x27,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -88,6 +89,7 @@ define_opcodes!(
 /// `AddI64Imm` adds a signed C immediate to register B with wrapping arithmetic.
 /// `LoopIf*` charges fuel, compares A and B, and jumps backwards by C words on true.
 /// `LoopIfLtI64Const` uses B as a constant-pool index.
+/// `Mov2` copies two consecutive slots in ascending order from B to A.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instruction(pub u32);

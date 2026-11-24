@@ -226,6 +226,12 @@ mod tests {
     }
 
     #[test]
+    fn mov2_preserves_forward_copy_order_on_overlap() {
+        let vm = run_code(vec![imm(0, 3), imm(1, 4), abc(Mov2, 1, 0, 0), halt()], VmStatus::Ok);
+        assert_eq!((vm.reg(1), vm.reg(2)), (Some(3), Some(3)));
+    }
+
+    #[test]
     fn arc_heap_and_sso_strings() {
         let mut heap = ArcHeap::new();
 

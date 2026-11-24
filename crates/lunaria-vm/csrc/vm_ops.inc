@@ -63,6 +63,18 @@ OP_BEGIN(OP_MOV, op_mov)
     DISPATCH_NEXT();
 OP_END()
 
+OP_BEGIN(OP_MOV2, op_mov2)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn);
+    uint8_t b = LUNARIA_INSN_B(insn);
+    if (LUNARIA_UNLIKELY(a + 1u >= regs_left || b + 1u >= regs_left)) {
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+    }
+    base[a] = base[b];
+    base[a + 1u] = base[b + 1u];
+    DISPATCH_NEXT();
+OP_END()
+
 OP_BEGIN(OP_LOAD_IMM, op_load_imm)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
