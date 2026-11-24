@@ -11,13 +11,15 @@ fn fixtures_dir() -> PathBuf {
 }
 
 fn default_run(input: PathBuf) -> RunReport {
-    run_file(&RunOptions {
+    let report = run_file(&RunOptions {
         input,
         entry: None,
         fuel: None,
         json: false,
     })
-    .unwrap_or_else(|e| panic!("run failed: {e}"))
+    .unwrap_or_else(|e| panic!("run failed: {e}"));
+    assert_eq!(report.status, "OK", "run status");
+    report
 }
 
 fn run_lunac(args: &[&str], expect_ok: bool) -> serde_json::Value {
