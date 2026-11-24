@@ -32,6 +32,7 @@ pub enum BinOp {
     Shr,
     Range,
     RangeInclusive,
+    Coalesce,
 }
 
 /// Unary operator kind.
@@ -115,6 +116,7 @@ pub enum TokenKind {
     Arrow,
     FatArrow,
     Question,
+    QuestionQuestion,
     At,
 
     // Operators
@@ -156,6 +158,7 @@ impl TokenKind {
     #[inline]
     pub const fn binary_op(self) -> Option<(BinOp, u8)> {
         match self {
+            Self::QuestionQuestion => Some((BinOp::Coalesce, 1)),
             Self::PipePipe | Self::KwOr => Some((BinOp::Or, 1)),
             Self::AmpAmp | Self::KwAnd => Some((BinOp::And, 2)),
             Self::DotDot => Some((BinOp::Range, 3)),

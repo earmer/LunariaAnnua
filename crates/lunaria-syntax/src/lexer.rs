@@ -154,7 +154,13 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
-            b'?' => TokenKind::Question,
+            b'?' => {
+                if self.eat(b'?') {
+                    TokenKind::QuestionQuestion
+                } else {
+                    TokenKind::Question
+                }
+            }
             b'@' => TokenKind::At,
             b'~' => TokenKind::Tilde,
             b'^' => TokenKind::Caret,
@@ -297,7 +303,7 @@ impl<'a> Lexer<'a> {
             b"if" => TokenKind::KwIf,
             b"then" => TokenKind::KwThen,
             b"else" => TokenKind::KwElse,
-            b"elif" => TokenKind::KwElif,
+            b"elif" | b"elseif" => TokenKind::KwElif,
             b"while" => TokenKind::KwWhile,
             b"for" => TokenKind::KwFor,
             b"in" => TokenKind::KwIn,

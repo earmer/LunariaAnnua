@@ -759,6 +759,7 @@ impl<'a> TypeChecker<'a> {
             match segs[0].as_str() {
                 "bool" => return Type::Bool,
                 "u8" => return Type::U8,
+                "u32" => return Type::U64,
                 "i32" => return Type::I32,
                 "i64" => return Type::I64,
                 "u64" => return Type::U64,
@@ -980,6 +981,10 @@ impl<'a> TypeChecker<'a> {
                     | BinOp::And
                     | BinOp::Or => Type::Bool,
                     BinOp::Range | BinOp::RangeInclusive => Type::Slice(Box::new(Type::I64)),
+                    BinOp::Coalesce => match lty {
+                        Type::Optional(inner) => *inner,
+                        _ => rty,
+                    },
                     _ => {
                         if lty.is_float() || rty.is_float() {
                             if lty == Type::F32 || rty == Type::F32 {
@@ -1102,11 +1107,33 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let obj_ty = self.check_expr(object, None);
                 let _ = self.check_expr(index, None);
-                match obj_ty {
-                    Type::Slice(e) | Type::DynArray(e) => *e,
-                    Type::Map(_, v) => *v,
-                    _ => Type::Unknown,
+                let is_slice_range = matches!(
+                    self.module(mod_id).arena.get(index),
+                    AstNode::FullRange
+                        | AstNode::Binary {
+                            op: BinOp::Range | BinOp::RangeInclusive,
+                            ..
+                        }
+                );
+                if is_slice_range {
+                    match obj_ty {
+                        Type::Slice(e) | Type::DynArray(e) => Type::Slice(e),
+                        other => other,
+                    }
+                } else {
+                    match obj_ty {
+                        Type::Slice(e) | Type::DynArray(e) => *e,
+                        Type::Map(_, v) => *v,
+                        _ => Type::Unknown,
+                    }
                 }
+            }
+            AstNode::Cast {
+                expr,
+                ty,
+            } => {
+                let _ = self.check_expr(expr, None);
+                self.resolve_type(mod_id, ty)
             }
             AstNode::Call {
                 callee,
@@ -1187,7 +1214,9 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let rty = ret_type.map_or(Type::Unknown, |tid| self.resolve_type(mod_id, tid));
+                let prev_ret = std::mem::replace(&mut self.current_ret, rty.clone());
                 self.check_stmt(body);
+                self.current_ret = prev_ret;
                 self.pop_scope();
                 Type::Fn {
                     params: ptys,

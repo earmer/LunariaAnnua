@@ -182,6 +182,23 @@ impl<'a> Parser<'a> {
             TokenKind::KwRef if self.peek().kind == TokenKind::KwStruct => {
                 self.parse_struct_decl(is_pub, true, caps)
             }
+            TokenKind::Ident(sym)
+                if self.lexer.interner().resolve(sym) == "arena"
+                    && self.peek().kind == TokenKind::KwStruct =>
+            {
+                let arena_span = self.curr.span;
+                self.advance(); // `arena`
+                let cap_id = self.arena.alloc(
+                    AstNode::Capability {
+                        kind: CapabilityKind::Custom(sym),
+                    },
+                    arena_span,
+                );
+                let mut cap_vec: Vec<AstId> = self.arena.slice(caps).to_vec();
+                cap_vec.push(cap_id);
+                let caps_with_arena = self.arena.alloc_list(&cap_vec);
+                self.parse_struct_decl(is_pub, false, caps_with_arena)
+            }
             TokenKind::KwStruct => self.parse_struct_decl(is_pub, false, caps),
             TokenKind::KwEnum => self.parse_enum_decl(is_pub),
             TokenKind::KwInterface => self.parse_interface_decl(is_pub),
@@ -342,6 +359,7 @@ impl<'a> Parser<'a> {
         }
         while self.curr.kind != TokenKind::RParen && self.curr.kind != TokenKind::Eof {
             let p_start = self.curr.span;
+            let _is_mut = self.eat(TokenKind::KwVar);
             let Some((name, _)) = self.expect_ident("E1009", "expected parameter name") else {
                 break;
             };
@@ -801,6 +819,12 @@ impl<'a> Parser<'a> {
             TokenKind::KwRef if self.peek().kind == TokenKind::KwStruct => {
                 self.parse_top_level_item()
             }
+            TokenKind::Ident(sym)
+                if self.lexer.interner().resolve(sym) == "arena"
+                    && self.peek().kind == TokenKind::KwStruct =>
+            {
+                self.parse_top_level_item()
+            }
             _ => self.parse_expr_or_assign_stmt(),
         }
     }
@@ -1025,8 +1049,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect(TokenKind::KwDo, "E1061", "expected `do` after `catch` (not `{}`)");
-        let handler = self.parse_block_until_end();
+        let handler = if binding.is_none()
+            && self.curr.kind != TokenKind::KwDo
+            && self.curr.kind != TokenKind::LBrace
+        {
+            self.parse_binary_expr(true, 0)
+        } else {
+            self.expect(TokenKind::KwDo, "E1061", "expected `do` after `catch` (not `{}`)");
+            self.parse_block_until_end()
+        };
         let span = start.merge(self.arena.span(handler));
         self.arena.alloc(
             AstNode::Catch {
@@ -1118,7 +1149,11 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LBracket => {
                     self.advance();
-                    let index = self.parse_expr();
+                    let index = if self.eat(TokenKind::DotDot) {
+                        self.arena.alloc(AstNode::FullRange, self.prev_span)
+                    } else {
+                        self.parse_expr()
+                    };
                     self.expect(
                         TokenKind::RBracket,
                         "E1037",
@@ -1129,6 +1164,18 @@ impl<'a> Parser<'a> {
                         AstNode::Index {
                             object: lhs,
                             index,
+                        },
+                        span,
+                    );
+                }
+                TokenKind::KwAs => {
+                    self.advance();
+                    let ty = self.parse_type();
+                    let span = self.arena.span(lhs).merge(self.arena.span(ty));
+                    lhs = self.arena.alloc(
+                        AstNode::Cast {
+                            expr: lhs,
+                            ty,
                         },
                         span,
                     );
@@ -1302,6 +1349,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(sym) => {
                 self.advance();
+                self.arena.alloc(AstNode::Ident(sym), tok.span)
+            }
+            TokenKind::KwWeak => {
+                self.advance();
+                let sym = self.lexer.interner_mut().intern("weak");
                 self.arena.alloc(AstNode::Ident(sym), tok.span)
             }
             TokenKind::Dot => {

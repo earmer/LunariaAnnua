@@ -347,5 +347,10 @@ pub enum AstNode {
         expr: AstId,
         block: AstId,
     },
+    Cast {
+        expr: AstId,
+        ty: AstId,
+    },
+    FullRange,
     Error,
 }
