@@ -151,6 +151,7 @@ pub enum AstNode {
     FnDecl {
         is_pub: bool,
         is_inline: bool,
+        receiver: Option<AstId>,
         name: Symbol,
         caps: AstRange,
         params: AstRange,
@@ -183,6 +184,16 @@ pub enum AstNode {
     EnumVariant {
         name: Symbol,
         payload: AstRange,
+    },
+    InterfaceDecl {
+        is_pub: bool,
+        name: Symbol,
+        methods: AstRange,
+    },
+    InterfaceMethod {
+        name: Symbol,
+        params: AstRange,
+        ret_type: Option<AstId>,
     },
 
     // Types
@@ -257,6 +268,9 @@ pub enum AstNode {
     BoolLit(bool),
     NilLit,
     Ident(Symbol),
+    EnumShorthand {
+        name: Symbol,
+    },
     Unary {
         op: UnaryOp,
         operand: AstId,
