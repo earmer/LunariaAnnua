@@ -76,6 +76,10 @@ impl ArcHeap {
         self.live.get(&(ptr as usize)).map(|obj| obj.payload())
     }
 
+    pub(crate) fn payload_mut(&mut self, ptr: *const ArcObject) -> Option<&mut [u8]> {
+        self.live.get_mut(&(ptr as usize)).map(|obj| obj.payload_mut())
+    }
+
     /// Returns the current reference count of a live object, or `None` if not live.
     pub fn ref_count(&self, ptr: *const ArcObject) -> Option<u32> {
         self.live.get(&(ptr as usize)).map(|obj| obj.rc)

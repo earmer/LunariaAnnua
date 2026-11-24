@@ -81,6 +81,8 @@ define_opcodes!(
     BitXor = 0x2B,
     Shl = 0x2C,
     Shr = 0x2D,
+    LoadField = 0x2E,
+    StoreField = 0x2F,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

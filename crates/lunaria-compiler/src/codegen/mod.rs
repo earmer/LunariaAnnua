@@ -67,6 +67,30 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
     Ok(Module::new(cg.functions, cg.constants, cg.code))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Place {
+    Slots(u8),
+    Heap {
+        object: u8,
+        offset: u8,
+    },
+}
+
+impl Place {
+    fn field(self, offset: u8) -> Self {
+        match self {
+            Self::Slots(base) => Self::Slots(base + offset),
+            Self::Heap {
+                object,
+                offset: base,
+            } => Self::Heap {
+                object,
+                offset: base + offset,
+            },
+        }
+    }
+}
+
 pub(super) struct LoopContext {
     pub(super) head_pc: usize,
     pub(super) break_patches: Vec<usize>,
@@ -98,9 +122,12 @@ impl<'a> Codegen<'a> {
     pub(super) fn slot_width(&self, ty: &Type) -> u8 {
         match ty {
             Type::Unit => 0,
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => {
+            Type::Struct(id) | Type::ArenaStruct(id) => {
                 if let Some(s) = self.checked.get_struct(*id) {
-                    let sum: u8 = s.fields.iter().map(|f| self.slot_width(&f.ty).max(1)).sum();
+                    let sum = s
+                        .fields
+                        .iter()
+                        .fold(0u8, |sum, f| sum.saturating_add(self.slot_width(&f.ty).max(1)));
                     sum.max(1)
                 } else {
                     1
@@ -108,6 +135,21 @@ impl<'a> Codegen<'a> {
             }
             _ => 1,
         }
+    }
+
+    pub(super) fn struct_payload_width(&self, ty: &Type) -> Result<u8, String> {
+        let id = match ty {
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
+            _ => return Err(format!("`{ty}` has no struct layout")),
+        };
+        let info = self.checked.get_struct(id).ok_or("missing struct layout")?;
+        info.fields
+            .iter()
+            .try_fold(0u8, |sum, f| {
+                sum.checked_add(self.slot_width(&f.ty).max(1))
+                    .ok_or_else(|| "struct exceeds 255 slots".to_string())
+            })
+            .map(|sum| sum.max(1))
     }
 
     /// Returns `(slot_offset, field_type)` for a field on a struct type.
@@ -350,6 +392,69 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         }
     }
 
+    pub(super) fn emit_place(&mut self, id: AstId, writing: bool) -> Result<Place, String> {
+        if let Some(reg) = self.resolve_lvalue_reg(id) {
+            return Ok(Place::Slots(reg));
+        }
+        if let AstNode::FieldAccess {
+            object,
+            field,
+        } = *self.module.arena.get(id)
+        {
+            let ty = self.expr_type(object);
+            let name = self.module.interner.resolve(field);
+            let (offset, _) = self
+                .cg
+                .field_slot_offset(&ty, name)
+                .ok_or_else(|| format!("unsupported field `{name}` on `{ty}`"))?;
+            let base = if matches!(ty, Type::RefStruct(_)) {
+                let reg = self.regs.alloc_temp()?;
+                self.emit_expr_into(object, reg)?;
+                Place::Heap {
+                    object: reg,
+                    offset: 0,
+                }
+            } else {
+                self.emit_place(object, writing)?
+            };
+            return Ok(base.field(offset));
+        }
+        if writing {
+            return Err(format!("unsupported assignment target {:?}", self.module.arena.get(id)));
+        }
+        let reg = self.regs.alloc_range(self.cg.slot_width(&self.expr_type(id)).max(1))?;
+        self.emit_expr_into(id, reg)?;
+        Ok(Place::Slots(reg))
+    }
+
+    pub(super) fn load_place(&mut self, dst: u8, src: Place, width: u8) {
+        match src {
+            Place::Slots(reg) => self.emit_mov_range(dst, reg, width),
+            Place::Heap {
+                object,
+                offset,
+            } => {
+                for i in 0..width {
+                    self.abc(Opcode::LoadField, dst + i, object, offset + i);
+                }
+            }
+        }
+    }
+
+    pub(super) fn store_place(&mut self, dst: Place, src: u8, width: u8) {
+        match dst {
+            Place::Slots(reg) => self.emit_mov_range(reg, src, width),
+            Place::Heap {
+                object,
+                offset,
+            } => {
+                for i in 0..width {
+                    self.abc(Opcode::StoreField, src + i, object, offset + i);
+                }
+            }
+        }
+    }
+
     /// Resolves a chain of `Ident` / `FieldAccess` directly to a local register offset, if possible.
     pub(super) fn resolve_lvalue_reg(&self, expr_id: AstId) -> Option<u8> {
         match *self.module.arena.get(expr_id) {
@@ -363,6 +468,9 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             } => {
                 let base = self.resolve_lvalue_reg(object)?;
                 let obj_ty = self.expr_type(object);
+                if matches!(obj_ty, Type::RefStruct(_)) {
+                    return None;
+                }
                 let fname = self.module.interner.resolve(field);
                 let (off, _) = self.cg.field_slot_offset(&obj_ty, fname)?;
                 Some(base + off)

@@ -75,7 +75,9 @@ enum LunariaOpcode {
     OP_BIT_XOR              = 0x2B,
     OP_SHL                  = 0x2C,
     OP_SHR                  = 0x2D,
-    OP_COUNT                = 0x2E
+    OP_LOAD_FIELD           = 0x2E,
+    OP_STORE_FIELD          = 0x2F,
+    OP_COUNT                = 0x30
 };
 
 typedef struct VmContext VmContext;
@@ -154,6 +156,7 @@ uint32_t lunaria_vm_run(VmContext *ctx);
 
 /* Rust runtime helper functions called by the C99 dispatch kernel */
 uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint64_t *out_ptr);
+uint8_t *lunaria_rt_field(VmContext *ctx, uint64_t obj_ptr, uint8_t slot);
 void     lunaria_rt_rc_inc(VmContext *ctx, uint64_t obj_ptr);
 void     lunaria_rt_rc_dec(VmContext *ctx, uint64_t obj_ptr);
 uint32_t lunaria_rt_weak_new(VmContext *ctx, uint64_t obj_ptr, uint64_t *out_key);

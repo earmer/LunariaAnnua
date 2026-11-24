@@ -5,7 +5,7 @@ use std::ops::Range;
 use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, UnaryOp};
 use lunaria_vm::Opcode;
 
-use super::FnCodegen;
+use super::{FnCodegen, Place};
 use crate::types::Type;
 
 impl<'a, 'b> FnCodegen<'a, 'b> {
@@ -88,66 +88,36 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 ..
             } => {
                 let sty = self.expr_type(expr_id);
-                let width = self.cg.slot_width(&sty).max(1);
-                let mut field_values = Vec::new();
-                for &fid in self.module.arena.slice(fields) {
-                    if let AstNode::StructLitField {
-                        name,
-                        value,
-                    } = *self.module.arena.get(fid)
-                        && let Some((off, ty)) =
-                            self.cg.field_slot_offset(&sty, self.module.interner.resolve(name))
-                    {
-                        field_values.push((off, ty, value));
-                    }
-                }
-                let mut filled = [false; 256];
-                let destination = dst..dst.saturating_add(width);
-                // Field expressions can observe the initial zeroes when rebuilding a local.
-                if field_values
-                    .iter()
-                    .all(|&(_, _, value)| self.is_pure_operand(value, Some(&destination)))
-                {
-                    for &(off, ref ty, value) in &field_values {
-                        if self.cg.slot_width(ty) == 1
-                            && self.cg.slot_width(&self.expr_type(value)) == 1
-                        {
-                            filled[usize::from(off)] = true;
-                        }
-                    }
-                }
-                for off in 0..width {
-                    if !filled[usize::from(off)] {
-                        self.imm(dst + off, 0);
-                    }
-                }
-                for (off, _, value) in field_values {
-                    self.emit_expr_into(value, dst + off)?;
+                if matches!(sty, Type::RefStruct(_)) {
+                    self.with_temps(|this| {
+                        let width = this.cg.struct_payload_width(&sty)?;
+                        let src = this.regs.alloc_range(width)?;
+                        this.emit_struct_fields(&sty, fields, src)?;
+                        let size = this.regs.alloc_temp()?;
+                        this.imm(size, i16::from(width) * 8);
+                        this.abc(Opcode::ArcAlloc, dst, size, 0);
+                        this.store_place(
+                            Place::Heap {
+                                object: dst,
+                                offset: 0,
+                            },
+                            src,
+                            width,
+                        );
+                        Ok::<_, String>(())
+                    })?;
+                } else {
+                    self.emit_struct_fields(&sty, fields, dst)?;
                 }
             }
             AstNode::FieldAccess {
-                object,
-                field,
-            } => {
-                let obj_ty = self.expr_type(object);
-                let fname = self.module.interner.resolve(field);
-                if let Some((off, fty)) = self.cg.field_slot_offset(&obj_ty, fname) {
-                    let fw = self.cg.slot_width(&fty).max(1);
-                    if let Some(base_reg) = self.resolve_lvalue_reg(object) {
-                        self.emit_mov_range(dst, base_reg + off, fw);
-                    } else {
-                        self.with_temps(|this| -> Result<(), String> {
-                            let ow = this.cg.slot_width(&obj_ty).max(1);
-                            let tmp = this.regs.alloc_range(ow)?;
-                            this.emit_expr_into(object, tmp)?;
-                            this.emit_mov_range(dst, tmp + off, fw);
-                            Ok(())
-                        })?;
-                    }
-                } else {
-                    self.imm(dst, 0);
-                }
-            }
+                ..
+            } => self.with_temps(|this| {
+                let src = this.emit_place(expr_id, false)?;
+                let width = this.cg.slot_width(&this.expr_type(expr_id)).max(1);
+                this.load_place(dst, src, width);
+                Ok::<_, String>(())
+            })?,
             AstNode::Call {
                 callee,
                 args,
@@ -163,6 +133,42 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             _ => {
                 self.imm(dst, 0);
             }
+        }
+        Ok(())
+    }
+
+    fn emit_struct_fields(&mut self, sty: &Type, fields: AstRange, dst: u8) -> Result<(), String> {
+        let width = self.cg.struct_payload_width(sty)?;
+        let mut field_values = Vec::new();
+        for &fid in self.module.arena.slice(fields) {
+            if let AstNode::StructLitField {
+                name,
+                value,
+            } = *self.module.arena.get(fid)
+                && let Some((off, ty)) =
+                    self.cg.field_slot_offset(sty, self.module.interner.resolve(name))
+            {
+                field_values.push((off, ty, value));
+            }
+        }
+        let mut filled = [false; 256];
+        let destination = dst..dst.saturating_add(width);
+        // Field expressions can observe the initial zeroes when rebuilding a local.
+        if field_values.iter().all(|&(_, _, value)| self.is_pure_operand(value, Some(&destination)))
+        {
+            for &(off, ref ty, value) in &field_values {
+                if self.cg.slot_width(ty) == 1 && self.cg.slot_width(&self.expr_type(value)) == 1 {
+                    filled[usize::from(off)] = true;
+                }
+            }
+        }
+        for off in 0..width {
+            if !filled[usize::from(off)] {
+                self.imm(dst + off, 0);
+            }
+        }
+        for (off, _, value) in field_values {
+            self.emit_expr_into(value, dst + off)?;
         }
         Ok(())
     }

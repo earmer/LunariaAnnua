@@ -182,6 +182,21 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
     }
 }
 
+/// Resolves an eight-byte field of a live ARC object by slot offset.
+///
+/// # Safety
+/// `ctx` must be a valid active VM context, or null. The pointer is valid until
+/// the next heap operation and must only be used to access the selected slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_field(ctx: *mut VmContext, obj_ptr: u64, slot: u8) -> *mut u8 {
+    let offset = usize::from(slot) * size_of::<u64>();
+    // SAFETY: the dispatch kernel owns the heap for the duration of this call.
+    unsafe { arc_heap_mut(ctx) }
+        .and_then(|heap| heap.payload_mut(obj_ptr as usize as *const ArcObject))
+        .and_then(|payload| payload.get_mut(offset..offset + size_of::<u64>()))
+        .map_or(std::ptr::null_mut(), |field| field.as_mut_ptr())
+}
+
 /// Increments the non-atomic `u32` refcount of an ARC object.
 ///
 /// # Safety

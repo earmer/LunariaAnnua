@@ -3,7 +3,7 @@
 use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp};
 use lunaria_vm::{Instruction, Opcode};
 
-use super::{FnCodegen, LoopContext};
+use super::{FnCodegen, LoopContext, Place};
 use crate::types::Type;
 
 impl<'a, 'b> FnCodegen<'a, 'b> {
@@ -38,32 +38,47 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 target,
                 op,
                 value,
-            } => {
-                if let AstNode::Ident(sym) = *self.module.arena.get(target) {
-                    let name = self.module.interner.resolve(sym);
-                    if let Some(dst) = self.regs.lookup_local(name) {
-                        if op == AssignOp::Assign {
-                            self.emit_expr_into(value, dst)?;
-                        } else {
-                            let is_float = self.local_types.get(name).is_some_and(Type::is_float);
-                            self.with_temps(|this| -> Result<(), String> {
-                                let rhs = this.regs.alloc_temp()?;
-                                this.emit_expr_into(value, rhs)?;
-                                let bin_op = match op {
-                                    AssignOp::SubAssign => BinOp::Sub,
-                                    AssignOp::MulAssign => BinOp::Mul,
-                                    AssignOp::DivAssign => BinOp::Div,
-                                    AssignOp::RemAssign => BinOp::Rem,
-                                    AssignOp::AddAssign => BinOp::Add,
-                                    AssignOp::Assign => unreachable!(),
-                                };
-                                this.abc(super::bin_arith_opc(bin_op, is_float)?, dst, dst, rhs);
-                                Ok(())
-                            })?;
-                        }
+            } => self.with_temps(|this| {
+                let dst = this.emit_place(target, true)?;
+                let ty = this.expr_type(target);
+                let width = this.cg.slot_width(&ty).max(1);
+                if op == AssignOp::Assign {
+                    if let Place::Slots(reg) = dst {
+                        return this.emit_expr_into(value, reg);
                     }
+                    let rhs = this.regs.alloc_range(width)?;
+                    this.emit_expr_into(value, rhs)?;
+                    this.store_place(dst, rhs, width);
+                    return Ok(());
                 }
-            }
+                if !ty.is_numeric() {
+                    return Err(format!(
+                        "compound assignment requires a numeric target, found `{ty}`"
+                    ));
+                }
+                let op = match op {
+                    AssignOp::AddAssign => BinOp::Add,
+                    AssignOp::SubAssign => BinOp::Sub,
+                    AssignOp::MulAssign => BinOp::Mul,
+                    AssignOp::DivAssign => BinOp::Div,
+                    AssignOp::RemAssign => BinOp::Rem,
+                    AssignOp::Assign => unreachable!(),
+                };
+                let opc = super::bin_arith_opc(op, ty.is_float())?;
+                let rhs = this.regs.alloc_temp()?;
+                this.emit_expr_into(value, rhs)?;
+                let lhs = match dst {
+                    Place::Slots(reg) => reg,
+                    _ => {
+                        let reg = this.regs.alloc_temp()?;
+                        this.load_place(reg, dst, 1);
+                        reg
+                    }
+                };
+                this.abc(opc, lhs, lhs, rhs);
+                this.store_place(dst, lhs, 1);
+                Ok(())
+            })?,
             AstNode::Return {
                 value,
             } => {

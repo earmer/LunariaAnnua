@@ -459,3 +459,48 @@ end
     assert!(main_arc.plan.stats.cursor_borrows >= 1);
     assert!(main_arc.plan.stats.sinks >= 1);
 }
+
+#[test]
+fn vm_e2e_struct_field_assignment_and_aliases() {
+    let src = r#"
+struct Pair
+    x: i64
+    y: i64
+end
+struct Value
+    p: Pair
+    tag: i64
+end
+ref struct Boxed
+    p: Pair
+    value: i64
+end
+arena struct Draw
+    p: Pair
+end
+fn update(b: Boxed)
+    b.p.x += 5
+    b.value %= 4
+end
+pub fn main() -> i64
+    var a = Value{ p = Pair{ x = 1, y = 2 }, tag = 3 }
+    let copy = a
+    a.p.y = 4
+    a.tag += 2
+    let b = Boxed{ p = a.p, value = 11 }
+    let alias = b
+    update(alias)
+    var d = Draw{ p = Pair{ x = 3, y = 7 } }
+    d.p.x -= 1
+    return copy.p.y * 10000 + a.p.y * 1000 + a.tag * 100 + b.p.x * 10 + b.value + d.p.x
+end
+"#;
+    assert_eq!(run_source(src), 24565);
+}
+
+#[test]
+fn invalid_assignment_target_is_a_compile_error() {
+    let src = "pub fn main() -> i64\n (1 + 2) = 4\n return 0\nend";
+    let error = compile_source("assignment", src).err().expect("invalid target");
+    assert!(error.to_json().unwrap().contains("unsupported assignment target"));
+}
