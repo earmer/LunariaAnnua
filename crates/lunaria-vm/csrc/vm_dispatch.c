@@ -178,6 +178,8 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_SHR] = op_shr,
     [OP_LOAD_FIELD] = op_load_field,
     [OP_STORE_FIELD] = op_store_field,
+    [OP_LOAD_ARENA_FIELD] = op_load_arena_field,
+    [OP_STORE_ARENA_FIELD] = op_store_arena_field,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -220,7 +222,7 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_ADD_I64_IMM, &&L_OP_LOOP_IF_LT_I64, &&L_OP_LOOP_IF_LE_I64,
         &&L_OP_LOOP_IF_LT_I64_CONST, &&L_OP_MOV2,
         &&L_OP_REM_I64, &&L_OP_BIT_AND, &&L_OP_BIT_OR, &&L_OP_BIT_XOR, &&L_OP_SHL, &&L_OP_SHR,
-        &&L_OP_LOAD_FIELD, &&L_OP_STORE_FIELD
+        &&L_OP_LOAD_FIELD, &&L_OP_STORE_FIELD, &&L_OP_LOAD_ARENA_FIELD, &&L_OP_STORE_ARENA_FIELD
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

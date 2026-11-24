@@ -88,24 +88,8 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 ..
             } => {
                 let sty = self.expr_type(expr_id);
-                if matches!(sty, Type::RefStruct(_)) {
-                    self.with_temps(|this| {
-                        let width = this.cg.struct_payload_width(&sty)?;
-                        let src = this.regs.alloc_range(width)?;
-                        this.emit_struct_fields(&sty, fields, src)?;
-                        let size = this.regs.alloc_temp()?;
-                        this.imm(size, i16::from(width) * 8);
-                        this.abc(Opcode::ArcAlloc, dst, size, 0);
-                        this.store_place(
-                            Place::Heap {
-                                object: dst,
-                                offset: 0,
-                            },
-                            src,
-                            width,
-                        );
-                        Ok::<_, String>(())
-                    })?;
+                if matches!(sty, Type::RefStruct(_) | Type::ArenaStruct(_)) {
+                    self.emit_allocated_struct(&sty, Some(fields), expr_id, dst)?;
                 } else {
                     self.emit_struct_fields(&sty, fields, dst)?;
                 }
@@ -137,7 +121,73 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         Ok(())
     }
 
-    fn emit_struct_fields(&mut self, sty: &Type, fields: AstRange, dst: u8) -> Result<(), String> {
+    fn emit_allocated_struct(
+        &mut self,
+        ty: &Type,
+        fields: Option<AstRange>,
+        value: AstId,
+        dst: u8,
+    ) -> Result<(), String> {
+        self.with_temps(|this| {
+            let width = match ty {
+                Type::RefStruct(_) | Type::ArenaStruct(_) => this.cg.struct_payload_width(ty)?,
+                _ => this.cg.slot_width(ty).max(1),
+            };
+            let src = this.regs.alloc_range(width)?;
+            if let Some(fields) = fields {
+                this.emit_struct_fields(ty, fields, src)?;
+            } else {
+                this.emit_expr_into(value, dst)?;
+                if matches!(ty, Type::ArenaStruct(_)) {
+                    this.load_place(
+                        src,
+                        Place::Memory {
+                            object: dst,
+                            offset: 0,
+                            arena: true,
+                        },
+                        width,
+                    );
+                } else {
+                    this.emit_mov_range(src, dst, width);
+                }
+            }
+            let size = this.regs.alloc_temp()?;
+            this.imm(size, i16::from(width) * 8);
+            let is_ref = matches!(ty, Type::RefStruct(_));
+            let object = if is_ref || matches!(ty, Type::ArenaStruct(_)) {
+                dst
+            } else {
+                this.regs.alloc_temp()?
+            };
+            let op = if is_ref {
+                Opcode::ArcAlloc
+            } else {
+                Opcode::ArenaAlloc
+            };
+            this.abc(op, object, size, 3);
+            this.store_place(
+                Place::Memory {
+                    object,
+                    offset: 0,
+                    arena: !is_ref,
+                },
+                src,
+                width,
+            );
+            if object != dst {
+                this.emit_mov_range(dst, src, width);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn emit_struct_fields(
+        &mut self,
+        sty: &Type,
+        fields: AstRange,
+        dst: u8,
+    ) -> Result<(), String> {
         let width = self.cg.struct_payload_width(sty)?;
         let mut field_values = Vec::new();
         for &fid in self.module.arena.slice(fields) {
@@ -356,6 +406,28 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 }
                 Ok(())
             })?;
+        } else if matches!(*self.module.arena.get(callee),
+            AstNode::Ident(name) if self.module.interner.resolve(name) == "arena_alloc")
+        {
+            let [arg] = self.module.arena.slice(args) else {
+                return Err("arena_alloc requires one argument".into());
+            };
+            let AstNode::CallArg {
+                value,
+                ..
+            } = *self.module.arena.get(*arg)
+            else {
+                return Err("invalid arena_alloc argument".into());
+            };
+            let ty = self.expr_type(value);
+            let fields = match *self.module.arena.get(value) {
+                AstNode::StructLit {
+                    fields,
+                    ..
+                } => Some(fields),
+                _ => None,
+            };
+            self.emit_allocated_struct(&ty, fields, value, dst)?;
         } else {
             self.imm(dst, 0);
         }

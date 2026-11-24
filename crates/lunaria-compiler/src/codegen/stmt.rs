@@ -21,14 +21,35 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             AstNode::VarDecl {
                 name,
                 init,
+                is_mut,
                 ..
             } => {
                 let vname = self.module.interner.resolve(name).to_string();
                 let ty = self.expr_type(stmt_id);
-                let width = self.cg.slot_width(&ty).max(1);
+                // An arena literal used only through fields can stay in registers.
+                let inline_fields = match init.map(|id| self.module.arena.get(id)) {
+                    Some(AstNode::StructLit {
+                        fields,
+                        ..
+                    }) if !is_mut
+                        && matches!(ty, Type::ArenaStruct(_))
+                        && self.field_only_local(name) =>
+                    {
+                        Some(*fields)
+                    }
+                    _ => None,
+                };
+                let width = if inline_fields.is_some() {
+                    self.cg.struct_payload_width(&ty)?
+                } else {
+                    self.cg.slot_width(&ty).max(1)
+                };
                 let dst = self.regs.alloc_local(vname.clone(), width)?;
-                self.local_types.insert(vname, ty);
-                if let Some(iid) = init {
+                self.inline_arena[usize::from(dst)] = inline_fields.is_some();
+                self.local_types.insert(vname, ty.clone());
+                if let Some(fields) = inline_fields {
+                    self.emit_struct_fields(&ty, fields, dst)?;
+                } else if let Some(iid) = init {
                     self.emit_expr_into(iid, dst)?;
                 } else {
                     self.emit_zero_range(dst, width);

@@ -466,6 +466,11 @@ BINOP_ABC(OP_SHR, op_shr, arithmetic_shr(base[b], base[c]))
 FIELD_OP(OP_LOAD_FIELD, op_load_field, lunaria_rt_field, memcpy(&base[a], field, sizeof(uint64_t)))
 FIELD_OP(OP_STORE_FIELD, op_store_field, lunaria_rt_field, memcpy(field, &base[a], sizeof(uint64_t)))
 
+FIELD_OP(OP_LOAD_ARENA_FIELD, op_load_arena_field, lunaria_rt_arena_field,
+         memcpy(&base[a], field, sizeof(uint64_t)))
+FIELD_OP(OP_STORE_ARENA_FIELD, op_store_arena_field, lunaria_rt_arena_field,
+         memcpy(field, &base[a], sizeof(uint64_t)))
+
 #undef FIELD_OP
 #undef BINOP_ABC
 #undef JMP_COND

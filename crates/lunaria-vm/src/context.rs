@@ -197,6 +197,35 @@ pub unsafe extern "C" fn lunaria_rt_field(ctx: *mut VmContext, obj_ptr: u64, slo
         .map_or(std::ptr::null_mut(), |field| field.as_mut_ptr())
 }
 
+/// Resolves an eight-byte slot within the active FrameArena region.
+///
+/// # Safety
+/// `ctx` must be a valid active VM context with exclusive access to the arena.
+/// The returned pointer is valid until the arena is reset or dropped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_arena_field(
+    ctx: *mut VmContext,
+    obj_ptr: u64,
+    slot: u8,
+) -> *mut u8 {
+    // SAFETY: the active VM context owns the arena and cannot reset it here.
+    let Some(arena) = (unsafe { (*ctx).frame_arena.cast::<FrameArena>().as_mut() }) else {
+        return std::ptr::null_mut();
+    };
+    let start = arena.used_ptr().cast_mut();
+    let size = size_of::<u64>();
+    let requested = usize::try_from(obj_ptr)
+        .ok()
+        .and_then(|addr| addr.checked_sub(start.addr()))
+        .and_then(|off| off.checked_add(usize::from(slot) * size));
+    match requested {
+        Some(off) if off <= arena.used().saturating_sub(size) && arena.used() >= size => {
+            start.wrapping_add(off)
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// Increments the non-atomic `u32` refcount of an ARC object.
 ///
 /// # Safety

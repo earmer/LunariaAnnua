@@ -3,9 +3,9 @@
 mod expr;
 mod stmt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use lunaria_syntax::{AstId, AstNode, BinOp};
+use lunaria_syntax::{AstId, AstNode, BinOp, Symbol};
 use lunaria_vm::{FunctionMeta, Instruction, Module, Opcode};
 
 use crate::checker::{CheckedProgram, FnId};
@@ -70,9 +70,10 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
 #[derive(Clone, Copy)]
 pub(super) enum Place {
     Slots(u8),
-    Heap {
+    Memory {
         object: u8,
         offset: u8,
+        arena: bool,
     },
 }
 
@@ -80,12 +81,14 @@ impl Place {
     fn field(self, offset: u8) -> Self {
         match self {
             Self::Slots(base) => Self::Slots(base + offset),
-            Self::Heap {
+            Self::Memory {
                 object,
                 offset: base,
-            } => Self::Heap {
+                arena,
+            } => Self::Memory {
                 object,
                 offset: base + offset,
+                arena,
             },
         }
     }
@@ -122,7 +125,7 @@ impl<'a> Codegen<'a> {
     pub(super) fn slot_width(&self, ty: &Type) -> u8 {
         match ty {
             Type::Unit => 0,
-            Type::Struct(id) | Type::ArenaStruct(id) => {
+            Type::Struct(id) => {
                 if let Some(s) = self.checked.get_struct(*id) {
                     let sum = s
                         .fields
@@ -216,6 +219,8 @@ impl<'a> Codegen<'a> {
             mod_id,
             regs,
             local_types,
+            inline_arena: [false; 256],
+            field_only: None,
             ret_ty,
             loops: Vec::new(),
         };
@@ -240,6 +245,8 @@ pub(super) struct FnCodegen<'a, 'b> {
     pub(super) mod_id: ModuleId,
     pub(super) regs: RegAllocator,
     pub(super) local_types: HashMap<String, Type>,
+    pub(super) inline_arena: [bool; 256],
+    field_only: Option<HashSet<Symbol>>,
     pub(super) ret_ty: Type,
     pub(super) loops: Vec<LoopContext>,
 }
@@ -392,6 +399,42 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         }
     }
 
+    fn is_inline_arena(&self, id: AstId) -> bool {
+        matches!(self.module.arena.get(id), AstNode::Ident(_))
+            && self.resolve_lvalue_reg(id).is_some_and(|reg| self.inline_arena[usize::from(reg)])
+    }
+
+    pub(super) fn field_only_local(&mut self, name: Symbol) -> bool {
+        self.field_only
+            .get_or_insert_with(|| {
+                let nodes = &self.module.arena.nodes;
+                let receivers: HashSet<_> = nodes
+                    .iter()
+                    .filter_map(|node| match node {
+                        AstNode::FieldAccess {
+                            object,
+                            ..
+                        } => Some(object.index()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut field_only = HashSet::new();
+                let mut escapes = HashSet::new();
+                for (id, node) in nodes.iter().enumerate() {
+                    if let AstNode::Ident(name) = node {
+                        if receivers.contains(&id) {
+                            field_only.insert(*name);
+                        } else {
+                            escapes.insert(*name);
+                        }
+                    }
+                }
+                field_only.retain(|name| !escapes.contains(name));
+                field_only
+            })
+            .contains(&name)
+    }
+
     pub(super) fn emit_place(&mut self, id: AstId, writing: bool) -> Result<Place, String> {
         if let Some(reg) = self.resolve_lvalue_reg(id) {
             return Ok(Place::Slots(reg));
@@ -407,12 +450,15 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 .cg
                 .field_slot_offset(&ty, name)
                 .ok_or_else(|| format!("unsupported field `{name}` on `{ty}`"))?;
-            let base = if matches!(ty, Type::RefStruct(_)) {
+            let base = if matches!(ty, Type::RefStruct(_) | Type::ArenaStruct(_))
+                && !self.is_inline_arena(object)
+            {
                 let reg = self.regs.alloc_temp()?;
                 self.emit_expr_into(object, reg)?;
-                Place::Heap {
+                Place::Memory {
                     object: reg,
                     offset: 0,
+                    arena: matches!(ty, Type::ArenaStruct(_)),
                 }
             } else {
                 self.emit_place(object, writing)?
@@ -430,12 +476,18 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     pub(super) fn load_place(&mut self, dst: u8, src: Place, width: u8) {
         match src {
             Place::Slots(reg) => self.emit_mov_range(dst, reg, width),
-            Place::Heap {
+            Place::Memory {
                 object,
                 offset,
+                arena,
             } => {
+                let op = if arena {
+                    Opcode::LoadArenaField
+                } else {
+                    Opcode::LoadField
+                };
                 for i in 0..width {
-                    self.abc(Opcode::LoadField, dst + i, object, offset + i);
+                    self.abc(op, dst + i, object, offset + i);
                 }
             }
         }
@@ -444,12 +496,18 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     pub(super) fn store_place(&mut self, dst: Place, src: u8, width: u8) {
         match dst {
             Place::Slots(reg) => self.emit_mov_range(reg, src, width),
-            Place::Heap {
+            Place::Memory {
                 object,
                 offset,
+                arena,
             } => {
+                let op = if arena {
+                    Opcode::StoreArenaField
+                } else {
+                    Opcode::StoreField
+                };
                 for i in 0..width {
-                    self.abc(Opcode::StoreField, src + i, object, offset + i);
+                    self.abc(op, src + i, object, offset + i);
                 }
             }
         }
@@ -468,7 +526,9 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             } => {
                 let base = self.resolve_lvalue_reg(object)?;
                 let obj_ty = self.expr_type(object);
-                if matches!(obj_ty, Type::RefStruct(_)) {
+                if matches!(obj_ty, Type::RefStruct(_) | Type::ArenaStruct(_))
+                    && !self.is_inline_arena(object)
+                {
                     return None;
                 }
                 let fname = self.module.interner.resolve(field);

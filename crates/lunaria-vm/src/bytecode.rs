@@ -83,6 +83,8 @@ define_opcodes!(
     Shr = 0x2D,
     LoadField = 0x2E,
     StoreField = 0x2F,
+    LoadArenaField = 0x30,
+    StoreArenaField = 0x31,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

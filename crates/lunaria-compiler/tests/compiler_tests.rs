@@ -504,3 +504,46 @@ fn invalid_assignment_target_is_a_compile_error() {
     let error = compile_source("assignment", src).err().expect("invalid target");
     assert!(error.to_json().unwrap().contains("unsupported assignment target"));
 }
+
+#[test]
+fn vm_e2e_source_arena_alloc() {
+    let src = r#"
+struct Pair
+    x: i64
+    y: i64
+end
+arena struct Draw
+    p: Pair
+    flags: i64
+end
+fn make() -> Draw
+    return arena_alloc(Draw{ p = Pair{ x = 3, y = 7 } })
+end
+pub fn main() -> i64
+    let d = make()
+    let alias = d
+    alias.p.y += 5
+    let copy = arena_alloc(d)
+    copy.p.y -= 2
+    d.flags = 1
+    return d.p.y * 100 + copy.p.y * 10 + d.flags
+end
+"#;
+    let out = compile_source("arena", src).expect("arena source compiles");
+    let module = Module::decode(&out.bytecode).expect("valid .lbc");
+    let mut vm = Vm::new(&module);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(1301));
+    assert_eq!(vm.frame_arena().used(), 48);
+    assert_eq!(vm.arc_heap().live_count(), 0);
+
+    let mut vm = Vm::with_config(
+        &module,
+        lunaria_vm::VmConfig {
+            arena_capacity: 24,
+            ..Default::default()
+        },
+    );
+    assert_eq!(vm.run(0), VmStatus::TrapOom);
+    assert_eq!(vm.frame_arena().used(), 24);
+}
