@@ -64,7 +64,14 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                         this.imm(zero, 0);
                         this.abc(Opcode::SubI64, dst, zero, op_reg);
                     }
-                    UnaryOp::Not | UnaryOp::BitNot => {
+                    UnaryOp::BitNot => {
+                        if !this.expr_type(operand).is_int() {
+                            return Err("bitwise not requires an integer operand".into());
+                        }
+                        this.imm(zero, -1);
+                        this.abc(Opcode::BitXor, dst, op_reg, zero);
+                    }
+                    UnaryOp::Not => {
                         this.imm(zero, 0);
                         this.abc(Opcode::CmpEq, dst, op_reg, zero);
                     }
@@ -197,8 +204,17 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             }
             let is_float = this.expr_type(lhs).is_float() || this.expr_type(rhs).is_float();
             match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                    this.abc(super::bin_arith_opc(op, is_float), dst, lreg, rreg);
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => {
+                    this.abc(super::bin_arith_opc(op, is_float)?, dst, lreg, rreg);
                 }
                 BinOp::Eq | BinOp::And => {
                     let opc = if op == BinOp::Eq {
@@ -234,9 +250,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                     this.imm(z, 0);
                     this.abc(Opcode::CmpLtI64, dst, z, dst);
                 }
-                _ => {
-                    this.abc(Opcode::Mov, dst, lreg, 0);
-                }
+                _ => return Err(format!("unsupported binary operator {op:?}")),
             }
             Ok(())
         })

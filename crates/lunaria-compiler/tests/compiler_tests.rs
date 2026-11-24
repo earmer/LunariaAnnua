@@ -4,14 +4,49 @@ use lunaria_compiler::{RegAllocator, compile_file, compile_source};
 use lunaria_vm::{LBC_MAGIC, Module, Vm, VmStatus};
 
 fn run_source(src: &str) -> u64 {
+    execute_source(src, VmStatus::Ok)
+}
+
+fn execute_source(src: &str, status: VmStatus) -> u64 {
     let out = compile_source("test", src).unwrap_or_else(|e| {
         panic!("compilation failed: {}", e.to_json().unwrap_or_default());
     });
     assert_eq!(&out.bytecode[0..4], &LBC_MAGIC.to_be_bytes());
     let decoded = Module::decode(&out.bytecode).expect("valid .lbc decode");
     let mut vm = Vm::new(&decoded);
-    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.run(0), status);
     vm.reg(0).expect("r0 present")
+}
+
+#[test]
+fn vm_e2e_integer_remainder_and_bitwise() {
+    for (expr, expected) in [
+        ("17 % 5", 2),
+        ("-17 % 5", -2),
+        ("17 % -5", 2),
+        ("(1 << 63) % -1", 0),
+        ("(1 << 63) / -1", i64::MIN),
+        ("0 % 5", 0),
+        ("12 & 10", 8),
+        ("12 | 10", 14),
+        ("12 ^ 10", 6),
+        ("~12", -13),
+        ("-1 << 2", -4),
+        ("-9 >> 2", -3),
+        ("1 << 63", i64::MIN),
+        ("5 << 64", 5),
+        ("-9 >> 0", -9),
+        ("1 << -1", i64::MIN),
+    ] {
+        let src = format!("pub fn main() -> i64\n return {expr}\nend");
+        assert_eq!(run_source(&src) as i64, expected, "{expr}");
+    }
+    for op in ["/", "%"] {
+        let src = format!("pub fn main() -> i64\n return -7 {op} 0\nend");
+        execute_source(&src, VmStatus::TrapOob);
+    }
+    let src = "pub fn main() -> i64\n var x = 17\n x %= 5\n return x\nend";
+    assert_eq!(run_source(src), 2);
 }
 
 #[test]

@@ -69,7 +69,13 @@ enum LunariaOpcode {
     OP_LOOP_IF_LE_I64    = 0x25,
     OP_LOOP_IF_LT_I64_CONST = 0x26,
     OP_MOV2                = 0x27,
-    OP_COUNT               = 0x28
+    OP_REM_I64              = 0x28,
+    OP_BIT_AND              = 0x29,
+    OP_BIT_OR               = 0x2A,
+    OP_BIT_XOR              = 0x2B,
+    OP_SHL                  = 0x2C,
+    OP_SHR                  = 0x2D,
+    OP_COUNT                = 0x2E
 };
 
 typedef struct VmContext VmContext;

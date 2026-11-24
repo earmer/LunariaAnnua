@@ -4,9 +4,11 @@
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
+#define LUNARIA_COLD __attribute__((cold, noinline))
 #define LUNARIA_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define LUNARIA_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
+#define LUNARIA_COLD
 #define LUNARIA_LIKELY(x)   (x)
 #define LUNARIA_UNLIKELY(x) (x)
 #endif
@@ -54,6 +56,18 @@ static inline uint32_t trap_exit(
     ctx->fuel = fuel;
     ctx->status = status;
     return status;
+}
+
+static LUNARIA_COLD uint32_t trap_oob(
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel
+) {
+    return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+}
+
+static inline uint64_t arithmetic_shr(uint64_t value, uint64_t amount) {
+    unsigned shift = (unsigned)(amount & 63u);
+    uint64_t sign = 0u - (value >> 63u);
+    return ((value ^ sign) >> shift) ^ sign;
 }
 
 static inline int pc_in_bounds(const VmContext *ctx, int64_t target_idx) {
@@ -156,6 +170,12 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_LOOP_IF_LE_I64]    = op_loop_if_le_i64,
     [OP_LOOP_IF_LT_I64_CONST] = op_loop_if_lt_i64_const,
     [OP_MOV2]                = op_mov2,
+    [OP_REM_I64] = op_rem_i64,
+    [OP_BIT_AND] = op_bit_and,
+    [OP_BIT_OR] = op_bit_or,
+    [OP_BIT_XOR] = op_bit_xor,
+    [OP_SHL] = op_shl,
+    [OP_SHR] = op_shr,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -196,7 +216,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC,
         &&L_OP_JMP_UNLESS_EQ, &&L_OP_JMP_UNLESS_LT_I64, &&L_OP_JMP_UNLESS_LE_I64,
         &&L_OP_ADD_I64_IMM, &&L_OP_LOOP_IF_LT_I64, &&L_OP_LOOP_IF_LE_I64,
-        &&L_OP_LOOP_IF_LT_I64_CONST, &&L_OP_MOV2
+        &&L_OP_LOOP_IF_LT_I64_CONST, &&L_OP_MOV2,
+        &&L_OP_REM_I64, &&L_OP_BIT_AND, &&L_OP_BIT_OR, &&L_OP_BIT_XOR, &&L_OP_SHL, &&L_OP_SHR
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

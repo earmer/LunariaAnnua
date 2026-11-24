@@ -372,17 +372,22 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 }
 
-pub(super) fn bin_arith_opc(op: BinOp, is_float: bool) -> Opcode {
-    const TABLE: &[(BinOp, Opcode, Opcode)] = &[
-        (BinOp::Add, Opcode::AddI64, Opcode::AddF64),
-        (BinOp::Sub, Opcode::SubI64, Opcode::SubF64),
-        (BinOp::Mul, Opcode::MulI64, Opcode::MulF64),
-        (BinOp::Div, Opcode::DivI64, Opcode::DivF64),
-    ];
-    let (_, i, f) = TABLE.iter().find(|(o, _, _)| *o == op).copied().unwrap_or(TABLE[0]);
-    if is_float {
-        f
-    } else {
-        i
-    }
+pub(super) fn bin_arith_opc(op: BinOp, is_float: bool) -> Result<Opcode, String> {
+    Ok(match (op, is_float) {
+        (BinOp::Add, false) => Opcode::AddI64,
+        (BinOp::Sub, false) => Opcode::SubI64,
+        (BinOp::Mul, false) => Opcode::MulI64,
+        (BinOp::Div, false) => Opcode::DivI64,
+        (BinOp::Add, true) => Opcode::AddF64,
+        (BinOp::Sub, true) => Opcode::SubF64,
+        (BinOp::Mul, true) => Opcode::MulF64,
+        (BinOp::Div, true) => Opcode::DivF64,
+        (BinOp::Rem, false) => Opcode::RemI64,
+        (BinOp::BitAnd, false) => Opcode::BitAnd,
+        (BinOp::BitOr, false) => Opcode::BitOr,
+        (BinOp::BitXor, false) => Opcode::BitXor,
+        (BinOp::Shl, false) => Opcode::Shl,
+        (BinOp::Shr, false) => Opcode::Shr,
+        _ => return Err(format!("unsupported arithmetic operator {op:?} for these operands")),
+    })
 }

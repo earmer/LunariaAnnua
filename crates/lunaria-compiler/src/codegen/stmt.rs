@@ -53,9 +53,11 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                                     AssignOp::SubAssign => BinOp::Sub,
                                     AssignOp::MulAssign => BinOp::Mul,
                                     AssignOp::DivAssign => BinOp::Div,
-                                    _ => BinOp::Add,
+                                    AssignOp::RemAssign => BinOp::Rem,
+                                    AssignOp::AddAssign => BinOp::Add,
+                                    AssignOp::Assign => unreachable!(),
                                 };
-                                this.abc(super::bin_arith_opc(bin_op, is_float), dst, dst, rhs);
+                                this.abc(super::bin_arith_opc(bin_op, is_float)?, dst, dst, rhs);
                                 Ok(())
                             })?;
                         }

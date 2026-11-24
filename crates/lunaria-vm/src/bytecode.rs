@@ -75,6 +75,12 @@ define_opcodes!(
     LoopIfLeI64 = 0x25,
     LoopIfLtI64Const = 0x26,
     Mov2 = 0x27,
+    RemI64 = 0x28,
+    BitAnd = 0x29,
+    BitOr = 0x2A,
+    BitXor = 0x2B,
+    Shl = 0x2C,
+    Shr = 0x2D,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

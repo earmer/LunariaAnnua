@@ -124,7 +124,7 @@ OP_BEGIN(OP_DIV_I64, op_div_i64)
     int64_t lhs = (int64_t)base[b];
     int64_t rhs = (int64_t)base[c];
     if (LUNARIA_UNLIKELY(rhs == 0)) {
-        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+        return trap_oob(ctx, pc, base, fuel);
     }
     if (LUNARIA_UNLIKELY(lhs == INT64_MIN && rhs == -1)) {
         base[a] = (uint64_t)INT64_MIN;
@@ -418,6 +418,34 @@ OP_BEGIN(OP_ARENA_ALLOC, op_arena_alloc)
     base[a] = ptr;
     DISPATCH_NEXT();
 OP_END()
+
+OP_BEGIN(OP_REM_I64, op_rem_i64)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn);
+    uint8_t b = LUNARIA_INSN_B(insn);
+    uint8_t c = LUNARIA_INSN_C(insn);
+    if (LUNARIA_UNLIKELY(!reg_in_bounds(regs_left, a) || !reg_in_bounds(regs_left, b) ||
+                         !reg_in_bounds(regs_left, c))) {
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+    }
+    int64_t lhs = (int64_t)base[b];
+    int64_t rhs = (int64_t)base[c];
+    if (LUNARIA_UNLIKELY(rhs == 0)) {
+        return trap_oob(ctx, pc, base, fuel);
+    }
+    if (LUNARIA_UNLIKELY(lhs == INT64_MIN && rhs == -1)) {
+        base[a] = 0;
+    } else {
+        base[a] = (uint64_t)(lhs % rhs);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+BINOP_ABC(OP_BIT_AND, op_bit_and, base[b] & base[c])
+BINOP_ABC(OP_BIT_OR, op_bit_or, base[b] | base[c])
+BINOP_ABC(OP_BIT_XOR, op_bit_xor, base[b] ^ base[c])
+BINOP_ABC(OP_SHL, op_shl, base[b] << (base[c] & 63u))
+BINOP_ABC(OP_SHR, op_shr, arithmetic_shr(base[b], base[c]))
 
 #undef BINOP_ABC
 #undef JMP_COND
