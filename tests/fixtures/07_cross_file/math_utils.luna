@@ -1,7 +1,7 @@
-// 07_cross_file/math_utils.luna
-// Helper module exporting pure math utilities.
+-- 07_cross_file/math_utils.luna
+-- Helper module exporting pure math utilities.
 
-pub fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32 do
+pub fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32
     if val < lo then
         return lo
     elseif val > hi then
@@ -11,16 +11,16 @@ pub fn clamp_f32(val: f32, lo: f32, hi: f32) -> f32 do
     end
 end
 
-pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 do
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32
     let clamped = clamp_f32(t, 0.0, 1.0)
     return a + (b - a) * clamped
 end
 
-// Module-private helper (not exported)
-fn square(x: f32) -> f32 do
+-- Module-private helper (not exported)
+fn square(x: f32) -> f32
     return x * x
 end
 
-pub fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 do
+pub fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32
     return square(x2 - x1) + square(y2 - y1)
 end
