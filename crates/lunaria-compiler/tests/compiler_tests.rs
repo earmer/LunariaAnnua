@@ -95,6 +95,34 @@ end
 "#,
         ),
         (
+            200004,
+            r#"
+fn total(limit: i64) -> i64
+    var i = 0
+    var sum = 0
+    while i < limit do
+        i = i + 1
+        if i == 2 then
+            continue
+        end
+        if i == 4 then
+            break
+        end
+        sum = sum + i
+    end
+    return sum
+end
+
+pub fn main() -> i64
+    var j = 199999
+    while j < 200000 do
+        j = j + 1
+    end
+    return total(0) + total(10) + j
+end
+"#,
+        ),
+        (
             36,
             r#"
 struct Vec2

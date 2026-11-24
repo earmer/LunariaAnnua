@@ -179,6 +179,33 @@ OP_BEGIN(OP_JMP_BACK, op_jmp_back)
     DISPATCH_TO(ctx->code_base + target);
 OP_END()
 
+#define LOOP_IF_CMP(op_enum, fn_name, b_limit, cmp)                              \
+    OP_BEGIN(op_enum, fn_name)                                                     \
+    fuel -= 1;                                                                    \
+    if (LUNARIA_UNLIKELY(fuel <= 0)) {                                            \
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);                   \
+    }                                                                              \
+    uint32_t insn = *pc;                                                           \
+    uint8_t a = LUNARIA_INSN_A(insn);                                              \
+    uint8_t b = LUNARIA_INSN_B(insn);                                              \
+    if (LUNARIA_UNLIKELY(a >= regs_left || b >= (b_limit))) {                      \
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                    \
+    }                                                                              \
+    if (cmp) {                                                                    \
+        uint8_t distance = LUNARIA_INSN_C(insn);                                   \
+        if (LUNARIA_UNLIKELY(pc - ctx->code_base < distance)) {                    \
+            return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
+        }                                                                          \
+        DISPATCH_TO(pc - distance);                                               \
+    }                                                                              \
+    DISPATCH_NEXT();                                                               \
+    OP_END()
+
+LOOP_IF_CMP(OP_LOOP_IF_LT_I64, op_loop_if_lt_i64, regs_left, (int64_t)base[a] < (int64_t)base[b])
+LOOP_IF_CMP(OP_LOOP_IF_LE_I64, op_loop_if_le_i64, regs_left, (int64_t)base[a] <= (int64_t)base[b])
+LOOP_IF_CMP(OP_LOOP_IF_LT_I64_CONST, op_loop_if_lt_i64_const, ctx->consts_len,
+            (int64_t)base[a] < (int64_t)ctx->consts_base[b])
+
 OP_BEGIN(OP_CALL, op_call)
     fuel -= 1;
     if (LUNARIA_UNLIKELY(fuel <= 0)) {
@@ -383,3 +410,4 @@ OP_END()
 #undef BINOP_ABC
 #undef JMP_COND
 #undef JMP_UNLESS_CMP
+#undef LOOP_IF_CMP

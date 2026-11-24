@@ -281,9 +281,38 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 
     pub(super) fn finish_loop(&mut self, head_pc: usize, exit_jmp: usize, cond_reg: u8) {
-        self.emit_jmp_back(head_pc);
-        let after_pc = self.current_pc();
+        let back_pc = self.current_pc();
+        let after_pc = back_pc + 1;
         self.patch_jump_ad(exit_jmp, cond_reg, after_pc);
+        let guard = self.cg.code[exit_jmp - 1];
+        let load = self.cg.code[head_pc];
+        let back = match guard.opcode() {
+            Some(Opcode::JmpUnlessLtI64)
+                if exit_jmp == head_pc + 2
+                    && load.opcode() == Some(Opcode::LoadConst)
+                    && guard.b() == load.a()
+                    && guard.a() != load.a() =>
+            {
+                u8::try_from(load.d()).ok().map(|k| (Opcode::LoopIfLtI64Const, k))
+            }
+            Some(Opcode::JmpUnlessLtI64) if exit_jmp == head_pc + 1 => {
+                Some((Opcode::LoopIfLtI64, guard.b()))
+            }
+            Some(Opcode::JmpUnlessLeI64) if exit_jmp == head_pc + 1 => {
+                Some((Opcode::LoopIfLeI64, guard.b()))
+            }
+            _ => None,
+        };
+        // The back edge can read live registers and constants without replaying the guard.
+        if let Some((op, rhs)) = back
+            && guard.a() < self.regs.reg_top()
+            && (op == Opcode::LoopIfLtI64Const || rhs < self.regs.reg_top())
+            && let Ok(distance) = u8::try_from(back_pc - (exit_jmp + 1))
+        {
+            self.abc(op, guard.a(), rhs, distance);
+        } else {
+            self.emit_jmp_back(head_pc);
+        }
         if let Some(lctx) = self.loops.pop() {
             for bp in lctx.break_patches {
                 self.patch_jump_e(bp, after_pc);

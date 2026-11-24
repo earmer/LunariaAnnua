@@ -212,6 +212,20 @@ mod tests {
     }
 
     #[test]
+    fn conditional_backedge_charges_fuel_before_fallthrough() {
+        let code = vec![abc(LoopIfLtI64, 0, 1, 0), halt()];
+        let mut vm = Vm::new(&Module::new(vec![], vec![], code));
+        vm.set_fuel(1);
+        assert_eq!(vm.run(0), VmStatus::TrapFuel);
+        assert_eq!(vm.fuel(), 0);
+        vm.set_fuel(2);
+        assert_eq!(vm.run(0), VmStatus::Ok);
+        assert_eq!(vm.fuel(), 1);
+
+        run_code(vec![abc(LoopIfLtI64Const, 0, 0, 0), halt()], VmStatus::TrapOob);
+    }
+
+    #[test]
     fn arc_heap_and_sso_strings() {
         let mut heap = ArcHeap::new();
 
