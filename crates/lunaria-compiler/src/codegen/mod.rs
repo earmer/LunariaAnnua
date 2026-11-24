@@ -5,7 +5,7 @@ mod stmt;
 
 use std::collections::HashMap;
 
-use lunaria_syntax::{AstId, AstNode};
+use lunaria_syntax::{AstId, AstNode, BinOp};
 use lunaria_vm::{FunctionMeta, Instruction, Module, Opcode};
 
 use crate::checker::{CheckedProgram, FnId};
@@ -179,11 +179,7 @@ impl<'a> Codegen<'a> {
         };
 
         fn_cg.emit_stmt(body)?;
-
-        // Implicit return 0 at end of function in case control falls through.
-        let z = fn_cg.regs.alloc_temp()?;
-        fn_cg.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
-        fn_cg.emit(Instruction::abc(Opcode::Ret, z, 0, 0));
+        fn_cg.ret_zero()?;
 
         let max_stack = fn_cg.regs.max_stack_size().max(1);
         let vm_idx = self.fn_vm_index[&fn_id];
@@ -213,65 +209,84 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         pc
     }
 
+    pub(super) fn abc(&mut self, op: Opcode, a: u8, b: u8, c: u8) -> usize {
+        self.emit(Instruction::abc(op, a, b, c))
+    }
+
+    pub(super) fn imm(&mut self, dst: u8, v: i16) -> usize {
+        self.emit(Instruction::ad_signed(Opcode::LoadImm, dst, v))
+    }
+
+    pub(super) fn ad(&mut self, op: Opcode, a: u8, d: u16) -> usize {
+        self.emit(Instruction::ad(op, a, d))
+    }
+
+    pub(super) fn with_temps<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mark = self.regs.reg_top();
+        let res = f(self);
+        self.regs.free_temps_to(mark);
+        res
+    }
+
+    pub(super) fn ret_zero(&mut self) -> Result<(), String> {
+        let z = self.regs.alloc_temp()?;
+        self.imm(z, 0);
+        self.abc(Opcode::Ret, z, 0, 0);
+        Ok(())
+    }
+
     pub(super) fn current_pc(&self) -> usize {
         self.cg.code.len()
     }
 
     pub(super) fn emit_zero_range(&mut self, dst: u8, width: u8) {
         for i in 0..width {
-            self.emit(Instruction::ad_signed(Opcode::LoadImm, dst + i, 0));
+            self.imm(dst + i, 0);
         }
     }
 
     pub(super) fn emit_mov_range(&mut self, dst: u8, src: u8, width: u8) {
         for i in 0..width {
             if dst + i != src + i {
-                self.emit(Instruction::abc(Opcode::Mov, dst + i, src + i, 0));
+                self.abc(Opcode::Mov, dst + i, src + i, 0);
             }
         }
     }
 
     pub(super) fn emit_jmp_back(&mut self, target_pc: usize) {
-        let pc = self.current_pc();
-        let off = (target_pc as isize - pc as isize) as i32;
+        let off = (target_pc as isize - self.current_pc() as isize) as i32;
         self.emit(Instruction::e(Opcode::JmpBack, off));
     }
 
-    pub(super) fn patch_jump_ad(
-        &mut self,
-        jmp_pc: usize,
-        cond_reg: u8,
-        op: Opcode,
-        target_pc: usize,
-    ) {
+    pub(super) fn patch_jump_ad(&mut self, jmp_pc: usize, cond_reg: u8, target_pc: usize) {
         let offset = (target_pc as isize - jmp_pc as isize) as i16;
-        self.cg.code[jmp_pc] = Instruction::ad_signed(op, cond_reg, offset);
+        self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, offset);
     }
 
-    pub(super) fn patch_jump_e(&mut self, jmp_pc: usize, op: Opcode, target_pc: usize) {
+    pub(super) fn patch_jump_e(&mut self, jmp_pc: usize, target_pc: usize) {
         let offset = (target_pc as isize - jmp_pc as isize) as i32;
-        self.cg.code[jmp_pc] = Instruction::e(op, offset);
+        self.cg.code[jmp_pc] = Instruction::e(Opcode::Jmp, offset);
     }
 
     pub(super) fn finish_loop(&mut self, head_pc: usize, exit_jmp: usize, cond_reg: u8) {
         self.emit_jmp_back(head_pc);
         let after_pc = self.current_pc();
-        self.patch_jump_ad(exit_jmp, cond_reg, Opcode::JmpIfNot, after_pc);
+        self.patch_jump_ad(exit_jmp, cond_reg, after_pc);
         if let Some(lctx) = self.loops.pop() {
             for bp in lctx.break_patches {
-                self.patch_jump_e(bp, Opcode::Jmp, after_pc);
+                self.patch_jump_e(bp, after_pc);
             }
         }
     }
 
     pub(super) fn emit_trailing_block(&mut self, dst: u8, block: AstId) -> Result<(), String> {
-        self.emit(Instruction::abc(Opcode::CtxPush, dst, 0, 0));
+        self.abc(Opcode::CtxPush, dst, 0, 0);
         self.emit_stmt(block)?;
-        let mark = self.regs.reg_top();
-        let tmp = self.regs.alloc_temp()?;
-        self.emit(Instruction::abc(Opcode::CtxPop, tmp, 0, 0));
-        self.regs.free_temps_to(mark);
-        Ok(())
+        self.with_temps(|this| -> Result<(), String> {
+            let tmp = this.regs.alloc_temp()?;
+            this.abc(Opcode::CtxPop, tmp, 0, 0);
+            Ok(())
+        })
     }
 
     pub(super) fn expr_type(&self, id: AstId) -> Type {
@@ -309,5 +324,20 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             }
             _ => None,
         }
+    }
+}
+
+pub(super) fn bin_arith_opc(op: BinOp, is_float: bool) -> Opcode {
+    const TABLE: &[(BinOp, Opcode, Opcode)] = &[
+        (BinOp::Add, Opcode::AddI64, Opcode::AddF64),
+        (BinOp::Sub, Opcode::SubI64, Opcode::SubF64),
+        (BinOp::Mul, Opcode::MulI64, Opcode::MulF64),
+        (BinOp::Div, Opcode::DivI64, Opcode::DivF64),
+    ];
+    let (_, i, f) = TABLE.iter().find(|(o, _, _)| *o == op).copied().unwrap_or(TABLE[0]);
+    if is_float {
+        f
+    } else {
+        i
     }
 }

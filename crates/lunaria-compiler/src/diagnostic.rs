@@ -29,9 +29,9 @@ impl CompilerDiagnostics {
         }
     }
 
-    /// Records an error diagnostic, computing 1-based `(line, column)` from `source`.
-    pub fn error(
+    fn push(
         &mut self,
+        severity: Severity,
         file: impl Into<String>,
         source: &[u8],
         code: impl Into<String>,
@@ -41,13 +41,25 @@ impl CompilerDiagnostics {
         let (line, column) = line_col_from_offset(source, span.start as usize);
         self.items.push(CompilerDiagnostic {
             file: file.into(),
-            severity: Severity::Error,
+            severity,
             code: code.into(),
             message: message.into(),
             span,
             line,
             column,
         });
+    }
+
+    /// Records an error diagnostic, computing 1-based `(line, column)` from `source`.
+    pub fn error(
+        &mut self,
+        file: impl Into<String>,
+        source: &[u8],
+        code: impl Into<String>,
+        message: impl Into<String>,
+        span: Span,
+    ) {
+        self.push(Severity::Error, file, source, code, message, span);
     }
 
     /// Records a warning diagnostic, computing 1-based `(line, column)` from `source`.
@@ -59,16 +71,7 @@ impl CompilerDiagnostics {
         message: impl Into<String>,
         span: Span,
     ) {
-        let (line, column) = line_col_from_offset(source, span.start as usize);
-        self.items.push(CompilerDiagnostic {
-            file: file.into(),
-            severity: Severity::Warning,
-            code: code.into(),
-            message: message.into(),
-            span,
-            line,
-            column,
-        });
+        self.push(Severity::Warning, file, source, code, message, span);
     }
 
     /// Appends all syntax diagnostics from a parsed file.

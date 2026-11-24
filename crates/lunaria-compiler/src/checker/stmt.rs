@@ -8,47 +8,39 @@ use crate::types::Type;
 impl<'a> TypeChecker<'a> {
     /// Pass 4: Type-check all function bodies and collect direct allocations and call-graph edges.
     pub(super) fn check_all_bodies(&mut self) {
-        let fn_count = self.program.functions.len();
-        for idx in 0..fn_count {
-            let fn_id = FnId(idx);
-            let mod_id = self.program.functions[idx].module;
-            let ast_id = self.program.functions[idx].ast_id;
-            let ret_ty = self.program.functions[idx].ret.clone();
-
+        for idx in 0..self.program.functions.len() {
+            let f = &self.program.functions[idx];
+            let (mod_id, ast_id, ret_ty) = (f.module, f.ast_id, f.ret.clone());
             self.current_module = mod_id;
-            self.current_fn = Some(fn_id);
+            self.current_fn = Some(FnId(idx));
             self.current_ret = ret_ty;
             self.scopes.clear();
-            self.push_scope();
 
-            let m = self.module(mod_id);
             let AstNode::FnDecl {
                 receiver,
                 body,
                 ..
-            } = *m.arena.get(ast_id)
+            } = *self.module(mod_id).arena.get(ast_id)
             else {
                 continue;
             };
 
-            if let Some(rid) = receiver
-                && let AstNode::Param {
-                    name,
-                    ..
-                } = *m.arena.get(rid)
-                && let Some(rty) = self.program.functions[idx].receiver_type.clone()
-            {
-                let rname = m.interner.resolve(name).to_string();
-                self.define_var(rname, rty);
-            }
-
-            let param_infos = self.program.functions[idx].params.clone();
-            for p in param_infos {
-                self.define_var(p.name, p.ty);
-            }
-
-            self.check_stmt(body);
-            self.pop_scope();
+            self.with_scope(|this| {
+                if let Some(rid) = receiver
+                    && let AstNode::Param {
+                        name,
+                        ..
+                    } = *this.module(mod_id).arena.get(rid)
+                    && let Some(rty) = this.program.functions[idx].receiver_type.clone()
+                {
+                    let rname = this.sym(mod_id, name);
+                    this.define_var(rname, rty);
+                }
+                for p in this.program.functions[idx].params.clone() {
+                    this.define_var(p.name, p.ty);
+                }
+                this.check_stmt(body);
+            });
         }
         self.current_fn = None;
     }
@@ -63,12 +55,12 @@ impl<'a> TypeChecker<'a> {
             AstNode::Block {
                 stmts,
             } => {
-                self.push_scope();
                 let list: Vec<AstId> = m.arena.slice(stmts).to_vec();
-                for sid in list {
-                    self.check_stmt(sid);
-                }
-                self.pop_scope();
+                self.with_scope(|this| {
+                    for sid in list {
+                        this.check_stmt(sid);
+                    }
+                });
             }
             AstNode::VarDecl {
                 name,
@@ -76,7 +68,7 @@ impl<'a> TypeChecker<'a> {
                 init,
                 ..
             } => {
-                let var_name = m.interner.resolve(name).to_string();
+                let var_name = self.sym(mod_id, name);
                 let ann_ty = ty.map(|tid| self.resolve_type(mod_id, tid));
                 let init_ty = init.map(|iid| self.check_expr(iid, ann_ty.as_ref()));
                 let final_ty = match (ann_ty, init_ty) {
@@ -93,8 +85,7 @@ impl<'a> TypeChecker<'a> {
                         }
                         a
                     }
-                    (Some(a), None) => a,
-                    (None, Some(i)) => i,
+                    (Some(t), None) | (None, Some(t)) => t,
                     (None, None) => Type::Unknown,
                 };
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
@@ -106,7 +97,7 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 let tty = self.check_expr(target, None);
-                let _vty = self.check_expr(value, Some(&tty));
+                let _ = self.check_expr(value, Some(&tty));
             }
             AstNode::Return {
                 value,
@@ -137,18 +128,19 @@ impl<'a> TypeChecker<'a> {
                 iter,
                 body,
             } => {
-                let iter_ty = self.check_expr(iter, None);
-                let elem_ty = match iter_ty {
+                let elem_ty = match self.check_expr(iter, None) {
                     Type::Slice(e) | Type::DynArray(e) => *e,
                     _ => Type::I64,
                 };
-                self.push_scope();
-                if let Some(idx_sym) = index {
-                    self.define_var(m.interner.resolve(idx_sym).to_string(), Type::I64);
-                }
-                self.define_var(m.interner.resolve(binding).to_string(), elem_ty);
-                self.check_stmt(body);
-                self.pop_scope();
+                self.with_scope(|this| {
+                    if let Some(idx_sym) = index {
+                        let name = this.sym(mod_id, idx_sym);
+                        this.define_var(name, Type::I64);
+                    }
+                    let bname = this.sym(mod_id, binding);
+                    this.define_var(bname, elem_ty);
+                    this.check_stmt(body);
+                });
             }
             AstNode::ExprStmt {
                 expr,
@@ -156,13 +148,15 @@ impl<'a> TypeChecker<'a> {
                 let _ = self.check_expr(expr, None);
             }
             AstNode::Break {
-                value,
+                value: Some(v),
             } => {
-                if let Some(v) = value {
-                    let _ = self.check_expr(v, None);
-                }
+                let _ = self.check_expr(v, None);
             }
-            AstNode::Continue | AstNode::Error => {}
+            AstNode::Break {
+                value: None,
+            }
+            | AstNode::Continue
+            | AstNode::Error => {}
             _ => {
                 let _ = self.check_expr(stmt_id, None);
             }
@@ -178,23 +172,22 @@ impl<'a> TypeChecker<'a> {
                 args,
                 ..
             } => {
-                let variant_name = match *m.arena.get(callee) {
+                let vname = match *m.arena.get(callee) {
                     AstNode::EnumShorthand {
                         name,
                     }
-                    | AstNode::Ident(name) => Some(m.interner.resolve(name).to_string()),
+                    | AstNode::Ident(name) => Some(self.sym(mod_id, name)),
                     _ => None,
                 };
-                let payload_tys =
-                    if let (Some(vname), Type::Enum(eid)) = (variant_name, scrutinee_ty) {
-                        self.program
-                            .get_enum(*eid)
-                            .and_then(|e| e.variants.iter().find(|v| v.name == vname))
-                            .map(|v| v.payload.clone())
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                let payload_tys = match (vname, scrutinee_ty) {
+                    (Some(vn), Type::Enum(eid)) => self
+                        .program
+                        .get_enum(*eid)
+                        .and_then(|e| e.variants.iter().find(|v| v.name == vn))
+                        .map(|v| v.payload.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 for (i, &aid) in m.arena.slice(args).iter().enumerate() {
                     if let AstNode::CallArg {
                         value,
@@ -203,13 +196,11 @@ impl<'a> TypeChecker<'a> {
                         && let AstNode::Ident(bsym) = *m.arena.get(value)
                     {
                         let pty = payload_tys.get(i).cloned().unwrap_or(Type::Unknown);
-                        self.define_var(m.interner.resolve(bsym).to_string(), pty);
+                        self.define_var(self.sym(mod_id, bsym), pty);
                     }
                 }
             }
-            AstNode::Ident(sym) => {
-                self.define_var(m.interner.resolve(sym).to_string(), scrutinee_ty.clone());
-            }
+            AstNode::Ident(sym) => self.define_var(self.sym(mod_id, sym), scrutinee_ty.clone()),
             _ => {}
         }
     }
