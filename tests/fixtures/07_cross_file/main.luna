@@ -1,15 +1,15 @@
-// 07_cross_file/main.luna
-// Entrypoint demonstrating cross-file module imports and calls.
+-- 07_cross_file/main.luna
+-- Entrypoint demonstrating cross-file module imports and calls.
 
 import math_utils
 import models
 
-pub fn main() -> i64 do
+pub fn main() -> i64
     let p = models.make_particle(1, 0.0, 0.0)
-    let target = models.Point2D { x: 10.0, y: 20.0 }
+    let target = models.Point2D{ x = 10.0, y = 20.0 }
 
-    let mid = models.move_toward(p, target, 0.5) // (5.0, 10.0)
-    let d2 = math_utils.dist_sq(mid.x, mid.y, target.x, target.y) // 25.0 + 100.0 = 125.0
+    let mid = models.move_toward(p, target, 0.5) -- (5.0, 10.0)
+    let d2 = math_utils.dist_sq(mid.x, mid.y, target.x, target.y) -- 25.0 + 100.0 = 125.0
 
     if d2 == 125.0 then
         return 125

@@ -143,10 +143,12 @@ impl<'a> Parser<'a> {
                 TokenKind::KwEnd
                 | TokenKind::KwElse
                 | TokenKind::KwElif
+                | TokenKind::KwCase
                 | TokenKind::KwFn
                 | TokenKind::KwStruct
                 | TokenKind::KwRef
                 | TokenKind::KwEnum
+                | TokenKind::KwInterface
                 | TokenKind::KwLet
                 | TokenKind::KwVar
                 | TokenKind::KwConst
@@ -182,11 +184,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwStruct => self.parse_struct_decl(is_pub, false, caps),
             TokenKind::KwEnum => self.parse_enum_decl(is_pub),
+            TokenKind::KwInterface => self.parse_interface_decl(is_pub),
             _ => {
                 if is_pub || is_inline || !caps.is_empty() {
                     self.error_here(
                         "E1001",
-                        "expected `fn`, `struct`, `ref struct`, or `enum` after modifiers",
+                        "expected `fn`, `struct`, `ref struct`, `enum`, or `interface` after modifiers",
                     );
                     let span = self.curr.span;
                     self.synchronize();
@@ -272,6 +275,33 @@ impl<'a> Parser<'a> {
         let start = self.curr.span;
         self.advance(); // `fn`
 
+        // Optional method receiver: `fn (panel: SandboxPanel) view(dt: f32) -> !ui.SlotNode`
+        let receiver = if self.curr.kind == TokenKind::LParen {
+            let r_start = self.curr.span;
+            self.advance(); // `(`
+            let r_param = if let Some((r_name, _)) =
+                self.expect_ident("E1006", "expected receiver name in method declaration")
+            {
+                self.expect(TokenKind::Colon, "E1007", "expected `:` after receiver name");
+                let r_ty = self.parse_type();
+                let r_span = r_start.merge(self.prev_span);
+                Some(self.arena.alloc(
+                    AstNode::Param {
+                        name: r_name,
+                        ty: Some(r_ty),
+                        default: None,
+                    },
+                    r_span,
+                ))
+            } else {
+                None
+            };
+            self.expect(TokenKind::RParen, "E1010", "expected `)` after method receiver");
+            r_param
+        } else {
+            None
+        };
+
         let Some((name, _)) = self.expect_ident("E1006", "expected function name after `fn`")
         else {
             self.synchronize();
@@ -285,13 +315,16 @@ impl<'a> Parser<'a> {
             None
         };
 
-        self.expect(TokenKind::KwDo, "E1007", "expected `do` before function body");
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1007", "function body must be closed by `end`, not `{}`");
+        }
         let body = self.parse_block_until_end();
         let span = start.merge(self.prev_span);
         self.arena.alloc(
             AstNode::FnDecl {
                 is_pub,
                 is_inline,
+                receiver,
                 name,
                 caps,
                 params,
@@ -351,19 +384,16 @@ impl<'a> Parser<'a> {
             return self.alloc_error(start.merge(self.prev_span));
         };
 
-        let mut fields = Vec::new();
-        let uses_braces = self.eat(TokenKind::LBrace);
-        if !uses_braces {
-            self.expect(TokenKind::KwDo, "E1012", "expected `{` or `do` to begin struct body");
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1012", "struct declaration must be closed by `end`, not `{}`");
+            self.advance();
         }
 
-        let end_tok = if uses_braces {
-            TokenKind::RBrace
-        } else {
-            TokenKind::KwEnd
-        };
-
-        while self.curr.kind != end_tok && self.curr.kind != TokenKind::Eof {
+        let mut fields = Vec::new();
+        while self.curr.kind != TokenKind::KwEnd
+            && self.curr.kind != TokenKind::RBrace
+            && self.curr.kind != TokenKind::Eof
+        {
             let f_start = self.curr.span;
             let f_pub = self.eat(TokenKind::KwPub);
             let Some((f_name, _)) = self.expect_ident("E1013", "expected field name") else {
@@ -390,7 +420,7 @@ impl<'a> Parser<'a> {
             let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semi);
         }
 
-        self.expect(end_tok, "E1015", "expected closing delimiter for struct");
+        self.expect(TokenKind::KwEnd, "E1015", "expected `end` to close struct declaration");
         let span = start.merge(self.prev_span);
         let fields = self.arena.alloc_list(&fields);
         self.arena.alloc(
@@ -414,18 +444,16 @@ impl<'a> Parser<'a> {
             return self.alloc_error(start.merge(self.prev_span));
         };
 
-        let uses_braces = self.eat(TokenKind::LBrace);
-        if !uses_braces {
-            self.expect(TokenKind::KwDo, "E1017", "expected `{` or `do` to begin enum body");
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1017", "enum declaration must be closed by `end`, not `{}`");
+            self.advance();
         }
-        let end_tok = if uses_braces {
-            TokenKind::RBrace
-        } else {
-            TokenKind::KwEnd
-        };
 
         let mut variants = Vec::new();
-        while self.curr.kind != end_tok && self.curr.kind != TokenKind::Eof {
+        while self.curr.kind != TokenKind::KwEnd
+            && self.curr.kind != TokenKind::RBrace
+            && self.curr.kind != TokenKind::Eof
+        {
             let v_start = self.curr.span;
             let Some((v_name, _)) = self.expect_ident("E1018", "expected enum variant name") else {
                 self.synchronize();
@@ -453,7 +481,7 @@ impl<'a> Parser<'a> {
             let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semi);
         }
 
-        self.expect(end_tok, "E1020", "expected closing delimiter for enum");
+        self.expect(TokenKind::KwEnd, "E1020", "expected `end` to close enum declaration");
         let span = start.merge(self.prev_span);
         let variants = self.arena.alloc_list(&variants);
         self.arena.alloc(
@@ -461,6 +489,70 @@ impl<'a> Parser<'a> {
                 is_pub,
                 name,
                 variants,
+            },
+            span,
+        )
+    }
+
+    fn parse_interface_decl(&mut self, is_pub: bool) -> AstId {
+        let start = self.curr.span;
+        self.advance(); // `interface`
+
+        let Some((name, _)) = self.expect_ident("E1056", "expected interface name") else {
+            self.synchronize();
+            return self.alloc_error(start.merge(self.prev_span));
+        };
+
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1057", "interface declaration must be closed by `end`, not `{}`");
+            self.advance();
+        }
+
+        let mut methods = Vec::new();
+        while self.curr.kind != TokenKind::KwEnd
+            && self.curr.kind != TokenKind::RBrace
+            && self.curr.kind != TokenKind::Eof
+        {
+            if self.curr.kind == TokenKind::Semi {
+                self.advance();
+                continue;
+            }
+            let m_start = self.curr.span;
+            if !self.expect(TokenKind::KwFn, "E1058", "expected `fn` in interface declaration") {
+                self.synchronize();
+                break;
+            }
+            let Some((m_name, _)) = self.expect_ident("E1059", "expected method name in interface")
+            else {
+                self.synchronize();
+                break;
+            };
+            let params = self.parse_param_list();
+            let ret_type = if self.eat(TokenKind::Arrow) {
+                Some(self.parse_type())
+            } else {
+                None
+            };
+            let m_span = m_start.merge(self.prev_span);
+            methods.push(self.arena.alloc(
+                AstNode::InterfaceMethod {
+                    name: m_name,
+                    params,
+                    ret_type,
+                },
+                m_span,
+            ));
+            self.eat(TokenKind::Semi);
+        }
+
+        self.expect(TokenKind::KwEnd, "E1060", "expected `end` to close interface declaration");
+        let span = start.merge(self.prev_span);
+        let methods = self.arena.alloc_list(&methods);
+        self.arena.alloc(
+            AstNode::InterfaceDecl {
+                is_pub,
+                name,
+                methods,
             },
             span,
         )
@@ -661,6 +753,30 @@ impl<'a> Parser<'a> {
         )
     }
 
+    fn parse_block_until_case_or_end(&mut self) -> AstId {
+        let start = self.curr.span;
+        let mut stmts = Vec::new();
+        while !matches!(self.curr.kind, TokenKind::KwCase | TokenKind::KwEnd | TokenKind::Eof) {
+            if self.curr.kind == TokenKind::Semi {
+                self.advance();
+                continue;
+            }
+            let before = self.curr.span;
+            stmts.push(self.parse_stmt());
+            if self.curr.span == before && self.curr.kind != TokenKind::Eof {
+                self.advance();
+            }
+        }
+        let stmts = self.arena.alloc_list(&stmts);
+        let span = start.merge(self.prev_span);
+        self.arena.alloc(
+            AstNode::Block {
+                stmts,
+            },
+            span,
+        )
+    }
+
     fn parse_stmt(&mut self) -> AstId {
         let kind = self.curr.kind;
         match kind {
@@ -677,9 +793,11 @@ impl<'a> Parser<'a> {
                 self.eat(TokenKind::Semi);
                 self.arena.alloc(AstNode::Continue, span)
             }
-            TokenKind::KwFn | TokenKind::KwStruct | TokenKind::KwEnum | TokenKind::At => {
-                self.parse_top_level_item()
-            }
+            TokenKind::KwFn
+            | TokenKind::KwStruct
+            | TokenKind::KwEnum
+            | TokenKind::KwInterface
+            | TokenKind::At => self.parse_top_level_item(),
             TokenKind::KwRef if self.peek().kind == TokenKind::KwStruct => {
                 self.parse_top_level_item()
             }
@@ -784,6 +902,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwEnd
                 | TokenKind::KwElse
                 | TokenKind::KwElif
+                | TokenKind::KwCase
                 | TokenKind::Eof
         ) {
             None
@@ -809,6 +928,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwEnd
                 | TokenKind::KwElse
                 | TokenKind::KwElif
+                | TokenKind::KwCase
                 | TokenKind::Eof
         ) {
             None
@@ -856,15 +976,15 @@ impl<'a> Parser<'a> {
     // Expressions (Odin-style single-pass precedence climbing)
     // -------------------------------------------------------------------------
 
-    /// Parses a full expression with struct literals enabled.
+    /// Parses a full expression with trailing `do ... end` blocks enabled.
     #[inline]
     pub fn parse_expr(&mut self) -> AstId {
         self.parse_binary_expr(true, 0)
     }
 
-    /// Odin-style single-pass binary expression parser with `allow_struct_lit` disambiguation.
-    pub fn parse_binary_expr(&mut self, allow_struct_lit: bool, min_prec: u8) -> AstId {
-        let mut lhs = self.parse_unary_expr(allow_struct_lit);
+    /// Odin-style single-pass binary expression parser with `allow_trailing_do` disambiguation.
+    pub fn parse_binary_expr(&mut self, allow_trailing_do: bool, min_prec: u8) -> AstId {
+        let mut lhs = self.parse_unary_expr(allow_trailing_do);
         while let Some((op, prec)) = self.curr.kind.binary_op() {
             if prec < min_prec {
                 break;
@@ -874,7 +994,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.advance();
-            // Left-associative: pass `prec + 1` and disable bare struct literals on RHS.
+            // Left-associative: pass `prec + 1`.
             let rhs = self.parse_binary_expr(false, prec + 1);
             let span = self.arena.span(lhs).merge(self.arena.span(rhs));
             lhs = self.arena.alloc(
@@ -905,11 +1025,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let handler = if self.eat(TokenKind::KwDo) {
-            self.parse_block_until_end()
-        } else {
-            self.parse_expr()
-        };
+        self.expect(TokenKind::KwDo, "E1061", "expected `do` after `catch` (not `{}`)");
+        let handler = self.parse_block_until_end();
         let span = start.merge(self.arena.span(handler));
         self.arena.alloc(
             AstNode::Catch {
@@ -921,12 +1038,12 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn parse_unary_expr(&mut self, allow_struct_lit: bool) -> AstId {
+    fn parse_unary_expr(&mut self, allow_trailing_do: bool) -> AstId {
         let start = self.curr.span;
         match self.curr.kind {
             TokenKind::Minus => {
                 self.advance();
-                let operand = self.parse_unary_expr(allow_struct_lit);
+                let operand = self.parse_unary_expr(allow_trailing_do);
                 let span = start.merge(self.arena.span(operand));
                 self.arena.alloc(
                     AstNode::Unary {
@@ -938,7 +1055,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Bang | TokenKind::KwNot => {
                 self.advance();
-                let operand = self.parse_unary_expr(allow_struct_lit);
+                let operand = self.parse_unary_expr(allow_trailing_do);
                 let span = start.merge(self.arena.span(operand));
                 self.arena.alloc(
                     AstNode::Unary {
@@ -950,7 +1067,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Tilde => {
                 self.advance();
-                let operand = self.parse_unary_expr(allow_struct_lit);
+                let operand = self.parse_unary_expr(allow_trailing_do);
                 let span = start.merge(self.arena.span(operand));
                 self.arena.alloc(
                     AstNode::Unary {
@@ -962,7 +1079,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwTry => {
                 self.advance();
-                let expr = self.parse_unary_expr(allow_struct_lit);
+                let expr = self.parse_unary_expr(allow_trailing_do);
                 let span = start.merge(self.arena.span(expr));
                 self.arena.alloc(
                     AstNode::Try {
@@ -971,12 +1088,12 @@ impl<'a> Parser<'a> {
                     span,
                 )
             }
-            _ => self.parse_postfix_expr(allow_struct_lit),
+            _ => self.parse_postfix_expr(allow_trailing_do),
         }
     }
 
-    fn parse_postfix_expr(&mut self, allow_struct_lit: bool) -> AstId {
-        let mut lhs = self.parse_primary_expr(allow_struct_lit);
+    fn parse_postfix_expr(&mut self, allow_trailing_do: bool) -> AstId {
+        let mut lhs = self.parse_primary_expr();
         loop {
             match self.curr.kind {
                 TokenKind::LParen => {
@@ -1016,10 +1133,10 @@ impl<'a> Parser<'a> {
                         span,
                     );
                 }
-                TokenKind::LBrace if allow_struct_lit => {
+                TokenKind::LBrace => {
                     lhs = self.parse_struct_lit(Some(lhs));
                 }
-                TokenKind::KwDo if allow_struct_lit => {
+                TokenKind::KwDo if allow_trailing_do => {
                     self.advance(); // `do`
                     let block = self.parse_block_until_end();
                     let span = self.arena.span(lhs).merge(self.arena.span(block));
@@ -1088,7 +1205,7 @@ impl<'a> Parser<'a> {
             else {
                 break;
             };
-            let value = if self.eat(TokenKind::Colon) {
+            let value = if self.eat(TokenKind::Eq) {
                 self.parse_expr()
             } else {
                 // Shorthand `{ x, y }`
@@ -1120,7 +1237,8 @@ impl<'a> Parser<'a> {
 
     fn parse_brace_lit(&mut self) -> AstId {
         let start = self.curr.span;
-        // Lookahead: `{ ident : ... }` is an anonymous struct literal; otherwise map literal.
+        // Lookahead: `{ ident = ... }` or `{ ident, ... }` is an anonymous struct literal;
+        // otherwise map literal `{ key = value, ... }`.
         let is_struct = matches!(self.peek().kind, TokenKind::Ident(_));
         if is_struct {
             return self.parse_struct_lit(None);
@@ -1130,7 +1248,7 @@ impl<'a> Parser<'a> {
         while self.curr.kind != TokenKind::RBrace && self.curr.kind != TokenKind::Eof {
             let e_start = self.curr.span;
             let key = self.parse_expr();
-            self.expect(TokenKind::Colon, "E1041", "expected `:` between map key and value");
+            self.expect(TokenKind::Eq, "E1041", "expected `=` between map key and value");
             let value = self.parse_expr();
             let e_span = e_start.merge(self.arena.span(value));
             entries.push(self.arena.alloc(
@@ -1155,7 +1273,7 @@ impl<'a> Parser<'a> {
         )
     }
 
-    fn parse_primary_expr(&mut self, _allow_struct_lit: bool) -> AstId {
+    fn parse_primary_expr(&mut self) -> AstId {
         let tok = self.curr;
         match tok.kind {
             TokenKind::IntLit(v) => {
@@ -1185,6 +1303,22 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(sym) => {
                 self.advance();
                 self.arena.alloc(AstNode::Ident(sym), tok.span)
+            }
+            TokenKind::Dot => {
+                self.advance();
+                if let Some((name, end_span)) =
+                    self.expect_ident("E1062", "expected enum variant name after `.`")
+                {
+                    let span = tok.span.merge(end_span);
+                    self.arena.alloc(
+                        AstNode::EnumShorthand {
+                            name,
+                        },
+                        span,
+                    )
+                } else {
+                    self.alloc_error(tok.span)
+                }
             }
             TokenKind::LParen => {
                 self.advance();
@@ -1289,11 +1423,19 @@ impl<'a> Parser<'a> {
         let start = self.curr.span;
         self.advance(); // `match`
         let scrutinee = self.parse_binary_expr(false, 0);
-        self.expect(TokenKind::KwDo, "E1050", "expected `do` after `match` scrutinee");
+
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1050", "`match` must be closed by `end`, not `{}`");
+            self.advance();
+        }
 
         let mut arms = Vec::new();
-        while !matches!(self.curr.kind, TokenKind::KwEnd | TokenKind::Eof) {
+        while !matches!(self.curr.kind, TokenKind::KwEnd | TokenKind::RBrace | TokenKind::Eof) {
             let arm_start = self.curr.span;
+            if !self.expect(TokenKind::KwCase, "E1050", "expected `case` in `match` expression") {
+                self.synchronize();
+                break;
+            }
             let pattern = self.parse_binary_expr(false, 0);
             let guard = if self.eat(TokenKind::KwIf) {
                 Some(self.parse_binary_expr(false, 0))
@@ -1301,16 +1443,7 @@ impl<'a> Parser<'a> {
                 None
             };
             self.expect(TokenKind::FatArrow, "E1051", "expected `=>` in `match` arm");
-            let body = if self.eat(TokenKind::KwDo) {
-                self.parse_block_until_end()
-            } else if matches!(
-                self.curr.kind,
-                TokenKind::KwReturn | TokenKind::KwBreak | TokenKind::KwContinue
-            ) {
-                self.parse_stmt()
-            } else {
-                self.parse_expr()
-            };
+            let body = self.parse_block_until_case_or_end();
             let arm_span = arm_start.merge(self.arena.span(body));
             arms.push(self.arena.alloc(
                 AstNode::MatchArm {
@@ -1320,7 +1453,6 @@ impl<'a> Parser<'a> {
                 },
                 arm_span,
             ));
-            let _ = self.eat(TokenKind::Comma) || self.eat(TokenKind::Semi);
         }
 
         self.expect(TokenKind::KwEnd, "E1052", "expected `end` to close `match`");
@@ -1344,7 +1476,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect(TokenKind::KwDo, "E1053", "expected `do` before closure body");
+        if self.curr.kind == TokenKind::LBrace {
+            self.error_here("E1053", "closure body must be closed by `end`, not `{}`");
+        }
         let body = self.parse_block_until_end();
         let span = start.merge(self.prev_span);
         self.arena.alloc(

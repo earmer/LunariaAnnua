@@ -1,69 +1,78 @@
-// 05_closures_and_arc.luna
-// Tests: closures (capturing & non-capturing), compile-time ARC optimizations
-// (nfFirstWrite, isLastReadImpl sink/move, isCursor borrow), and `weak ?T` upgrade
-// via SlotMap odd/even generational HandleKey.
+-- 05_closures_and_arc.luna
+-- Tests: closures (capturing & non-capturing, `fn(...) -> ... end` and `|x| do ... end`),
+-- compile-time ARC optimizations (nfFirstWrite, isLastReadImpl sink/move, isCursor borrow),
+-- and `weak ?T` upgrade via SlotMap odd/even generational HandleKey.
 
-ref struct Buffer {
-    id: u64,
-    label: str,
-}
+ref struct Buffer
+    id: u64
+    label: str
+end
 
-// Non-consuming read: parameter `buf` qualifies as an immutable Cursor (`isCursor`),
-// requiring 0 RC_INC on entry and 0 RC_DEC on exit.
-fn inspect_id(buf: Buffer) -> u64 do
+-- Non-consuming read: parameter `buf` qualifies as an immutable Cursor (`isCursor`),
+-- requiring 0 RC_INC on entry and 0 RC_DEC on exit.
+fn inspect_id(buf: Buffer) -> u64
     return buf.id
 end
 
-// Consuming sink: caller's last read of `buf` is rewritten to Move (`=sink`),
-// eliding RC_INC + RC_DEC.
-fn take_ownership(buf: Buffer) -> u64 do
+-- Consuming sink: caller's last read of `buf` is rewritten to Move (`=sink`),
+-- eliding RC_INC + RC_DEC.
+fn take_ownership(buf: Buffer) -> u64
     return buf.id + 10
 end
 
-fn make_adder(base: i64) -> fn(i64) -> i64 do
-    return fn(x: i64) -> i64 do
+fn make_adder(base: i64) -> fn(i64) -> i64
+    return fn(x: i64) -> i64
         return base + x
     end
 end
 
-pub fn main() -> i64 do
-    // Closure capturing `base`
+fn apply_i64(val: i64, f: fn(i64) -> i64) -> i64
+    return f(val)
+end
+
+pub fn main() -> i64
+    -- Closure capturing `base`
     let add_ten = make_adder(10)
-    let c_val = add_ten(32) // 42
+    let c_val = add_ten(32) -- 42
 
-    // ARC first-write (`nfFirstWrite`) + Cursor borrow + Last-read Sink/Move
-    let b1 = Buffer { id: 7, label: "arc_managed_buffer_payload" }
-    let peeked = inspect_id(b1) // Cursor borrow, b1 still alive
-    let moved = take_ownership(b1) // Last read -> Move (=sink), no RC_INC/RC_DEC
+    -- Inline closure using `|x| do ... end`
+    let doubled = apply_i64(0, |x| do
+        return x * 2
+    end)
 
-    // Conditional move (`=wasMoved`): compiler zeros register on taken branch
+    -- ARC first-write (`nfFirstWrite`) + Cursor borrow + Last-read Sink/Move
+    let b1 = Buffer{ id = 7, label = "arc_managed_buffer_payload" }
+    let peeked = inspect_id(b1) -- Cursor borrow, b1 still alive
+    let moved = take_ownership(b1) -- Last read -> Move (=sink), no RC_INC/RC_DEC
+
+    -- Conditional move (`=wasMoved`): compiler zeros register on taken branch
     var cond_res: u64 = 0
-    let b2 = Buffer { id: 5, label: "conditional_move_buffer_payload" }
+    let b2 = Buffer{ id = 5, label = "conditional_move_buffer_payload" }
     if c_val > 40 then
-        cond_res = take_ownership(b2) // Move + LOAD_IMM b2, 0
+        cond_res = take_ownership(b2) -- Move + LOAD_IMM b2, 0
     end
 
-    // Weak reference (`weak ?T`) backed by SlotMap odd/even version HandleKey
+    -- Weak reference (`weak ?T`) backed by SlotMap odd/even version HandleKey
     var weak_ref: weak ?Buffer = nil
     var upgraded_alive: i64 = 0
     var upgraded_dead: i64 = 0
 
     if true then
-        let owner = Buffer { id: 99, label: "ephemeral_weak_target_buffer" }
+        let owner = Buffer{ id = 99, label = "ephemeral_weak_target_buffer" }
         weak_ref = weak(owner)
 
-        // Alive: WEAK_UPGRADE succeeds (slots[idx].version == key >> 32)
+        -- Alive: WEAK_UPGRADE succeeds (slots[idx].version == key >> 32)
         if weak_ref |strong| then
             upgraded_alive = strong.id as i64
         end
-        // `owner` is RC_DEC'd to 0 here; memory freed immediately, slot version becomes even.
+        -- `owner` is RC_DEC'd to 0 here; memory freed immediately, slot version becomes even.
     end
 
-    // Dead: WEAK_UPGRADE fails cleanly (returns nil / 0u64)
+    -- Dead: WEAK_UPGRADE fails cleanly (returns nil / 0u64)
     if weak_ref |strong| then
         upgraded_dead = strong.id as i64
     end
 
-    // 42 + 7 + 17 + 15 + 99 + 0 = 180
-    return c_val + (peeked as i64) + (moved as i64) + (cond_res as i64) + upgraded_alive + upgraded_dead
+    -- 42 + 0 + 7 + 17 + 15 + 99 + 0 = 180
+    return c_val + doubled + (peeked as i64) + (moved as i64) + (cond_res as i64) + upgraded_alive + upgraded_dead
 end

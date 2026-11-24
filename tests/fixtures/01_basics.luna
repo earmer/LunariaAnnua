@@ -1,12 +1,12 @@
-// 01_basics.luna
-// Tests: variables (let/var), primitive types, 14B SSO vs heap strings,
-// control flow (if/elseif/else/end, while/do/end, for/do/end), functions, recursion.
+-- 01_basics.luna
+-- Tests: variables (let/var), primitive types, 14B SSO vs heap strings,
+-- control flow (if/elseif/else/end, while/do/end, for/do/end), functions, recursion.
 
-fn add(a: i64, b: i64) -> i64 do
+fn add(a: i64, b: i64) -> i64
     return a + b
 end
 
-fn factorial(n: i64) -> i64 do
+fn factorial(n: i64) -> i64
     if n <= 1 then
         return 1
     else
@@ -14,7 +14,7 @@ fn factorial(n: i64) -> i64 do
     end
 end
 
-fn classify(x: i64) -> str do
+fn classify(x: i64) -> str
     if x < 0 then
         return "negative"
     elseif x == 0 then
@@ -24,7 +24,7 @@ fn classify(x: i64) -> str do
     end
 end
 
-fn sum_while(limit: i64) -> i64 do
+fn sum_while(limit: i64) -> i64
     var i: i64 = 0
     var acc: i64 = 0
     while i < limit do
@@ -34,7 +34,7 @@ fn sum_while(limit: i64) -> i64 do
     return acc
 end
 
-fn sum_for_range(limit: i64) -> i64 do
+fn sum_for_range(limit: i64) -> i64
     var acc: i64 = 0
     for i in 0..limit do
         acc = acc + i
@@ -42,8 +42,8 @@ fn sum_for_range(limit: i64) -> i64 do
     return acc
 end
 
-pub fn main() -> i64 do
-    // Primitive types
+pub fn main() -> i64
+    -- Primitive types
     let flag: bool = true
     let byte_val: u8 = 255
     let small: i32 = -42
@@ -51,11 +51,11 @@ pub fn main() -> i64 do
     let ratio: f32 = 0.5
     let precise: f64 = 3.1415926535
 
-    // 14-byte SSO inline string (<= 14 UTF-8 bytes, 0 heap allocation, 0 ARC)
+    -- 14-byte SSO inline string (<= 14 UTF-8 bytes, 0 heap allocation, 0 ARC)
     let sso_exact: str = "12345678901234"
     let short_tag: str = "lunaria"
 
-    // Heap-allocated ARC string (> 14 UTF-8 bytes)
+    -- Heap-allocated ARC string (> 14 UTF-8 bytes)
     let heap_str: str = "Lunaria Annua bytecode virtual machine"
 
     let sum_ab = add(19, 23)
@@ -65,11 +65,11 @@ pub fn main() -> i64 do
     let f_sum = sum_for_range(10)
 
     if flag and w_sum == f_sum and label == "negative" then
-        // 42 + 120 + 45 = 207
+        -- 42 + 120 + 45 = 207
         return sum_ab + fact5 + w_sum
     end
 
-    // Suppress unused warnings in strict mode
+    -- Suppress unused warnings in strict mode
     let _ = byte_val
     let _ = big
     let _ = ratio

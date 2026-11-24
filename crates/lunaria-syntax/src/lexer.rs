@@ -68,7 +68,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Skips whitespace and comments (`// ...` and nested `/* ... */`).
+    /// Skips whitespace and comments (`-- ...`, `// ...`, and nested `/* ... */`).
     fn skip_trivia(&mut self, diags: &mut Diagnostics) {
         loop {
             while let Some(b) = self.peek() {
@@ -77,6 +77,17 @@ impl<'a> Lexer<'a> {
                 } else {
                     break;
                 }
+            }
+
+            if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'-') {
+                self.pos += 2;
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                continue;
             }
 
             if self.peek() == Some(b'/') && self.peek_at(1) == Some(b'/') {
@@ -280,7 +291,9 @@ impl<'a> Lexer<'a> {
             b"struct" => TokenKind::KwStruct,
             b"ref" => TokenKind::KwRef,
             b"enum" => TokenKind::KwEnum,
+            b"interface" => TokenKind::KwInterface,
             b"match" => TokenKind::KwMatch,
+            b"case" => TokenKind::KwCase,
             b"if" => TokenKind::KwIf,
             b"then" => TokenKind::KwThen,
             b"else" => TokenKind::KwElse,
