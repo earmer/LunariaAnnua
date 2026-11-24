@@ -1,11 +1,12 @@
 use std::{
-    alloc::{Layout, alloc, dealloc, handle_alloc_error},
+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     cell::Cell,
     marker::PhantomData,
     mem::needs_drop,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
+    slice,
 };
 
 const DEFAULT_CAPACITY: usize = 2 * 1024 * 1024;
@@ -67,7 +68,7 @@ impl FrameArena {
             let layout =
                 Layout::from_size_align(capacity, CHUNK_ALIGNMENT).expect("invalid arena capacity");
             // SAFETY: `capacity > 0` and `CHUNK_ALIGNMENT` is a power of two.
-            let start = NonNull::new(unsafe { alloc(layout) })
+            let start = NonNull::new(unsafe { alloc_zeroed(layout) })
                 .unwrap_or_else(|| handle_alloc_error(layout));
             // SAFETY: `start` points to an allocation of `capacity` bytes.
             (start, unsafe { start.add(capacity) })
@@ -128,6 +129,18 @@ impl FrameArena {
     /// Bytes consumed from the chunk end, including alignment padding.
     pub fn used(&self) -> usize {
         self.end.addr().get() - self.ptr.get().addr().get()
+    }
+
+    /// Pointer to the start of the active downward-bump region `[ptr..end)`.
+    pub fn used_ptr(&self) -> *const u8 {
+        self.ptr.get().as_ptr()
+    }
+
+    /// Contiguous byte view of the active downward-bump region `[ptr..end)`.
+    pub fn used_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` is non-null, aligned for `u8`, and `[ptr..end)` lies within
+        // the zero-initialized backing chunk of `used()` bytes (or is empty when `used() == 0`).
+        unsafe { slice::from_raw_parts(self.used_ptr(), self.used()) }
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
@@ -253,5 +266,91 @@ mod tests {
             ptr: arena.end.with_addr(NonZeroUsize::new(beyond_end).unwrap()),
         };
         arena.reset_to(cp);
+    }
+
+    #[test]
+    fn used_ptr_and_slice_on_empty_arenas() {
+        let zero = FrameArena::with_capacity(0);
+        assert!(!zero.used_ptr().is_null());
+        assert_eq!(zero.used_ptr(), zero.end.as_ptr().cast_const());
+        assert_eq!(zero.used_slice(), &[]);
+        assert_eq!(zero.used_slice().as_ptr(), zero.used_ptr());
+
+        let fresh = FrameArena::with_capacity(64);
+        assert!(!fresh.used_ptr().is_null());
+        assert_eq!(fresh.used_ptr(), fresh.end.as_ptr().cast_const());
+        assert_eq!(fresh.used_slice(), &[]);
+        assert_eq!(fresh.used_slice().as_ptr(), fresh.used_ptr());
+    }
+
+    #[test]
+    fn used_ptr_and_slice_single_and_multiple_allocations() {
+        let arena = FrameArena::with_capacity(128);
+
+        let first = arena.alloc(0x1122_3344_u32);
+        assert_eq!(arena.used_ptr(), first.as_ptr().cast::<u8>().cast_const());
+        assert_eq!(arena.used_slice().as_ptr(), arena.used_ptr());
+        assert_eq!(arena.used_slice().len(), arena.used());
+        assert_eq!(arena.used_slice(), &0x1122_3344_u32.to_ne_bytes());
+
+        let second = arena.alloc(0x5566_7788_u32);
+        assert_eq!(arena.used_ptr(), second.as_ptr().cast::<u8>().cast_const());
+        assert_eq!(arena.used_slice().as_ptr(), arena.used_ptr());
+        assert_eq!(arena.used_slice().len(), arena.used());
+        assert_eq!(arena.used(), 8);
+
+        let mut expected = [0_u8; 8];
+        expected[..4].copy_from_slice(&0x5566_7788_u32.to_ne_bytes());
+        expected[4..].copy_from_slice(&0x1122_3344_u32.to_ne_bytes());
+        assert_eq!(arena.used_slice(), &expected);
+    }
+
+    #[test]
+    fn used_slice_includes_initialized_alignment_padding() {
+        let arena = FrameArena::with_capacity(128);
+        let tail = arena.alloc(0xAB_u8);
+        let aligned = arena.alloc(0x0102_0304_0506_0708_u64);
+
+        let slice = arena.used_slice();
+        assert_eq!(slice.as_ptr(), arena.used_ptr());
+        assert_eq!(slice.as_ptr(), aligned.as_ptr().cast::<u8>().cast_const());
+        assert_eq!(slice.len(), arena.used());
+        assert_eq!(slice.len(), 16);
+
+        let tail_offset = tail.as_ptr().addr() - aligned.as_ptr().addr();
+        assert_eq!(tail_offset, 15);
+        assert_eq!(&slice[..8], &0x0102_0304_0506_0708_u64.to_ne_bytes());
+        assert_eq!(&slice[8..15], &[0_u8; 7]);
+        assert_eq!(slice[15], 0xAB);
+    }
+
+    #[test]
+    fn used_ptr_and_slice_across_checkpoint_and_reset() {
+        let mut arena = FrameArena::with_capacity(64);
+        let end_ptr = arena.used_ptr();
+
+        let first_val = 0xAA_u8;
+        arena.alloc(first_val);
+        let cp = arena.checkpoint();
+        let cp_ptr = arena.used_ptr();
+        assert_eq!(arena.used_slice(), &[first_val]);
+
+        let second_val = 0xBB_u8;
+        arena.alloc(second_val);
+        assert_eq!(arena.used_slice(), &[second_val, first_val]);
+        assert!(arena.used_ptr() < cp_ptr);
+
+        arena.reset_to(cp);
+        assert_eq!(arena.used_ptr(), cp_ptr);
+        assert_eq!(arena.used_slice(), &[first_val]);
+
+        arena.reset();
+        assert_eq!(arena.used_ptr(), end_ptr);
+        assert_eq!(arena.used_slice(), &[]);
+
+        let replacement = 0xCC_u8;
+        let ptr = arena.alloc(replacement).as_ptr().cast_const();
+        assert_eq!(arena.used_ptr(), ptr);
+        assert_eq!(arena.used_slice(), &[replacement]);
     }
 }
