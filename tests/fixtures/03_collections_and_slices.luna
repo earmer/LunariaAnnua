@@ -1,0 +1,49 @@
+// 03_collections_and_slices.luna
+// Tests: `[]T` (16B slice view), `[..]T` (ARC dynamic array), `[K]V` (ARC hash map).
+
+// Takes a borrowed 16B slice view `[]i64` (zero-copy, no ARC increment).
+fn sum_slice(nums: []i64) -> i64 do
+    var total: i64 = 0
+    for n in nums do
+        total = total + n
+    end
+    return total
+end
+
+fn build_scores() -> [str]i64 do
+    var scores: [str]i64 = {
+        "alice": 95,
+        "bob": 82,
+    }
+    scores["charlie"] = 91
+    return scores
+end
+
+pub fn main() -> i64 do
+    // ARC dynamic array `[..]i64`
+    var items: [..]i64 = [10, 20, 30]
+    items.push(40)
+
+    // Sub-slice view `[]i64` into dynamic array
+    let full_view: []i64 = items[..]
+    let mid_view: []i64 = items[1..3]
+
+    let full_sum = sum_slice(full_view) // 100
+    let mid_sum = sum_slice(mid_view)   // 50
+
+    // ARC hash map `[str]i64`
+    let scores = build_scores()
+    var alice_score: i64 = 0
+    if scores.get("alice") |v| then
+        alice_score = v
+    end
+
+    var total_map: i64 = 0
+    for k, v in scores do
+        let _ = k
+        total_map = total_map + v
+    end
+
+    // 100 + 50 + 95 + 268 = 513
+    return full_sum + mid_sum + alice_score + total_map
+end

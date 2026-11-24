@@ -1,0 +1,97 @@
+// 02_structs_and_enums.luna
+// Tests: value `struct` (POD, #[repr(C)], auto explicit padding),
+// `ref struct` (ARC heap), `enum` + `match`, and `arena struct` (Frame Arena POD).
+
+// Value struct: stack/inline POD, 0 heap allocation, 0 ARC.
+// Compiler inserts explicit zeroed `_pad0: [u8; 3]` between `flag` and `val`
+// to satisfy `bytemuck::Pod` (NoUninit + AnyBitPattern).
+struct PaddedItem {
+    flag: u8,
+    val: f32,
+}
+
+struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+fn Vec2.dot(self, other: Vec2) -> f32 do
+    return self.x * other.x + self.y * other.y
+end
+
+// Reference struct: allocated on non-atomic ARC heap.
+ref struct SceneNode {
+    id: u64,
+    name: str,
+    pos: Vec2,
+    parent: ?SceneNode,
+}
+
+// Algebraic enum (value type).
+enum Shape {
+    Point,
+    Circle(f32),
+    Rect { w: f32, h: f32 },
+}
+
+fn shape_area(s: Shape) -> f32 do
+    return match s do
+        Shape.Point => 0.0
+        Shape.Circle(r) => 3.14159 * r * r
+        Shape.Rect { w, h } => w * h
+    end
+end
+
+// Arena POD struct: allocated via downward bump in FrameArena (0.2ns).
+// Reset at frame end without running destructors; fields must be pure POD
+// or other Arena references (never ARC heap types like `[..]T` or `[K]V`).
+arena struct FrameDrawCmd {
+    kind: u8,
+    bounds_x: f32,
+    bounds_y: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+    texture: RID,
+}
+
+pub fn main() -> i64 do
+    let a = Vec2 { x: 3.0, y: 4.0 }
+    let b = Vec2 { x: 1.0, y: 2.0 }
+    let d = a.dot(b) // 11.0
+
+    let item = PaddedItem { flag: 1, val: 2.5 }
+
+    let root = SceneNode {
+        id: 1,
+        name: "root_scene_node_on_heap",
+        pos: a,
+        parent: nil,
+    }
+    let child = SceneNode {
+        id: 2,
+        name: "child",
+        pos: b,
+        parent: root,
+    }
+
+    let rect = Shape.Rect { w: 4.0, h: 5.0 }
+    let area = shape_area(rect) // 20.0
+
+    let cmd = FrameDrawCmd {
+        kind: 1,
+        bounds_x: 0.0,
+        bounds_y: 0.0,
+        bounds_w: 128.0,
+        bounds_h: 64.0,
+        texture: nil,
+    }
+
+    let _ = item
+    let _ = child
+    let _ = cmd
+
+    if d > 10.0 and area == 20.0 then
+        return 31
+    end
+    return 0
+end
