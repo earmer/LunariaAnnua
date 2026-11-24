@@ -51,6 +51,7 @@ fn schema_inserts_internal_and_trailing_padding() {
         let schema = build_schema(name, specs);
         assert_eq!((schema.size, schema.align, schema.fields.len()), (8, 4, 3));
         assert!(schema.has_zero_implicit_padding());
+        assert_eq!(schema.padding_fields().count(), 1);
         let pad = schema.padding_fields().next().expect("pad");
         assert_eq!((pad.name.as_str(), pad.offset, pad.size), ("_pad0", pad_offset, 3));
     }
