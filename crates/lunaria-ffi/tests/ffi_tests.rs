@@ -1,9 +1,11 @@
 use bytemuck::{Pod, Zeroable};
+use lunaria_ffi::c_abi::*;
 use lunaria_ffi::{
     DisplayMode, FieldSpec, FlexDirection, LayoutError, LunariaLayoutRect, LunariaUiStyle,
-    PackingRule, SchemaError, StructLayoutSchema, UniformPacking, c_abi, compute_ui_layout,
+    PackingRule, SchemaError, StructLayoutSchema, UniformPacking, compute_ui_layout,
     place_uniform_slot,
 };
+use std::ptr::{null, null_mut};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -13,50 +15,59 @@ struct PaddedItem {
     val: f32,
 }
 
+fn build_schema(name: &str, specs: &[(&str, usize, usize)]) -> StructLayoutSchema {
+    let fields: Vec<_> = specs.iter().map(|&(n, s, a)| FieldSpec::new(n, s, a)).collect();
+    StructLayoutSchema::build(name, &fields).expect("valid schema")
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> LunariaLayoutRect {
+    LunariaLayoutRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn sized(width: f32, height: f32) -> LunariaUiStyle {
+    LunariaUiStyle {
+        size: [width, height],
+        ..LunariaUiStyle::default()
+    }
+}
+
+unsafe fn alloc_pod<T>(arena: *mut LunariaArena, count: usize) -> *mut T {
+    let (sz, al) = (core::mem::size_of::<T>(), core::mem::align_of::<T>());
+    // SAFETY: Caller guarantees `arena` is valid.
+    unsafe { lunaria_alloc_slice(arena, sz, al, count).cast::<T>() }
+}
+
 #[test]
 fn schema_inserts_internal_and_trailing_padding() {
-    let schema = StructLayoutSchema::build(
-        "PaddedItem",
-        &[FieldSpec::new("flag", 1, 1), FieldSpec::new("val", 4, 4)],
-    )
-    .expect("valid schema");
-
-    assert_eq!(schema.size, 8);
-    assert_eq!(schema.align, 4);
-    assert!(schema.has_zero_implicit_padding());
-    assert!(schema.matches_pod_type::<PaddedItem>());
-    assert_eq!(schema.fields.len(), 3);
-    assert_eq!(schema.fields[1].name, "_pad0");
-    assert!(schema.fields[1].is_padding);
-    assert_eq!(schema.fields[1].offset, 1);
-    assert_eq!(schema.fields[1].size, 3);
-
-    let trailing = StructLayoutSchema::build(
-        "Trailing",
-        &[FieldSpec::new("a", 4, 4), FieldSpec::new("b", 1, 1)],
-    )
-    .expect("valid schema");
-    assert_eq!(trailing.size, 8);
-    assert_eq!(trailing.align, 4);
-    assert!(trailing.has_zero_implicit_padding());
-    assert_eq!(trailing.padding_fields().count(), 1);
-    let pad = trailing.padding_fields().next().expect("trailing pad");
-    assert_eq!((pad.name.as_str(), pad.offset, pad.size), ("_pad0", 5, 3));
+    for (name, specs, pad_offset) in [
+        ("PaddedItem", &[("flag", 1, 1), ("val", 4, 4)][..], 1),
+        ("Trailing", &[("a", 4, 4), ("b", 1, 1)][..], 5),
+    ] {
+        let schema = build_schema(name, specs);
+        assert_eq!((schema.size, schema.align, schema.fields.len()), (8, 4, 3));
+        assert!(schema.has_zero_implicit_padding());
+        let pad = schema.padding_fields().next().expect("pad");
+        assert_eq!((pad.name.as_str(), pad.offset, pad.size), ("_pad0", pad_offset, 3));
+    }
+    let padded = build_schema("PaddedItem", &[("flag", 1, 1), ("val", 4, 4)]);
+    assert!(padded.matches_pod_type::<PaddedItem>());
 }
 
 #[test]
 fn schema_zeroed_padding_validation_and_serde() {
-    let schema = StructLayoutSchema::build(
-        "PaddedItem",
-        &[FieldSpec::new("flag", 1, 1), FieldSpec::new("val", 4, 4)],
-    )
-    .expect("valid schema");
+    let schema = build_schema("PaddedItem", &[("flag", 1, 1), ("val", 4, 4)]);
 
     let mut buf = schema.zeroed_buffer();
     buf[0] = 1;
-    buf[2] = 0xFF; // dirty padding byte
+    buf[2] = 0xFF;
+    let err = schema.validate_zeroed_padding(&buf);
     assert!(matches!(
-        schema.validate_zeroed_padding(&buf),
+        err,
         Err(SchemaError::NonZeroPadding {
             offset: 1,
             size: 3,
@@ -69,8 +80,7 @@ fn schema_zeroed_padding_validation_and_serde() {
 
     let items: &[PaddedItem] = bytemuck::cast_slice(&buf);
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].flag, 1);
-    assert_eq!(items[0]._pad0, [0, 0, 0]);
+    assert_eq!((items[0].flag, items[0]._pad0), (1, [0, 0, 0]));
 
     let json = serde_json::to_string(&schema).expect("serialize");
     let decoded: StructLayoutSchema = serde_json::from_str(&json).expect("deserialize");
@@ -88,61 +98,35 @@ fn schema_zeroed_padding_validation_and_serde() {
 
 #[test]
 fn uniform_packing_tightc_metal_std140() {
-    // Sequence: float (1), vec3 (3), float (1)
-    let mut c_tight = 0;
-    assert_eq!(place_uniform_slot(PackingRule::TightC, &mut c_tight, 1), 0);
-    assert_eq!(place_uniform_slot(PackingRule::TightC, &mut c_tight, 3), 1);
-    assert_eq!(place_uniform_slot(PackingRule::TightC, &mut c_tight, 1), 4);
-    assert_eq!(c_tight, 5);
-
-    // Std140: vec3 aligns to 4, occupies 3 slots -> next float fits at slot 7
-    let mut c_std140 = 0;
-    assert_eq!(place_uniform_slot(PackingRule::Std140, &mut c_std140, 1), 0);
-    assert_eq!(place_uniform_slot(PackingRule::Std140, &mut c_std140, 3), 4);
-    assert_eq!(place_uniform_slot(PackingRule::Std140, &mut c_std140, 1), 7);
-    assert_eq!(c_std140, 8);
-
-    // Metal: vec3 aligns to 4 and occupies 4 slots -> next float starts at slot 8
-    let mut c_metal = 0;
-    assert_eq!(place_uniform_slot(PackingRule::Metal, &mut c_metal, 1), 0);
-    assert_eq!(place_uniform_slot(PackingRule::Metal, &mut c_metal, 3), 4);
-    assert_eq!(place_uniform_slot(PackingRule::Metal, &mut c_metal, 1), 8);
-    assert_eq!(c_metal, 9);
+    let cases = [
+        (PackingRule::TightC, [0, 1, 4], 5),
+        (PackingRule::Std140, [0, 4, 7], 8),
+        (PackingRule::Metal, [0, 4, 8], 9),
+    ];
+    for (rule, expected_offsets, expected_total) in cases {
+        let mut cursor = 0;
+        let got = [1, 3, 1].map(|slots| place_uniform_slot(rule, &mut cursor, slots));
+        assert_eq!(got, expected_offsets);
+        assert_eq!(cursor, expected_total);
+    }
 }
 
 #[test]
 fn uniform_packing_matches_struct_schema() {
     let mut packing = UniformPacking::new(PackingRule::Std140);
-    packing.place("time", 1);
-    packing.place("resolution", 2);
-    packing.place("color", 4);
+    for (name, slots) in [("time", 1), ("resolution", 2), ("color", 4)] {
+        packing.place(name, slots);
+    }
+    let offsets: Vec<_> = packing.slots().iter().map(|s| s.byte_offset).collect();
+    assert_eq!(offsets, [0, 8, 16]);
+    assert_eq!((packing.total_float_slots(), packing.total_bytes()), (8, 32));
 
-    assert_eq!(packing.slots()[0].byte_offset, 0);
-    assert_eq!(packing.slots()[1].byte_offset, 8); // vec2 aligned to 2 floats = 8 bytes
-    assert_eq!(packing.slots()[2].byte_offset, 16); // vec4 aligned to 4 floats = 16 bytes
-    assert_eq!(packing.total_float_slots(), 8);
-    assert_eq!(packing.total_bytes(), 32);
-
-    let schema = StructLayoutSchema::build(
-        "GlowUniforms",
-        &[
-            FieldSpec::new("time", 4, 4),
-            FieldSpec::new("resolution", 8, 8),
-            FieldSpec::new("color", 16, 16),
-        ],
-    )
-    .expect("valid schema");
+    let schema =
+        build_schema("GlowUniforms", &[("time", 4, 4), ("resolution", 8, 8), ("color", 16, 16)]);
     assert!(packing.verify_matches_schema(&schema));
 
-    let mismatched = StructLayoutSchema::build(
-        "TightUniforms",
-        &[
-            FieldSpec::new("time", 4, 4),
-            FieldSpec::new("resolution", 8, 4),
-            FieldSpec::new("color", 16, 4),
-        ],
-    )
-    .expect("valid schema");
+    let mismatched =
+        build_schema("TightUniforms", &[("time", 4, 4), ("resolution", 8, 4), ("color", 16, 4)]);
     assert!(!packing.verify_matches_schema(&mismatched));
 }
 
@@ -151,77 +135,42 @@ fn ui_style_64_byte_pod_and_taffy_layout() {
     assert_eq!(core::mem::size_of::<LunariaUiStyle>(), 64);
     assert_eq!(core::mem::size_of::<LunariaLayoutRect>(), 16);
 
-    let root = LunariaUiStyle {
-        display: DisplayMode::Flex as u8,
-        flex_dir: FlexDirection::Row as u8,
-        size: [200.0, 100.0],
-        padding: [10.0, 10.0, 5.0, 5.0],
-        gap: [8.0, 0.0],
-        ..LunariaUiStyle::default()
-    };
-    let child_a = LunariaUiStyle {
-        size: [40.0, 30.0],
-        ..LunariaUiStyle::default()
-    };
-    let child_b = LunariaUiStyle {
-        size: [50.0, 60.0],
-        ..LunariaUiStyle::default()
-    };
+    let mut root = sized(200.0, 100.0);
+    root.display = DisplayMode::Flex as u8;
+    root.flex_dir = FlexDirection::Row as u8;
+    root.padding = [10.0, 10.0, 5.0, 5.0];
+    root.gap = [8.0, 0.0];
 
-    // Verify Pod byte roundtrip.
     let raw = bytemuck::bytes_of(&root);
     assert_eq!(raw.len(), 64);
     let roundtrip: &LunariaUiStyle = bytemuck::from_bytes(raw);
     assert_eq!(roundtrip.size, [200.0, 100.0]);
 
-    let rects = compute_ui_layout(&[root, child_a, child_b], &[-1, 0, 0], 400.0, 300.0)
-        .expect("layout succeeds");
-    assert_eq!(rects.len(), 3);
-    assert_eq!(
-        rects[0],
-        LunariaLayoutRect {
-            x: 0.0,
-            y: 0.0,
-            width: 200.0,
-            height: 100.0
-        }
-    );
-    assert_eq!(
-        rects[1],
-        LunariaLayoutRect {
-            x: 10.0,
-            y: 5.0,
-            width: 40.0,
-            height: 30.0
-        }
-    );
-    assert_eq!(
-        rects[2],
-        LunariaLayoutRect {
-            x: 58.0,
-            y: 5.0,
-            width: 50.0,
-            height: 60.0
-        }
-    );
+    let nodes = [root, sized(40.0, 30.0), sized(50.0, 60.0)];
+    let rects = compute_ui_layout(&nodes, &[-1, 0, 0], 400.0, 300.0).expect("layout succeeds");
+    let expected =
+        [rect(0.0, 0.0, 200.0, 100.0), rect(10.0, 5.0, 40.0, 30.0), rect(58.0, 5.0, 50.0, 60.0)];
+    assert_eq!(rects, expected);
 }
 
 #[test]
 fn ui_layout_validation_errors() {
-    let style = LunariaUiStyle::default();
+    let s = LunariaUiStyle::default();
+    let r1 = compute_ui_layout(&[s], &[], 100.0, 100.0);
     assert!(matches!(
-        compute_ui_layout(&[style], &[], 100.0, 100.0),
+        r1,
         Err(LayoutError::LengthMismatch {
             styles: 1,
             parents: 0
         })
     ));
-    assert!(matches!(
-        compute_ui_layout(&[style, style], &[-1, -1], 100.0, 100.0),
+    assert_eq!(
+        compute_ui_layout(&[s, s], &[-1, -1], 100.0, 100.0),
         Err(LayoutError::MultipleRoots)
-    ));
+    );
+    let r3 = compute_ui_layout(&[s], &[0], 100.0, 100.0);
     assert!(matches!(
-        compute_ui_layout(&[style], &[0], 100.0, 100.0),
+        r3,
         Err(LayoutError::InvalidParent {
             node: 0,
             parent: 0
@@ -231,99 +180,44 @@ fn ui_layout_validation_errors() {
 
 #[test]
 fn c_abi_arena_and_layout_roundtrip() {
-    let arena = c_abi::lunaria_arena_create(4096);
+    let arena = lunaria_arena_create(4096);
     assert!(!arena.is_null());
 
     // SAFETY: `arena` is a live handle returned by `lunaria_arena_create`.
     unsafe {
-        assert_eq!(c_abi::lunaria_arena_capacity(arena), 4096);
-        assert_eq!(c_abi::lunaria_arena_used_len(arena), 0);
+        assert_eq!((lunaria_arena_capacity(arena), lunaria_arena_used_len(arena)), (4096, 0));
 
-        let style_ptr = c_abi::lunaria_alloc_slice(
-            arena,
-            core::mem::size_of::<LunariaUiStyle>(),
-            core::mem::align_of::<LunariaUiStyle>(),
-            2,
-        )
-        .cast::<LunariaUiStyle>();
-        assert!(!style_ptr.is_null());
-        assert!(c_abi::lunaria_arena_used_len(arena) >= 128);
+        let style_ptr = alloc_pod::<LunariaUiStyle>(arena, 2);
+        assert!(!style_ptr.is_null() && lunaria_arena_used_len(arena) >= 128);
 
-        // Newly allocated slice is zero-initialized.
         let styles = std::slice::from_raw_parts_mut(style_ptr, 2);
         assert_eq!(styles[0].size, [0.0, 0.0]);
-        styles[0] = LunariaUiStyle {
-            flex_dir: FlexDirection::Column as u8,
-            size: [120.0, 80.0],
-            ..LunariaUiStyle::default()
-        };
-        styles[1] = LunariaUiStyle {
-            size: [60.0, 20.0],
-            margin: [4.0, 0.0, 6.0, 0.0],
-            ..LunariaUiStyle::default()
-        };
+        styles[0] = sized(120.0, 80.0);
+        styles[0].flex_dir = FlexDirection::Column as u8;
+        styles[1] = sized(60.0, 20.0);
+        styles[1].margin = [4.0, 0.0, 6.0, 0.0];
 
         let parents = [-1_i32, 0_i32];
-        let rect_ptr = c_abi::lunaria_alloc_slice(
-            arena,
-            core::mem::size_of::<LunariaLayoutRect>(),
-            core::mem::align_of::<LunariaLayoutRect>(),
-            2,
-        )
-        .cast::<LunariaLayoutRect>();
+        let rect_ptr = alloc_pod::<LunariaLayoutRect>(arena, 2);
         assert!(!rect_ptr.is_null());
 
-        let status = c_abi::lunaria_compute_ui_layout(
-            style_ptr,
-            parents.as_ptr(),
-            2,
-            300.0,
-            200.0,
-            rect_ptr,
-        );
-        assert_eq!(status, c_abi::LUNARIA_OK);
+        let status =
+            lunaria_compute_ui_layout(style_ptr, parents.as_ptr(), 2, 300.0, 200.0, rect_ptr);
+        assert_eq!(status, LUNARIA_OK);
 
         let rects = std::slice::from_raw_parts(rect_ptr, 2);
-        assert_eq!(
-            rects[0],
-            LunariaLayoutRect {
-                x: 0.0,
-                y: 0.0,
-                width: 120.0,
-                height: 80.0
-            }
-        );
-        assert_eq!(
-            rects[1],
-            LunariaLayoutRect {
-                x: 4.0,
-                y: 6.0,
-                width: 60.0,
-                height: 20.0
-            }
-        );
+        assert_eq!(rects, [rect(0.0, 0.0, 120.0, 80.0), rect(4.0, 6.0, 60.0, 20.0)]);
 
-        c_abi::lunaria_arena_reset(arena);
-        assert_eq!(c_abi::lunaria_arena_used_len(arena), 0);
+        lunaria_arena_reset(arena);
+        assert_eq!(lunaria_arena_used_len(arena), 0);
+        assert_eq!((lunaria_arena_used_len(null()), lunaria_arena_capacity(null())), (0, 0));
+        assert!(lunaria_alloc_slice(null_mut(), 8, 8, 1).is_null());
+        assert!(lunaria_alloc_slice(arena, 8, 3, 1).is_null());
+        let null_err =
+            lunaria_compute_ui_layout(null(), parents.as_ptr(), 2, 100.0, 100.0, rect_ptr);
+        assert_eq!(null_err, LUNARIA_ERR_INVALID_ARG);
 
-        // Null-safety checks.
-        assert_eq!(c_abi::lunaria_arena_used_len(std::ptr::null()), 0);
-        assert_eq!(c_abi::lunaria_arena_capacity(std::ptr::null()), 0);
-        assert!(c_abi::lunaria_alloc_slice(std::ptr::null_mut(), 8, 8, 1).is_null());
-        assert!(c_abi::lunaria_alloc_slice(arena, 8, 3, 1).is_null());
-        assert_eq!(
-            c_abi::lunaria_compute_ui_layout(
-                std::ptr::null(),
-                parents.as_ptr(),
-                2,
-                100.0,
-                100.0,
-                rect_ptr,
-            ),
-            c_abi::LUNARIA_ERR_INVALID_ARG
-        );
-
-        c_abi::lunaria_arena_destroy(std::ptr::null_mut());
-        c_abi::lunaria_arena_destroy(arena);
+        lunaria_arena_destroy(null_mut());
+        lunaria_arena_destroy(arena);
     }
 }

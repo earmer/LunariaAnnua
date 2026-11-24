@@ -44,13 +44,10 @@ pub extern "C" fn lunaria_arena_create(capacity: usize) -> *mut LunariaArena {
 /// that has not already been destroyed, with no active aliases.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_arena_destroy(arena: *mut LunariaArena) {
-    if arena.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `arena` was allocated by `Box::into_raw` in `lunaria_arena_create`
-    // and is uniquely owned here.
-    unsafe {
-        drop(Box::from_raw(arena));
+    if !arena.is_null() {
+        // SAFETY: Caller guarantees `arena` was allocated by `Box::into_raw` in `lunaria_arena_create`
+        // and is uniquely owned here.
+        unsafe { drop(Box::from_raw(arena)) };
     }
 }
 
@@ -63,12 +60,10 @@ pub unsafe extern "C" fn lunaria_arena_destroy(arena: *mut LunariaArena) {
 /// and no host slices previously allocated from it may be accessed after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_arena_reset(arena: *mut LunariaArena) {
-    if arena.is_null() {
-        return;
+    // SAFETY: Caller guarantees `arena` is null or a valid, exclusively accessed `LunariaArena`.
+    if let Some(arena) = unsafe { arena.as_mut() } {
+        arena.inner.reset();
     }
-    // SAFETY: Caller guarantees exclusive access to a live `LunariaArena`.
-    let arena = unsafe { &mut *arena };
-    arena.inner.reset();
 }
 
 /// Returns the number of bytes currently used in `arena`, or `0` if `arena` is null.
@@ -77,12 +72,8 @@ pub unsafe extern "C" fn lunaria_arena_reset(arena: *mut LunariaArena) {
 /// `arena` must be either null or a valid pointer to a live [`LunariaArena`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_arena_used_len(arena: *const LunariaArena) -> usize {
-    if arena.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller guarantees `arena` is a valid pointer to a live `LunariaArena`.
-    let arena = unsafe { &*arena };
-    arena.inner.used()
+    // SAFETY: Caller guarantees `arena` is null or a valid pointer to a live `LunariaArena`.
+    unsafe { arena.as_ref() }.map_or(0, |a| a.inner.used())
 }
 
 /// Returns the total byte capacity of `arena`, or `0` if `arena` is null.
@@ -91,12 +82,26 @@ pub unsafe extern "C" fn lunaria_arena_used_len(arena: *const LunariaArena) -> u
 /// `arena` must be either null or a valid pointer to a live [`LunariaArena`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_arena_capacity(arena: *const LunariaArena) -> usize {
-    if arena.is_null() {
-        return 0;
+    // SAFETY: Caller guarantees `arena` is null or a valid pointer to a live `LunariaArena`.
+    unsafe { arena.as_ref() }.map_or(0, |a| a.inner.capacity())
+}
+
+fn alloc_zeroed(
+    arena: &LunariaArena,
+    elem_size: usize,
+    elem_align: usize,
+    count: usize,
+) -> Option<*mut u8> {
+    if !elem_align.is_power_of_two() {
+        return None;
     }
-    // SAFETY: Caller guarantees `arena` is a valid pointer to a live `LunariaArena`.
-    let arena = unsafe { &*arena };
-    arena.inner.capacity()
+    let layout = Layout::from_size_align(elem_size.checked_mul(count)?, elem_align).ok()?;
+    let ptr = arena.inner.alloc_layout(layout)?;
+    if layout.size() > 0 {
+        // SAFETY: `alloc_layout` returned a valid, writable region of `layout.size()` bytes.
+        unsafe { ptr::write_bytes(ptr.as_ptr(), 0, layout.size()) };
+    }
+    Some(ptr.as_ptr())
 }
 
 /// Allocates a zero-initialized slice of `count` elements of `(elem_size, elem_align)` inside
@@ -111,27 +116,10 @@ pub unsafe extern "C" fn lunaria_alloc_slice(
     elem_align: usize,
     count: usize,
 ) -> *mut u8 {
-    if arena.is_null() || !elem_align.is_power_of_two() {
-        return ptr::null_mut();
-    }
-    let Some(total_size) = elem_size.checked_mul(count) else {
-        return ptr::null_mut();
-    };
-    let Ok(layout) = Layout::from_size_align(total_size, elem_align) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: Caller guarantees `arena` is a valid pointer to a live `LunariaArena`.
-    let arena = unsafe { &*arena };
-    let Some(ptr) = arena.inner.alloc_layout(layout) else {
-        return ptr::null_mut();
-    };
-    if total_size > 0 {
-        // SAFETY: `alloc_layout` returned a valid, writable region of `total_size` bytes.
-        unsafe {
-            ptr::write_bytes(ptr.as_ptr(), 0, total_size);
-        }
-    }
-    ptr.as_ptr()
+    // SAFETY: Caller guarantees `arena` is null or a valid pointer to a live `LunariaArena`.
+    unsafe { arena.as_ref() }
+        .and_then(|a| alloc_zeroed(a, elem_size, elem_align, count))
+        .unwrap_or(ptr::null_mut())
 }
 
 /// Computes UI layout for `node_count` nodes and writes the resulting rectangles to `out_rects`.
@@ -157,19 +145,17 @@ pub unsafe extern "C" fn lunaria_compute_ui_layout(
     if styles.is_null() || parents.is_null() || out_rects.is_null() {
         return LUNARIA_ERR_INVALID_ARG;
     }
-    // SAFETY: Caller guarantees `styles` and `parents` are valid for `node_count` elements.
+    // SAFETY: Caller guarantees `styles`, `parents`, and `out_rects` are valid for `node_count`
+    // elements and `out_rects` does not overlap with `styles` or `parents`.
     let styles_slice = unsafe { std::slice::from_raw_parts(styles, node_count) };
-    // SAFETY: Caller guarantees `parents` is valid for `node_count` elements.
+    // SAFETY: Covered by the block safety invariant above.
     let parents_slice = unsafe { std::slice::from_raw_parts(parents, node_count) };
-
-    let rects =
-        match compute_ui_layout(styles_slice, parents_slice, viewport_width, viewport_height) {
-            Ok(rects) => rects,
-            Err(_) => return LUNARIA_ERR_LAYOUT,
-        };
-
-    // SAFETY: Caller guarantees `out_rects` is valid and writable for `node_count` elements.
+    // SAFETY: Covered by the block safety invariant above.
     let out_slice = unsafe { std::slice::from_raw_parts_mut(out_rects, node_count) };
+    let Ok(rects) = compute_ui_layout(styles_slice, parents_slice, viewport_width, viewport_height)
+    else {
+        return LUNARIA_ERR_LAYOUT;
+    };
     out_slice.copy_from_slice(&rects);
     LUNARIA_OK
 }
