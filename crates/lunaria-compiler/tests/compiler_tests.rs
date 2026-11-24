@@ -66,6 +66,17 @@ end
 "#,
         ),
         (
+            i64::MIN as u64,
+            r#"
+pub fn main() -> i64
+    var x = 9223372036854775807
+    x = x - 128
+    x = x + 128
+    return x + 1
+end
+"#,
+        ),
+        (
             36,
             r#"
 struct Vec2

@@ -89,6 +89,17 @@ BINOP_ABC(OP_ADD_I64, op_add_i64, base[b] + base[c])
 BINOP_ABC(OP_SUB_I64, op_sub_i64, base[b] - base[c])
 BINOP_ABC(OP_MUL_I64, op_mul_i64, base[b] * base[c])
 
+OP_BEGIN(OP_ADD_I64_IMM, op_add_i64_imm)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn);
+    uint8_t b = LUNARIA_INSN_B(insn);
+    if (LUNARIA_UNLIKELY(a >= regs_left || b >= regs_left)) {
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+    }
+    base[a] = base[b] + (uint64_t)(int64_t)(int8_t)LUNARIA_INSN_C(insn);
+    DISPATCH_NEXT();
+OP_END()
+
 OP_BEGIN(OP_DIV_I64, op_div_i64)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);

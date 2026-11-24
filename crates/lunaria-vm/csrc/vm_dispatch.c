@@ -151,6 +151,7 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_JMP_UNLESS_EQ]     = op_jmp_unless_eq,
     [OP_JMP_UNLESS_LT_I64] = op_jmp_unless_lt_i64,
     [OP_JMP_UNLESS_LE_I64] = op_jmp_unless_le_i64,
+    [OP_ADD_I64_IMM]       = op_add_i64_imm,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -189,7 +190,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_CALL, &&L_OP_RET, &&L_OP_CALL_HOST, &&L_OP_YIELD,
         &&L_OP_CTX_PUSH, &&L_OP_CTX_POP, &&L_OP_ARC_ALLOC, &&L_OP_RC_INC,
         &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC,
-        &&L_OP_JMP_UNLESS_EQ, &&L_OP_JMP_UNLESS_LT_I64, &&L_OP_JMP_UNLESS_LE_I64
+        &&L_OP_JMP_UNLESS_EQ, &&L_OP_JMP_UNLESS_LT_I64, &&L_OP_JMP_UNLESS_LE_I64,
+        &&L_OP_ADD_I64_IMM
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

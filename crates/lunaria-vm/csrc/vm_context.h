@@ -64,7 +64,8 @@ enum LunariaOpcode {
     OP_JMP_UNLESS_EQ     = 0x20,
     OP_JMP_UNLESS_LT_I64 = 0x21,
     OP_JMP_UNLESS_LE_I64 = 0x22,
-    OP_COUNT            = 0x23
+    OP_ADD_I64_IMM       = 0x23,
+    OP_COUNT            = 0x24
 };
 
 typedef struct VmContext VmContext;

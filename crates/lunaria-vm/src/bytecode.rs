@@ -70,6 +70,7 @@ define_opcodes!(
     JmpUnlessEq = 0x20,
     JmpUnlessLtI64 = 0x21,
     JmpUnlessLeI64 = 0x22,
+    AddI64Imm = 0x23,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -81,6 +82,7 @@ define_opcodes!(
 ///
 /// `JmpUnless*` compares registers A and B, then branches on false. The following
 /// word holds the signed D displacement relative to that word.
+/// `AddI64Imm` adds a signed C immediate to register B with wrapping arithmetic.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instruction(pub u32);

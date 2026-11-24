@@ -145,6 +145,23 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 .flatten()
                 .filter(|_| this.is_pure_operand(rhs));
             let right = scalar.then(|| this.resolve_lvalue_reg(rhs)).flatten();
+            if scalar
+                && !this.expr_type(lhs).is_float()
+                && let AstNode::IntLit(imm) = *this.module.arena.get(rhs)
+                && let Some(imm) = match op {
+                    BinOp::Add => Some(imm),
+                    BinOp::Sub => imm.checked_neg(),
+                    _ => None,
+                }
+                .and_then(|v| i8::try_from(v).ok())
+            {
+                let src = left.map_or_else(|| this.regs.alloc_temp(), Ok)?;
+                if left.is_none() {
+                    this.emit_expr_into(lhs, src)?;
+                }
+                this.abc(Opcode::AddI64Imm, dst, src, imm as u8);
+                return Ok(());
+            }
             let lreg = left.map_or_else(|| this.regs.alloc_temp(), Ok)?;
             let rreg = right.map_or_else(|| this.regs.alloc_temp(), Ok)?;
             if left.is_none() {
