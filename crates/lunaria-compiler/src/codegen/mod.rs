@@ -1,0 +1,313 @@
+//! `.lbc` bytecode code generator targeting `lunaria_vm::Module`.
+
+mod expr;
+mod stmt;
+
+use std::collections::HashMap;
+
+use lunaria_syntax::{AstId, AstNode};
+use lunaria_vm::{FunctionMeta, Instruction, Module, Opcode};
+
+use crate::checker::{CheckedProgram, FnId};
+use crate::regalloc::RegAllocator;
+use crate::resolver::{LoadedModule, ModuleGraph};
+use crate::types::{ModuleId, Type};
+
+/// Compiles a checked multi-file program into a `lunaria_vm::Module` ready for execution or `.lbc` encoding.
+pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<Module, String> {
+    let mut cg = Codegen {
+        graph,
+        checked,
+        code: Vec::new(),
+        constants: Vec::new(),
+        const_map: HashMap::new(),
+        functions: Vec::new(),
+        fn_vm_index: HashMap::new(),
+    };
+
+    // Reserve VM function indices for all user/builtin functions.
+    // Index 0 is reserved for the entry thunk if `main` exists.
+    let entry_main = checked.find_entry_main(graph.entry);
+    let base_idx = usize::from(entry_main.is_some());
+    for (i, f) in checked.functions.iter().enumerate() {
+        cg.fn_vm_index.insert(f.id, base_idx + i);
+    }
+
+    // Reserve function metadata slots.
+    let total_fns = base_idx + checked.functions.len();
+    cg.functions.resize(
+        total_fns,
+        FunctionMeta {
+            entry_pc: 0,
+            num_params: 0,
+            max_stack_size: 1,
+        },
+    );
+
+    // Emit entry thunk at PC 0 if `main` exists:
+    //   CALL arg_base=1, func_id=main_idx, ret_reg=0
+    //   HALT
+    if let Some(main_id) = entry_main {
+        let main_vm_idx = cg.fn_vm_index[&main_id] as u8;
+        cg.functions[0] = FunctionMeta {
+            entry_pc: 0,
+            num_params: 0,
+            max_stack_size: 4,
+        };
+        cg.code.push(Instruction::abc(Opcode::Call, 1, main_vm_idx, 0));
+        cg.code.push(Instruction::abc(Opcode::Halt, 0, 0, 0));
+    }
+
+    // Compile each function body.
+    for i in 0..checked.functions.len() {
+        let fn_id = FnId(i);
+        cg.compile_function(fn_id)?;
+    }
+
+    Ok(Module::new(cg.functions, cg.constants, cg.code))
+}
+
+pub(super) struct LoopContext {
+    pub(super) head_pc: usize,
+    pub(super) break_patches: Vec<usize>,
+}
+
+pub(super) struct Codegen<'a> {
+    pub(super) graph: &'a ModuleGraph,
+    pub(super) checked: &'a CheckedProgram,
+    pub(super) code: Vec<Instruction>,
+    pub(super) constants: Vec<u64>,
+    pub(super) const_map: HashMap<u64, u16>,
+    pub(super) functions: Vec<FunctionMeta>,
+    pub(super) fn_vm_index: HashMap<FnId, usize>,
+}
+
+impl<'a> Codegen<'a> {
+    pub(super) fn intern_const(&mut self, bits: u64) -> Result<u16, String> {
+        if let Some(&idx) = self.const_map.get(&bits) {
+            return Ok(idx);
+        }
+        let idx = u16::try_from(self.constants.len())
+            .map_err(|_| "constant pool overflow (> 65535 constants)".to_string())?;
+        self.constants.push(bits);
+        self.const_map.insert(bits, idx);
+        Ok(idx)
+    }
+
+    /// Number of scalar 64-bit register slots occupied by a value of type `ty`.
+    pub(super) fn slot_width(&self, ty: &Type) -> u8 {
+        match ty {
+            Type::Unit => 0,
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => {
+                if let Some(s) = self.checked.get_struct(*id) {
+                    let sum: u8 = s.fields.iter().map(|f| self.slot_width(&f.ty).max(1)).sum();
+                    sum.max(1)
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    /// Returns `(slot_offset, field_type)` for a field on a struct type.
+    pub(super) fn field_slot_offset(&self, ty: &Type, field_name: &str) -> Option<(u8, Type)> {
+        let id = match ty {
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
+            _ => return None,
+        };
+        let s = self.checked.get_struct(id)?;
+        let mut offset = 0u8;
+        for f in &s.fields {
+            let w = self.slot_width(&f.ty).max(1);
+            if f.name == field_name {
+                return Some((offset, f.ty.clone()));
+            }
+            offset = offset.saturating_add(w);
+        }
+        None
+    }
+
+    fn compile_function(&mut self, fn_id: FnId) -> Result<(), String> {
+        let f = &self.checked.functions[fn_id.0];
+        let mod_id = f.module;
+        let m = self.graph.get(mod_id);
+        let entry_pc = self.code.len() as u32;
+
+        let mut regs = RegAllocator::new();
+        let mut local_types: HashMap<String, Type> = HashMap::new();
+
+        let AstNode::FnDecl {
+            receiver,
+            body,
+            ..
+        } = *m.arena.get(f.ast_id)
+        else {
+            return Ok(());
+        };
+
+        // Bind receiver (if method) and parameters into r0..rN.
+        if let Some(rid) = receiver
+            && let AstNode::Param {
+                name,
+                ..
+            } = *m.arena.get(rid)
+            && let Some(rty) = &f.receiver_type
+        {
+            let rname = m.interner.resolve(name).to_string();
+            let w = self.slot_width(rty).max(1);
+            regs.alloc_local(rname.clone(), w)?;
+            local_types.insert(rname, rty.clone());
+        }
+
+        for p in &f.params {
+            let w = self.slot_width(&p.ty).max(1);
+            regs.alloc_local(p.name.clone(), w)?;
+            local_types.insert(p.name.clone(), p.ty.clone());
+        }
+        let num_params = regs.reg_top();
+        let ret_ty = f.ret.clone();
+
+        let mut fn_cg = FnCodegen {
+            cg: self,
+            module: m,
+            mod_id,
+            regs,
+            local_types,
+            ret_ty,
+            loops: Vec::new(),
+        };
+
+        fn_cg.emit_stmt(body)?;
+
+        // Implicit return 0 at end of function in case control falls through.
+        let z = fn_cg.regs.alloc_temp()?;
+        fn_cg.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
+        fn_cg.emit(Instruction::abc(Opcode::Ret, z, 0, 0));
+
+        let max_stack = fn_cg.regs.max_stack_size().max(1);
+        let vm_idx = self.fn_vm_index[&fn_id];
+        self.functions[vm_idx] = FunctionMeta {
+            entry_pc,
+            num_params,
+            max_stack_size: max_stack,
+        };
+        Ok(())
+    }
+}
+
+pub(super) struct FnCodegen<'a, 'b> {
+    pub(super) cg: &'b mut Codegen<'a>,
+    pub(super) module: &'a LoadedModule,
+    pub(super) mod_id: ModuleId,
+    pub(super) regs: RegAllocator,
+    pub(super) local_types: HashMap<String, Type>,
+    pub(super) ret_ty: Type,
+    pub(super) loops: Vec<LoopContext>,
+}
+
+impl<'a, 'b> FnCodegen<'a, 'b> {
+    pub(super) fn emit(&mut self, insn: Instruction) -> usize {
+        let pc = self.cg.code.len();
+        self.cg.code.push(insn);
+        pc
+    }
+
+    pub(super) fn current_pc(&self) -> usize {
+        self.cg.code.len()
+    }
+
+    pub(super) fn emit_zero_range(&mut self, dst: u8, width: u8) {
+        for i in 0..width {
+            self.emit(Instruction::ad_signed(Opcode::LoadImm, dst + i, 0));
+        }
+    }
+
+    pub(super) fn emit_mov_range(&mut self, dst: u8, src: u8, width: u8) {
+        for i in 0..width {
+            if dst + i != src + i {
+                self.emit(Instruction::abc(Opcode::Mov, dst + i, src + i, 0));
+            }
+        }
+    }
+
+    pub(super) fn emit_jmp_back(&mut self, target_pc: usize) {
+        let pc = self.current_pc();
+        let off = (target_pc as isize - pc as isize) as i32;
+        self.emit(Instruction::e(Opcode::JmpBack, off));
+    }
+
+    pub(super) fn patch_jump_ad(
+        &mut self,
+        jmp_pc: usize,
+        cond_reg: u8,
+        op: Opcode,
+        target_pc: usize,
+    ) {
+        let offset = (target_pc as isize - jmp_pc as isize) as i16;
+        self.cg.code[jmp_pc] = Instruction::ad_signed(op, cond_reg, offset);
+    }
+
+    pub(super) fn patch_jump_e(&mut self, jmp_pc: usize, op: Opcode, target_pc: usize) {
+        let offset = (target_pc as isize - jmp_pc as isize) as i32;
+        self.cg.code[jmp_pc] = Instruction::e(op, offset);
+    }
+
+    pub(super) fn finish_loop(&mut self, head_pc: usize, exit_jmp: usize, cond_reg: u8) {
+        self.emit_jmp_back(head_pc);
+        let after_pc = self.current_pc();
+        self.patch_jump_ad(exit_jmp, cond_reg, Opcode::JmpIfNot, after_pc);
+        if let Some(lctx) = self.loops.pop() {
+            for bp in lctx.break_patches {
+                self.patch_jump_e(bp, Opcode::Jmp, after_pc);
+            }
+        }
+    }
+
+    pub(super) fn emit_trailing_block(&mut self, dst: u8, block: AstId) -> Result<(), String> {
+        self.emit(Instruction::abc(Opcode::CtxPush, dst, 0, 0));
+        self.emit_stmt(block)?;
+        let mark = self.regs.reg_top();
+        let tmp = self.regs.alloc_temp()?;
+        self.emit(Instruction::abc(Opcode::CtxPop, tmp, 0, 0));
+        self.regs.free_temps_to(mark);
+        Ok(())
+    }
+
+    pub(super) fn expr_type(&self, id: AstId) -> Type {
+        self.cg.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::I64)
+    }
+
+    pub(super) fn resolve_enum_tag(&self, ty: &Type, variant_name: &str) -> Option<u32> {
+        if let Type::Enum(eid) = ty {
+            self.cg
+                .checked
+                .get_enum(*eid)
+                .and_then(|e| e.variants.iter().find(|v| v.name == variant_name))
+                .map(|v| v.tag)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves a chain of `Ident` / `FieldAccess` directly to a local register offset, if possible.
+    pub(super) fn resolve_lvalue_reg(&self, expr_id: AstId) -> Option<u8> {
+        match *self.module.arena.get(expr_id) {
+            AstNode::Ident(sym) => {
+                let name = self.module.interner.resolve(sym);
+                self.regs.lookup_local(name)
+            }
+            AstNode::FieldAccess {
+                object,
+                field,
+            } => {
+                let base = self.resolve_lvalue_reg(object)?;
+                let obj_ty = self.expr_type(object);
+                let fname = self.module.interner.resolve(field);
+                let (off, _) = self.cg.field_slot_offset(&obj_ty, fname)?;
+                Some(base + off)
+            }
+            _ => None,
+        }
+    }
+}
