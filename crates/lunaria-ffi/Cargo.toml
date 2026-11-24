@@ -1,0 +1,23 @@
+[package]
+name = "lunaria-ffi"
+description = "Host FFI interop (C ABI, bytemuck StructLayoutSchema, UniformPacking, and taffy UI layout bridge)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+lunaria-handles = { path = "../lunaria-handles" }
+serde = { version = "1", features = ["derive"] }
+taffy = "0.7"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
