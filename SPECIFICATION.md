@@ -205,10 +205,64 @@ pub struct HandleKey(pub NonZeroU64);
 
 ## 第四章：语法规范、Odin 级单趟解析器与 Luau 级槽位分配
 
-### 4.1 语法核心特性（保持 v1.0 黄金设计）
-*   **块与字面量正交：** 函数与控制流以 `do / then ... end` 闭合；`{}` 唯一用于构造 `struct` 与 `[K]V` 字典。
-*   **无尖括号容器：** `[]T`（16B 安全切片视图）、`[..]T`（ARC 动态数组）、`[K]V`（ARC 字典）、`?T`（编译期非空可选类型）、`!T`（错误联合 `try / catch`）。
-*   **声明式树构建（A+B 融合）：** 组件专有参数放 `Comp(a = 1)`，通用布局/渲染/事件修饰符走链式 `inline` 方法 `.size(w, h).pad(16).shader(s, u)`，子节点直接跟在无闭包的尾随 `do ... end` 上下文块中（编译为 `CTX_PUSH` / `CTX_POP`）。
+### 4.1 语法设计四铁律（Syntax Design Rules）与标准示例
+
+Lunaria 的 `.luna` 源码语法严格遵循四条正交铁律，消除括号地狱并保证单趟无歧义解析：
+
+1. **铁律 1（`end` 闭合一切块与声明，严禁 `{}`）：**
+   * 所有类型定义（`struct`、`ref struct`、`enum`、`interface`）、函数（`fn name(...) -> Ret ... end`）、方法（`fn (recv: Type) name(...) -> Ret ... end`）、控制流（`if ... then ... else ... end`、`while ... do ... end`、`for x in xs do ... end`）、模式匹配（`match expr` 配合 `case .Variant => ...` / `case .Variant(x) => ...` 并以 `end` 闭合）以及错误处理块（`expr catch |err| do ... end`）一律严格使用 `end` 闭合，绝不使用 `{}`。
+   * 单行注释统一使用 `--`。
+2. **铁律 2（`{}` 仅用于纯数据构造）：**
+   * 仅用于结构体字面量（如 `HaloUniforms{ time = panel.elapsed, center = Vec2{ x = 100.0, y = 200.0 } }`）与 `[K]V` 哈希表字面量。
+3. **铁律 3（`[]` 仅用于连续数组/切片构造与容器类型声明）：**
+   * 无尖括号容器类型：`[]T`（16B 安全切片视图）、`[..]T`（ARC 动态数组）、`[K]V`（ARC 字典）；配合 `?T`（编译期非空可选类型）与 `!T`（错误联合 `try / catch`）。
+   * 数组/切片字面量构造：`let quick_tags: []str = ["cyber", "neon", "rain"]`。
+4. **铁律 4（`()` 仅用于函数/组件调用与参数传递，尾随子树严格使用 `do ... end`）：**
+   * 声明式树构建（A+B 融合）：组件专有参数放 `Comp(a = 1)`，支持前导点枚举简写（`.CloudPopup`、`.Cover`、`.Idle`），通用布局/渲染/事件修饰符走链式 `inline` 方法（如 `.size(w, h).pad(16).shader(panel.halo_shader, uniforms)`），子节点直接跟在无闭包的尾随 `do ... end` 上下文块中（编译为 `CTX_PUSH` / `CTX_POP`）。
+
+标准 `.luna` 语法示例：
+
+```luna
+-- 规则 1：类型定义以 end 闭合，注释使用 --
+struct HaloUniforms
+    time: f32
+    center: Vec2
+end
+
+enum LoadState
+    Idle
+    Loading(f32)
+    Ready(RID)
+end
+
+-- 规则 1/2/3/4 综合示例：方法定义、纯数据构造、数组字面量、match/catch 与声明式 do ... end 子树
+fn (panel: SandboxPanel) view(dt: f32) -> !ui.SlotNode
+    let quick_tags: []str = ["cyber", "neon", "rain"]
+    let uniforms = HaloUniforms{
+        time = panel.elapsed + dt,
+        center = Vec2{ x = 100.0, y = 200.0 },
+    }
+
+    let badge = panel.load_badge() catch |err| do
+        return ui.Text(err.message)
+    end
+
+    return ui.Portal(mode = .CloudPopup).shader(panel.halo_shader, uniforms) do
+        match panel.state
+            case .Idle => ui.Text("Idle")
+            case .Loading(p) => ui.Spinner(progress = p)
+            case .Ready(tex) => ui.Image(tex, fit = .Cover)
+        end
+
+        ui.Row(gap = 8.0) do
+            for tag in quick_tags do
+                ui.Chip(tag)
+            end
+            badge
+        end
+    end
+end
+```
 
 ### 4.2 毫秒级单趟前端实现：移植 Odin 解析器与文件级 AST Arena
 
@@ -280,7 +334,14 @@ pub struct RegAllocator {
 
 要让 Lunaria 的值类型数组 `[..]MyStruct` 或切片 `[]MyStruct` 能在 Rust 宿主中直接通过 `bytemuck::cast_slice` 零拷贝强转为宿主切片或 GPU 缓冲区，必须满足 `bytemuck::NoUninit + AnyBitPattern` 的三条硬约束：
 1.  **消除隐式未初始化 Padding：**
-    若脚本定义 `struct Item { flag: u8, val: f32 }`，C ABI 会在 `flag` 与 `val` 之间留下 3 字节未初始化空洞（违反 `NoUninit`，在 Rust 中强转为 `&[u8]` 属于 UB）。
+    若脚本定义：
+    ```luna
+    struct Item
+        flag: u8
+        val: f32
+    end
+    ```
+    C ABI 会在 `flag` 与 `val` 之间留下 3 字节未初始化空洞（违反 `NoUninit`，在 Rust 中强转为 `&[u8]` 属于 UB）。
     *   **编译器修正：** `lunac` 在计算 `Struct Layout Schema` 时，自动识别所有对齐空洞，并在生成的 C/Rust 绑定头文件及字节码初始化指令中，**强制将所有空洞填补为显式归零的 `_padN: [u8; K]` 字段**（同时在 VM 栈/堆分配结构体时默认按 64 位整字清零）。
 2.  **编译期布局双重断言：**
     编译器导出给 Rust 宿主的绑定代码自动附带静态断言：`const _: () = assert!(core::mem::size_of::<Item>() == SCHEMA_ITEM_SIZE && core::mem::align_of::<Item>() == SCHEMA_ITEM_ALIGN);`。
