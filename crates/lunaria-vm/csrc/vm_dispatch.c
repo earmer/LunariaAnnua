@@ -60,10 +60,6 @@ static inline int pc_in_bounds(const VmContext *ctx, int64_t target_idx) {
     return target_idx >= 0 && (uint64_t)target_idx < (uint64_t)ctx->code_len;
 }
 
-static inline int pc_ptr_in_bounds(const VmContext *ctx, const uint32_t *npc) {
-    return npc >= ctx->code_base && (uint64_t)(npc - ctx->code_base) < (uint64_t)ctx->code_len;
-}
-
 static inline int reg_in_bounds(const VmContext *ctx, const uint64_t *base, uint32_t reg) {
     uint32_t off = (uint32_t)(base - ctx->regs_base);
     return (uint64_t)off + (uint64_t)reg < (uint64_t)ctx->regs_cap;
@@ -94,11 +90,12 @@ static const OpHandler k_dispatch_table[256];
 #define DISPATCH_TO(next_pc)                                                       \
     do {                                                                           \
         const uint32_t *_npc = (next_pc);                                          \
-        if (LUNARIA_UNLIKELY(!pc_ptr_in_bounds(ctx, _npc))) {                      \
+        if (LUNARIA_UNLIKELY(_npc < ctx->code_base ||                              \
+                             (uint64_t)(_npc - ctx->code_base) >= ctx->code_len)) { \
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
         }                                                                          \
-        LUNARIA_MUSTTAIL return k_dispatch_table[LUNARIA_INSN_OP(*_npc)](          \
-            ctx, _npc, base, fuel);                                                \
+        uint8_t _op = LUNARIA_INSN_OP(*_npc);                                      \
+        LUNARIA_MUSTTAIL return k_dispatch_table[_op](ctx, _npc, base, fuel);      \
     } while (0)
 
 #define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
@@ -114,14 +111,41 @@ static uint32_t op_invalid(OP_SIG) {
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
 
-#define LUNARIA_OP_TABLE_ENTRY(name, val, fn) [name] = fn,
 static const OpHandler k_dispatch_table[256] = {
-    LUNARIA_OPCODES(LUNARIA_OP_TABLE_ENTRY)
-    [32 ... 255] = op_invalid
+    [OP_NOP]          = op_nop,
+    [OP_HALT]         = op_halt,
+    [OP_MOV]          = op_mov,
+    [OP_LOAD_IMM]     = op_load_imm,
+    [OP_LOAD_CONST]   = op_load_const,
+    [OP_ADD_I64]      = op_add_i64,
+    [OP_SUB_I64]      = op_sub_i64,
+    [OP_MUL_I64]      = op_mul_i64,
+    [OP_DIV_I64]      = op_div_i64,
+    [OP_ADD_F64]      = op_add_f64,
+    [OP_SUB_F64]      = op_sub_f64,
+    [OP_MUL_F64]      = op_mul_f64,
+    [OP_DIV_F64]      = op_div_f64,
+    [OP_CMP_EQ]       = op_cmp_eq,
+    [OP_CMP_LT_I64]   = op_cmp_lt_i64,
+    [OP_CMP_LE_I64]   = op_cmp_le_i64,
+    [OP_JMP]          = op_jmp,
+    [OP_JMP_IF]       = op_jmp_if,
+    [OP_JMP_IF_NOT]   = op_jmp_if_not,
+    [OP_JMP_BACK]     = op_jmp_back,
+    [OP_CALL]         = op_call,
+    [OP_RET]          = op_ret,
+    [OP_CALL_HOST]    = op_call_host,
+    [OP_YIELD]        = op_yield,
+    [OP_CTX_PUSH]     = op_ctx_push,
+    [OP_CTX_POP]      = op_ctx_pop,
+    [OP_ARC_ALLOC]    = op_arc_alloc,
+    [OP_RC_INC]       = op_rc_inc,
+    [OP_RC_DEC]       = op_rc_dec,
+    [OP_WEAK_NEW]     = op_weak_new,
+    [OP_WEAK_UPGRADE] = op_weak_upgrade,
+    [OP_ARENA_ALLOC]  = op_arena_alloc,
+    [32 ... 255]      = op_invalid
 };
-#undef LUNARIA_OP_TABLE_ENTRY
-
-#endif /* LUNARIA_USE_MUSTTAIL */
 
 uint32_t lunaria_vm_run(VmContext *ctx) {
     if (LUNARIA_UNLIKELY(!validate_entry_ctx(ctx))) {
@@ -130,16 +154,32 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
     const uint32_t *pc = ctx->code_base + ctx->pc_idx;
     uint64_t *base = ctx->regs_base + ctx->base_offset;
     int32_t fuel = ctx->fuel;
+    uint8_t op = LUNARIA_INSN_OP(*pc);
+    return k_dispatch_table[op](ctx, pc, base, fuel);
+}
 
-#if LUNARIA_USE_MUSTTAIL
-    return k_dispatch_table[LUNARIA_INSN_OP(*pc)](ctx, pc, base, fuel);
-#elif LUNARIA_USE_COMPUTED_GOTO
-#define LUNARIA_OP_LABEL_ENTRY(name, val, fn) [name] = &&L_##name,
-    static const void *k_labels[256] = {
-        LUNARIA_OPCODES(LUNARIA_OP_LABEL_ENTRY)
-        [32 ... 255] = &&L_OP_INVALID
+#else /* Fallback: Computed Goto or Switch loop with MAX_CALL_DEPTH = 256 */
+
+uint32_t lunaria_vm_run(VmContext *ctx) {
+    if (LUNARIA_UNLIKELY(!validate_entry_ctx(ctx))) {
+        return STATUS_TRAP_OOB;
+    }
+
+    const uint32_t *pc = ctx->code_base + ctx->pc_idx;
+    uint64_t *base = ctx->regs_base + ctx->base_offset;
+    int32_t fuel = ctx->fuel;
+
+#if LUNARIA_USE_COMPUTED_GOTO
+    static const void *k_labels[OP_COUNT] = {
+        &&L_OP_NOP, &&L_OP_HALT, &&L_OP_MOV, &&L_OP_LOAD_IMM,
+        &&L_OP_LOAD_CONST, &&L_OP_ADD_I64, &&L_OP_SUB_I64, &&L_OP_MUL_I64,
+        &&L_OP_DIV_I64, &&L_OP_ADD_F64, &&L_OP_SUB_F64, &&L_OP_MUL_F64,
+        &&L_OP_DIV_F64, &&L_OP_CMP_EQ, &&L_OP_CMP_LT_I64, &&L_OP_CMP_LE_I64,
+        &&L_OP_JMP, &&L_OP_JMP_IF, &&L_OP_JMP_IF_NOT, &&L_OP_JMP_BACK,
+        &&L_OP_CALL, &&L_OP_RET, &&L_OP_CALL_HOST, &&L_OP_YIELD,
+        &&L_OP_CTX_PUSH, &&L_OP_CTX_POP, &&L_OP_ARC_ALLOC, &&L_OP_RC_INC,
+        &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC
     };
-#undef LUNARIA_OP_LABEL_ENTRY
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {
 #define OP_END()                   }
@@ -147,19 +187,22 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
 #define DISPATCH_TO(next_pc)                                                       \
     do {                                                                           \
         const uint32_t *_npc = (next_pc);                                          \
-        if (LUNARIA_UNLIKELY(!pc_ptr_in_bounds(ctx, _npc))) {                      \
+        if (LUNARIA_UNLIKELY(_npc < ctx->code_base ||                              \
+                             (uint64_t)(_npc - ctx->code_base) >= ctx->code_len)) { \
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
         }                                                                          \
         pc = _npc;                                                                 \
-        goto *k_labels[LUNARIA_INSN_OP(*pc)];                                      \
+        uint8_t _op = LUNARIA_INSN_OP(*pc);                                        \
+        if (LUNARIA_UNLIKELY(_op >= OP_COUNT)) {                                   \
+            return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
+        }                                                                          \
+        goto *k_labels[_op];                                                       \
     } while (0)
 
 #define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
 
     DISPATCH_TO(pc);
 #include "vm_ops.inc"
-L_OP_INVALID:
-    return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
 
 #undef OP_BEGIN
 #undef OP_END
@@ -178,7 +221,8 @@ L_OP_INVALID:
 #define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
 
     for (;;) {
-        if (LUNARIA_UNLIKELY(!pc_ptr_in_bounds(ctx, pc))) {
+        if (LUNARIA_UNLIKELY(pc < ctx->code_base ||
+                             (uint64_t)(pc - ctx->code_base) >= ctx->code_len)) {
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
         }
         switch (LUNARIA_INSN_OP(*pc)) {
@@ -193,5 +237,7 @@ L_OP_INVALID:
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
 
-#endif /* LUNARIA_USE_MUSTTAIL / LUNARIA_USE_COMPUTED_GOTO */
+#endif /* LUNARIA_USE_COMPUTED_GOTO */
 }
+
+#endif /* LUNARIA_USE_MUSTTAIL */
