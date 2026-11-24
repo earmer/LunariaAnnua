@@ -137,9 +137,22 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
 
     fn emit_binary(&mut self, op: BinOp, lhs: AstId, rhs: AstId, dst: u8) -> Result<(), String> {
         self.with_temps(|this| {
-            let (lreg, rreg) = (this.regs.alloc_temp()?, this.regs.alloc_temp()?);
-            this.emit_expr_into(lhs, lreg)?;
-            this.emit_expr_into(rhs, rreg)?;
+            // A trailing block on the right can mutate a local read on the left.
+            let scalar = this.cg.slot_width(&this.expr_type(lhs)) == 1
+                && this.cg.slot_width(&this.expr_type(rhs)) == 1;
+            let left = scalar
+                .then(|| this.resolve_lvalue_reg(lhs))
+                .flatten()
+                .filter(|_| this.is_pure_operand(rhs));
+            let right = scalar.then(|| this.resolve_lvalue_reg(rhs)).flatten();
+            let lreg = left.map_or_else(|| this.regs.alloc_temp(), Ok)?;
+            let rreg = right.map_or_else(|| this.regs.alloc_temp(), Ok)?;
+            if left.is_none() {
+                this.emit_expr_into(lhs, lreg)?;
+            }
+            if right.is_none() {
+                this.emit_expr_into(rhs, rreg)?;
+            }
             let is_float = this.expr_type(lhs).is_float() || this.expr_type(rhs).is_float();
             match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
@@ -185,6 +198,32 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             }
             Ok(())
         })
+    }
+
+    pub(super) fn scalar_local(&self, id: AstId) -> Option<u8> {
+        self.resolve_lvalue_reg(id).filter(|_| self.cg.slot_width(&self.expr_type(id)) == 1)
+    }
+
+    fn is_pure_operand(&self, id: AstId) -> bool {
+        match *self.module.arena.get(id) {
+            AstNode::Ident(_) | AstNode::IntLit(_) | AstNode::FloatLit(_) | AstNode::BoolLit(_) => {
+                true
+            }
+            AstNode::Unary {
+                operand,
+                ..
+            }
+            | AstNode::FieldAccess {
+                object: operand,
+                ..
+            } => self.is_pure_operand(operand),
+            AstNode::Binary {
+                lhs,
+                rhs,
+                ..
+            } => self.is_pure_operand(lhs) && self.is_pure_operand(rhs),
+            _ => false,
+        }
     }
 
     fn emit_call(

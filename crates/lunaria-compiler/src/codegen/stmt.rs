@@ -66,6 +66,11 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 value,
             } => {
                 let width = self.cg.slot_width(&self.ret_ty);
+                if let Some(src) = value.filter(|_| width == 1).and_then(|id| self.scalar_local(id))
+                {
+                    self.abc(Opcode::Ret, src, 0, 0);
+                    return Ok(());
+                }
                 self.with_temps(|this| -> Result<(), String> {
                     if let Some(vid) = value {
                         let dst = this.regs.alloc_range(width.max(1))?;

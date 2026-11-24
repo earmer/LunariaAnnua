@@ -50,6 +50,22 @@ end
 "#,
         ),
         (
+            111,
+            r#"
+fn two() -> i64
+    return 2
+end
+
+pub fn main() -> i64
+    var x = 10
+    let value = x + (two() do
+        x = 99
+    end)
+    return value + x
+end
+"#,
+        ),
+        (
             36,
             r#"
 struct Vec2
