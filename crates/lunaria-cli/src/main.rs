@@ -10,13 +10,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
     let (code, stdout, stderr) = execute(cmd);
-    if !stdout.is_empty() {
-        print!("{stdout}");
-    }
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
+    print!("{stdout}");
+    eprint!("{stderr}");
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

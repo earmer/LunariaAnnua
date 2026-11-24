@@ -10,7 +10,7 @@ use lunaria_stdlib::runtime::{
     Capabilities, CompileDiagnostic as StdCompileDiagnostic, CompileError as StdCompileError,
     HotReloadRuntime, ModuleCompiler,
 };
-use lunaria_vm::{DEFAULT_FUEL, Module, Vm, VmConfig, VmStatus};
+use lunaria_vm::{Module, Vm, VmConfig, VmStatus};
 use serde::{Deserialize, Serialize};
 
 /// Real [`ModuleCompiler`] implementation backed by `lunaria-compiler`,
@@ -20,21 +20,18 @@ pub struct LunariaCompiler;
 
 impl ModuleCompiler for LunariaCompiler {
     fn compile(&self, source: &str, _caps: &Capabilities) -> Result<Vec<u8>, StdCompileError> {
-        compile_source("<hot-reload>", source).map(|out| out.bytecode).map_err(|err| {
-            let diagnostics = err
+        compile_source("<hot-reload>", source).map(|o| o.bytecode).map_err(|err| StdCompileError {
+            diagnostics: err
                 .diagnostics
                 .items
-                .iter()
+                .into_iter()
                 .map(|d| StdCompileDiagnostic {
                     line: d.line,
                     column: d.column,
-                    code: d.code.clone(),
-                    message: d.message.clone(),
+                    code: d.code,
+                    message: d.message,
                 })
-                .collect();
-            StdCompileError {
-                diagnostics,
-            }
+                .collect(),
         })
     }
 }
@@ -73,7 +70,7 @@ pub struct RunOptions {
     pub json: bool,
 }
 
-/// Structured report for `lunac run`.
+/// Structured report for a successful `lunac run`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
     pub status: String,
@@ -103,36 +100,25 @@ pub enum CliError {
     },
 }
 
+fn err_json(kind: &str, message: &str) -> String {
+    serde_json::json!({ "status": "error", "kind": kind, "message": message }).to_string()
+}
+
 impl CliError {
     /// Formats the error as compact JSON suitable for `--json` or agent retry loops.
     pub fn to_json(&self) -> String {
         match self {
-            CliError::Compile(err) => err.to_json().unwrap_or_else(|_| "[]".to_owned()),
-            CliError::Io(msg) => serde_json::json!({
-                "status": "error",
-                "kind": "io",
-                "message": msg,
-            })
-            .to_string(),
-            CliError::Decode(msg) => serde_json::json!({
-                "status": "error",
-                "kind": "decode",
-                "message": msg,
-            })
-            .to_string(),
-            CliError::EntryNotFound(name) => serde_json::json!({
-                "status": "error",
-                "kind": "entry_not_found",
-                "message": format!("entry function `{name}` not found"),
-            })
-            .to_string(),
-            CliError::RuntimeTrap {
+            Self::Compile(e) => e.to_json().unwrap_or_else(|_| "[]".to_owned()),
+            Self::Io(m) => err_json("io", m),
+            Self::Decode(m) => err_json("decode", m),
+            Self::EntryNotFound(n) => {
+                err_json("entry_not_found", &format!("entry function `{n}` not found"))
+            }
+            Self::RuntimeTrap {
                 status,
                 fuel_remaining,
             } => serde_json::json!({
-                "status": status_label(*status),
-                "kind": "trap",
-                "fuel_remaining": fuel_remaining,
+                "status": status_label(*status), "kind": "trap", "fuel_remaining": fuel_remaining,
             })
             .to_string(),
         }
@@ -142,16 +128,16 @@ impl CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CliError::Compile(err) => {
-                write!(f, "{}", err.to_json().unwrap_or_else(|_| "[]".to_owned()))
-            }
-            CliError::Io(msg) => write!(f, "I/O error: {msg}"),
-            CliError::Decode(msg) => write!(f, "bytecode decode error: {msg}"),
-            CliError::EntryNotFound(name) => write!(f, "entry function `{name}` not found"),
-            CliError::RuntimeTrap {
+            Self::Compile(_) => write!(f, "{}", self.to_json()),
+            Self::Io(m) => write!(f, "I/O error: {m}"),
+            Self::Decode(m) => write!(f, "bytecode decode error: {m}"),
+            Self::EntryNotFound(n) => write!(f, "entry function `{n}` not found"),
+            Self::RuntimeTrap {
                 status,
                 fuel_remaining,
-            } => write!(f, "VM trap: {} (fuel_remaining={fuel_remaining})", status_label(*status)),
+            } => {
+                write!(f, "VM trap: {} (fuel_remaining={fuel_remaining})", status_label(*status))
+            }
         }
     }
 }
@@ -171,135 +157,77 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    if items.is_empty() {
-        return Ok(CliCommand::Help);
-    }
-
-    match items[0].as_str() {
-        "-h" | "--help" | "help" => Ok(CliCommand::Help),
-        "build" => parse_build_args(&items[1..]),
-        "run" => parse_run_args(&items[1..]),
-        other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
+    let mut it = args.into_iter().map(|s| s.as_ref().to_owned());
+    match it.next().as_deref() {
+        None | Some("-h" | "--help" | "help") => Ok(CliCommand::Help),
+        Some("build") => parse_subcommand("build", "<input.luna>", &mut it),
+        Some("run") => parse_subcommand("run", "<input.luna | input.lbc>", &mut it),
+        Some(other) => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
     }
 }
 
-fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
-    let mut input: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut json = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
+fn parse_subcommand(
+    sub: &str,
+    placeholder: &str,
+    it: &mut impl Iterator<Item = String>,
+) -> Result<CliCommand, String> {
+    let (mut input, mut output, mut entry, mut fuel, mut json) = (None, None, None, None, false);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
-            "--json" => {
-                json = true;
-                i += 1;
+            "--json" => json = true,
+            "-o" | "--output" if sub == "build" => {
+                output =
+                    Some(PathBuf::from(it.next().ok_or("missing path after `-o` / `--output`")?));
             }
-            "-o" | "--output" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing path after `-o` / `--output`".to_owned());
-                };
-                output = Some(PathBuf::from(val));
-                i += 2;
+            "--entry" if sub == "run" => {
+                entry = Some(it.next().ok_or("missing function name after `--entry`")?);
             }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown flag `{flag}` for `lunac build`"));
-            }
-            positional => {
-                if input.is_some() {
-                    return Err(format!("unexpected extra argument `{positional}`"));
-                }
-                input = Some(PathBuf::from(positional));
-                i += 1;
-            }
-        }
-    }
-
-    let Some(input) = input else {
-        return Err(format!("missing `<input.luna>` for `lunac build`\n{USAGE}"));
-    };
-
-    Ok(CliCommand::Build(BuildOptions {
-        input,
-        output,
-        json,
-    }))
-}
-
-fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
-    let mut input: Option<PathBuf> = None;
-    let mut entry: Option<String> = None;
-    let mut fuel: Option<i32> = None;
-    let mut json = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(CliCommand::Help),
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "--entry" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing function name after `--entry`".to_owned());
-                };
-                entry = Some(val.clone());
-                i += 2;
-            }
-            "--fuel" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("missing integer after `--fuel`".to_owned());
-                };
-                let parsed = val
+            "--fuel" if sub == "run" => {
+                let raw = it.next().ok_or("missing integer after `--fuel`")?;
+                let n = raw
                     .parse::<i32>()
-                    .map_err(|_| format!("invalid `--fuel` value `{val}` (expected i32)"))?;
-                if parsed < 0 {
-                    return Err(format!("`--fuel` must be non-negative, got {parsed}"));
+                    .map_err(|_| format!("invalid `--fuel` value `{raw}` (expected i32)"))?;
+                if n < 0 {
+                    return Err(format!("`--fuel` must be non-negative, got {n}"));
                 }
-                fuel = Some(parsed);
-                i += 2;
+                fuel = Some(n);
             }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown flag `{flag}` for `lunac run`"));
-            }
-            positional => {
-                if input.is_some() {
-                    return Err(format!("unexpected extra argument `{positional}`"));
-                }
-                input = Some(PathBuf::from(positional));
-                i += 1;
-            }
+            f if f.starts_with('-') => return Err(format!("unknown flag `{f}` for `lunac {sub}`")),
+            p if input.is_some() => return Err(format!("unexpected extra argument `{p}`")),
+            p => input = Some(PathBuf::from(p)),
         }
     }
+    let input =
+        input.ok_or_else(|| format!("missing `{placeholder}` for `lunac {sub}`\n{USAGE}"))?;
+    Ok(if sub == "build" {
+        CliCommand::Build(BuildOptions {
+            input,
+            output,
+            json,
+        })
+    } else {
+        CliCommand::Run(RunOptions {
+            input,
+            entry,
+            fuel,
+            json,
+        })
+    })
+}
 
-    let Some(input) = input else {
-        return Err(format!("missing `<input.luna | input.lbc>` for `lunac run`\n{USAGE}"));
-    };
-
-    Ok(CliCommand::Run(RunOptions {
-        input,
-        entry,
-        fuel,
-        json,
-    }))
+fn io_err(action: &str, path: &Path, e: std::io::Error) -> CliError {
+    CliError::Io(format!("failed to {action} `{}`: {e}", path.display()))
 }
 
 /// Compiles a `.luna` file (with all transitive `import`s) and writes `.lbc` bytecode to disk.
 pub fn build_file(opts: &BuildOptions) -> Result<BuildReport, CliError> {
     let out = compile_file(&opts.input).map_err(CliError::Compile)?;
-    let output_path = opts.output.clone().unwrap_or_else(|| default_lbc_path(&opts.input));
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            CliError::Io(format!("failed to create directory `{}`: {e}", parent.display()))
-        })?;
+    let output_path = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("lbc"));
+    if let Some(p) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(p).map_err(|e| io_err("create directory", p, e))?;
     }
-    fs::write(&output_path, &out.bytecode)
-        .map_err(|e| CliError::Io(format!("failed to write `{}`: {e}", output_path.display())))?;
+    fs::write(&output_path, &out.bytecode).map_err(|e| io_err("write", &output_path, e))?;
 
     Ok(BuildReport {
         status: "ok".to_owned(),
@@ -314,89 +242,67 @@ pub fn build_file(opts: &BuildOptions) -> Result<BuildReport, CliError> {
 
 /// Compiles (if `.luna`) or decodes (if `.lbc`) and executes on `lunaria_vm::Vm`.
 pub fn run_file(opts: &RunOptions) -> Result<RunReport, CliError> {
-    let is_lbc = opts
-        .input
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("lbc"));
-
+    let is_lbc = opts.input.extension().is_some_and(|e| e.eq_ignore_ascii_case("lbc"));
     let (module, entry_pc) = if is_lbc {
-        let bytes = fs::read(&opts.input)
-            .map_err(|e| CliError::Io(format!("failed to read `{}`: {e}", opts.input.display())))?;
+        let bytes = fs::read(&opts.input).map_err(|e| io_err("read", &opts.input, e))?;
         let module = Module::decode(&bytes).map_err(|e| CliError::Decode(format!("{e:?}")))?;
-        let entry_pc = match opts.entry.as_deref() {
-            None | Some("main") => 0u32,
-            Some(other) => {
-                let idx = other.parse::<usize>().map_err(|_| {
-                    CliError::EntryNotFound(format!(
-                        "{other} (named --entry requires .luna source; .lbc accepts numeric function index)"
-                    ))
-                })?;
-                module
-                    .functions
-                    .get(idx)
-                    .map(|f| f.entry_pc)
-                    .ok_or_else(|| CliError::EntryNotFound(other.to_owned()))?
-            }
+        let pc = match opts.entry.as_deref() {
+            None | Some("main") => 0,
+            Some(s) => s
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| module.functions.get(i))
+                .map(|f| f.entry_pc)
+                .ok_or_else(|| {
+                    CliError::EntryNotFound(format!("{s} (for .lbc, use numeric function index)"))
+                })?,
         };
-        (module, entry_pc)
+        (module, pc)
     } else {
         let out = compile_file(&opts.input).map_err(CliError::Compile)?;
-        let entry_pc = resolve_entry_pc(&out, opts.entry.as_deref())?;
-        (out.module, entry_pc)
+        let pc = resolve_entry_pc(&out, opts.entry.as_deref())?;
+        (out.module, pc)
     };
 
-    let config = VmConfig {
-        initial_fuel: opts.fuel.unwrap_or(DEFAULT_FUEL),
-        ..VmConfig::default()
-    };
+    let mut config = VmConfig::default();
+    if let Some(fuel) = opts.fuel {
+        config.initial_fuel = fuel;
+    }
     let mut vm = Vm::with_config(&module, config);
     let status = vm.run(entry_pc);
-    let fuel_remaining = vm.fuel();
-
     if status != VmStatus::Ok {
         return Err(CliError::RuntimeTrap {
             status,
-            fuel_remaining,
+            fuel_remaining: vm.fuel(),
         });
     }
-
     let raw_result = vm.reg(0).unwrap_or(0);
     Ok(RunReport {
-        status: status_label(status).to_owned(),
+        status: "OK".to_owned(),
         result: raw_result as i64,
         raw_result,
-        fuel_remaining,
+        fuel_remaining: vm.fuel(),
     })
 }
 
 fn resolve_entry_pc(out: &CompileOutput, entry: Option<&str>) -> Result<u32, CliError> {
-    let entry_main = out.checked.find_entry_main(out.graph.entry);
+    let main_fn = out.checked.find_entry_main(out.graph.entry);
     match entry {
         None | Some("main") => {
-            if entry_main.is_some() {
-                Ok(0)
-            } else {
-                Err(CliError::EntryNotFound("main".to_owned()))
-            }
+            main_fn.map(|_| 0).ok_or_else(|| CliError::EntryNotFound("main".to_owned()))
         }
-        Some(name) => {
-            let base_idx = usize::from(entry_main.is_some());
-            for (i, f) in out.checked.functions.iter().enumerate() {
-                if f.module == out.graph.entry && f.receiver_type.is_none() && f.name == name {
-                    let vm_idx = base_idx + i;
-                    if let Some(meta) = out.module.functions.get(vm_idx) {
-                        return Ok(meta.entry_pc);
-                    }
-                }
-            }
-            Err(CliError::EntryNotFound(name.to_owned()))
-        }
+        Some(name) => out
+            .checked
+            .functions
+            .iter()
+            .enumerate()
+            .find(|(_, f)| {
+                f.module == out.graph.entry && f.receiver_type.is_none() && f.name == name
+            })
+            .and_then(|(i, _)| out.module.functions.get(usize::from(main_fn.is_some()) + i))
+            .map(|m| m.entry_pc)
+            .ok_or_else(|| CliError::EntryNotFound(name.to_owned())),
     }
-}
-
-fn default_lbc_path(input: &Path) -> PathBuf {
-    input.with_extension("lbc")
 }
 
 fn status_label(status: VmStatus) -> &'static str {
@@ -409,56 +315,43 @@ fn status_label(status: VmStatus) -> &'static str {
     }
 }
 
+fn finish<T: Serialize>(
+    res: Result<T, CliError>,
+    json: bool,
+    human: impl FnOnce(&T) -> String,
+) -> (i32, String, String) {
+    match res {
+        Ok(r) => {
+            let s = if json {
+                serde_json::to_string(&r).unwrap_or_default()
+            } else {
+                human(&r)
+            };
+            (0, format!("{s}\n"), String::new())
+        }
+        Err(e) => {
+            let s = if json || matches!(e, CliError::Compile(_)) {
+                e.to_json()
+            } else {
+                e.to_string()
+            };
+            (1, String::new(), format!("{s}\n"))
+        }
+    }
+}
+
 /// Executes a parsed [`CliCommand`], returning `(exit_code, stdout, stderr)`.
 pub fn execute(cmd: CliCommand) -> (i32, String, String) {
     match cmd {
         CliCommand::Help => (0, format!("{USAGE}\n"), String::new()),
-        CliCommand::Build(opts) => match build_file(&opts) {
-            Ok(report) => {
-                if opts.json {
-                    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
-                    (0, format!("{json}\n"), String::new())
-                } else {
-                    (
-                        0,
-                        format!(
-                            "built {} -> {} ({} bytes, {} functions, {} instructions)\n",
-                            report.input,
-                            report.output,
-                            report.bytecode_bytes,
-                            report.functions,
-                            report.instructions
-                        ),
-                        String::new(),
-                    )
-                }
-            }
-            Err(err) => {
-                let msg = if opts.json || matches!(err, CliError::Compile(_)) {
-                    err.to_json()
-                } else {
-                    err.to_string()
-                };
-                (1, String::new(), format!("{msg}\n"))
-            }
-        },
-        CliCommand::Run(opts) => match run_file(&opts) {
-            Ok(report) => {
-                if opts.json {
-                    let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
-                    (0, format!("{json}\n"), String::new())
-                } else {
-                    (0, format!("{} {}\n", report.status, report.result), String::new())
-                }
-            }
-            Err(err) => {
-                let msg = if opts.json || matches!(err, CliError::Compile(_)) {
-                    err.to_json()
-                } else {
-                    err.to_string()
-                };
-                (1, String::new(), format!("{msg}\n"))
-            }
-        },
+        CliCommand::Build(opts) => finish(build_file(&opts), opts.json, |r| {
+            format!(
+                "built {} -> {} ({} bytes, {} functions, {} instructions)",
+                r.input, r.output, r.bytecode_bytes, r.functions, r.instructions
+            )
+        }),
+        CliCommand::Run(opts) => {
+            finish(run_file(&opts), opts.json, |r| format!("{} {}", r.status, r.result))
+        }
     }
 }
