@@ -78,13 +78,10 @@ impl ArcPlan {
     /// Returns all emitted [`ArcOp`]s flattened in execution order (`before`, `ops`, `after`).
     #[must_use]
     pub fn all_ops(&self) -> Vec<&ArcOp> {
-        let mut out = Vec::new();
-        for ann in &self.annotations {
-            out.extend(ann.before.iter());
-            out.extend(ann.ops.iter());
-            out.extend(ann.after.iter());
-        }
-        out
+        self.annotations
+            .iter()
+            .flat_map(|a| a.before.iter().chain(&a.ops).chain(&a.after))
+            .collect()
     }
 
     /// Returns `true` if `var` was classified as a zero-overhead cursor.

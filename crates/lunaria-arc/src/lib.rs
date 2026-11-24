@@ -29,472 +29,239 @@ mod tests {
     use super::*;
 
     const S: Span = Span::new(0, 1);
+    const V0: VarId = VarId(0);
+    const V1: VarId = VarId(1);
+    const V2: VarId = VarId(2);
 
-    #[test]
-    fn linear_last_read_converts_to_sink_and_suppresses_destroy() {
-        // {
-        //     let a = new_obj()
-        //     consume(a)
-        // }
-        let mut b = CfgBuilder::new("linear_move");
-        let a = b.add_local("a", true, false);
-
-        b.emit_scope_enter(S);
-        b.emit_def(a, None, DefKind::Decl, S);
-        let use_pc = b.emit_use(a, UseKind::Consume, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(is_last_read(&func, a, use_pc));
-
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 0);
-        assert_eq!(plan.stats.sinks, 1);
-        assert_eq!(plan.stats.destroys, 0);
-        assert_eq!(plan.stats.was_moved, 0);
-        assert_eq!(plan.stats.suppressed_destroys, 1);
-        assert_eq!(
-            plan.annotations[use_pc].ops,
-            vec![ArcOp::Sink {
-                src: a,
-                dst: None,
-                span: S,
-            }]
-        );
+    fn sink(src: VarId) -> ArcOp {
+        ArcOp::Sink {
+            src,
+            dst: None,
+            span: S,
+        }
+    }
+    fn copy(var: VarId) -> ArcOp {
+        ArcOp::Copy {
+            var,
+            span: S,
+        }
+    }
+    fn destroy(var: VarId) -> ArcOp {
+        ArcOp::Destroy {
+            var,
+            span: S,
+        }
+    }
+    fn was_moved(var: VarId) -> ArcOp {
+        ArcOp::WasMoved {
+            var,
+            span: S,
+        }
     }
 
-    #[test]
-    fn non_last_read_emits_copy_then_last_read_emits_sink() {
-        // {
-        //     let a = new_obj()
-        //     consume(a)  // not last read -> Copy
-        //     consume(a)  // last read -> Sink
-        // }
-        let mut b = CfgBuilder::new("copy_then_sink");
-        let a = b.add_local("a", true, false);
-
-        b.emit_scope_enter(S);
-        b.emit_def(a, None, DefKind::Decl, S);
-        let first_use = b.emit_use(a, UseKind::Consume, S);
-        let second_use = b.emit_use(a, UseKind::Consume, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(!is_last_read(&func, a, first_use));
-        assert!(is_last_read(&func, a, second_use));
-
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 1);
-        assert_eq!(plan.stats.sinks, 1);
-        assert_eq!(plan.stats.destroys, 0);
-        assert_eq!(plan.stats.was_moved, 0);
-        assert_eq!(
-            plan.annotations[first_use].ops,
-            vec![ArcOp::Copy {
-                var: a,
-                span: S
-            }]
-        );
-        assert_eq!(
-            plan.annotations[second_use].ops,
-            vec![ArcOp::Sink {
-                src: a,
-                dst: None,
-                span: S,
-            }]
-        );
+    fn decl(b: &mut CfgBuilder, v: VarId, src: Option<VarId>) -> usize {
+        b.emit_def(v, src, DefKind::Decl, S)
+    }
+    fn consume(b: &mut CfgBuilder, v: VarId) -> usize {
+        b.emit_use(v, UseKind::Consume, S)
     }
 
-    #[test]
-    fn branched_single_arm_move_emits_was_moved_and_keeps_scope_destroy() {
-        // {
-        //     let a = new_obj()
-        //     if cond then
-        //         consume(a)  // Sink + WasMoved(a)
-        //     end
-        // } // Destroy(a) needed for the non-taken branch
-        let mut b = CfgBuilder::new("branched_single_move");
-        let a = b.add_local("a", true, false);
-        let after_if = b.create_label();
-
+    fn run_scoped(
+        name: &str,
+        vars: &[(&str, bool, bool)],
+        build: impl FnOnce(&mut CfgBuilder) -> Vec<usize>,
+    ) -> (CfgFunction, ArcPlan, usize, Vec<usize>) {
+        let mut b = CfgBuilder::new(name);
+        for &(n, managed, mutable) in vars {
+            b.add_local(n, managed, mutable);
+        }
         b.emit_scope_enter(S);
-        b.emit_def(a, None, DefKind::Decl, S);
-        b.emit_fork(after_if, S);
-        let consume_pc = b.emit_use(a, UseKind::Consume, S);
-        b.bind_label(after_if);
+        let pcs = build(&mut b);
         let exit_pc = b.emit_scope_exit(S);
-
         let func = b.build();
-        assert!(is_last_read(&func, a, consume_pc));
-
         let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 0);
-        assert_eq!(plan.stats.sinks, 1);
-        assert_eq!(plan.stats.was_moved, 1);
-        assert_eq!(plan.stats.destroys, 1);
+        (func, plan, exit_pc, pcs)
+    }
+
+    fn assert_counts(plan: &ArcPlan, copies: usize, sinks: usize, destroys: usize, moved: usize) {
         assert_eq!(
-            plan.annotations[consume_pc].after,
-            vec![ArcOp::WasMoved {
-                var: a,
-                span: S
-            }]
-        );
-        assert_eq!(
-            plan.annotations[exit_pc].ops,
-            vec![ArcOp::Destroy {
-                var: a,
-                span: S
-            }]
+            (plan.stats.copies, plan.stats.sinks, plan.stats.destroys, plan.stats.was_moved),
+            (copies, sinks, destroys, moved),
         );
     }
 
     #[test]
-    fn branched_both_arms_move_suppresses_destroy_and_was_moved() {
-        // {
-        //     let a = new_obj()
-        //     if cond then
-        //         consume(a)
-        //     else
-        //         consume(a)
-        //     end
-        // } // Both paths moved `a` -> Destroy suppressed, no WasMoved needed
-        let mut b = CfgBuilder::new("branched_both_move");
-        let a = b.add_local("a", true, false);
-        let else_lbl = b.create_label();
-        let end_lbl = b.create_label();
+    fn arc_scenarios() {
+        // 1. linear_last_read_converts_to_sink_and_suppresses_destroy
+        let (f, p, _, pcs) = run_scoped("linear_move", &[("a", true, false)], |b| {
+            decl(b, V0, None);
+            vec![consume(b, V0)]
+        });
+        assert!(is_last_read(&f, V0, pcs[0]));
+        assert_counts(&p, 0, 1, 0, 0);
+        assert_eq!(p.stats.suppressed_destroys, 1);
+        assert_eq!(p.annotations[pcs[0]].ops, vec![sink(V0)]);
 
-        b.emit_scope_enter(S);
-        b.emit_def(a, None, DefKind::Decl, S);
-        b.emit_fork(else_lbl, S);
-        b.emit_use(a, UseKind::Consume, S);
-        b.emit_goto(end_lbl, S);
-        b.bind_label(else_lbl);
-        b.emit_use(a, UseKind::Consume, S);
-        b.bind_label(end_lbl);
-        let exit_pc = b.emit_scope_exit(S);
+        // 2. non_last_read_emits_copy_then_last_read_emits_sink
+        let (f, p, _, pcs) = run_scoped("copy_then_sink", &[("a", true, false)], |b| {
+            decl(b, V0, None);
+            vec![consume(b, V0), consume(b, V0)]
+        });
+        assert!(!is_last_read(&f, V0, pcs[0]) && is_last_read(&f, V0, pcs[1]));
+        assert_counts(&p, 1, 1, 0, 0);
+        assert_eq!(p.annotations[pcs[0]].ops, vec![copy(V0)]);
+        assert_eq!(p.annotations[pcs[1]].ops, vec![sink(V0)]);
 
-        let func = b.build();
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 0);
-        assert_eq!(plan.stats.sinks, 2);
-        assert_eq!(plan.stats.destroys, 0);
-        assert_eq!(plan.stats.was_moved, 0);
-        assert_eq!(plan.stats.suppressed_destroys, 1);
-        assert!(plan.annotations[exit_pc].ops.is_empty());
-    }
+        // 3. branched_single_arm_move_emits_was_moved_and_keeps_scope_destroy
+        let (f, p, exit, pcs) = run_scoped("branched_single_move", &[("a", true, false)], |b| {
+            let after = b.create_label();
+            decl(b, V0, None);
+            b.emit_fork(after, S);
+            let u = consume(b, V0);
+            b.bind_label(after);
+            vec![u]
+        });
+        assert!(is_last_read(&f, V0, pcs[0]));
+        assert_counts(&p, 0, 1, 1, 1);
+        assert_eq!(p.annotations[pcs[0]].after, vec![was_moved(V0)]);
+        assert_eq!(p.annotations[exit].ops, vec![destroy(V0)]);
 
-    #[test]
-    fn loop_carried_variable_cannot_sink_inside_loop() {
-        // {
-        //     let a = new_obj()
-        //     while cond do
-        //         consume(a)  // Next iteration reads `a` -> MUST Copy, NOT Sink!
-        //     end
-        // } // Destroy(a)
-        let mut b = CfgBuilder::new("loop_carried");
-        let a = b.add_local("a", true, false);
-        let loop_head = b.create_label();
+        // 4. branched_both_arms_move_suppresses_destroy_and_was_moved
+        let (_, p, exit, _) = run_scoped("branched_both_move", &[("a", true, false)], |b| {
+            let (els, end) = (b.create_label(), b.create_label());
+            decl(b, V0, None);
+            b.emit_fork(els, S);
+            consume(b, V0);
+            b.emit_goto(end, S);
+            b.bind_label(els);
+            consume(b, V0);
+            b.bind_label(end);
+            vec![]
+        });
+        assert_counts(&p, 0, 2, 0, 0);
+        assert_eq!(p.stats.suppressed_destroys, 1);
+        assert!(p.annotations[exit].ops.is_empty());
 
-        b.emit_scope_enter(S);
-        b.emit_def(a, None, DefKind::Decl, S);
-        b.bind_label(loop_head);
-        let use_pc = b.emit_use(a, UseKind::Consume, S);
-        b.emit_loop(loop_head, S);
-        let exit_pc = b.emit_scope_exit(S);
+        // 5. loop_carried_variable_cannot_sink_inside_loop
+        let (f, p, exit, pcs) = run_scoped("loop_carried", &[("a", true, false)], |b| {
+            let head = b.create_label();
+            decl(b, V0, None);
+            b.bind_label(head);
+            let u = consume(b, V0);
+            b.emit_loop(head, S);
+            vec![u]
+        });
+        assert!(is_in_loop(&f, pcs[0]) && !is_last_read(&f, V0, pcs[0]));
+        assert_counts(&p, 1, 0, 1, 0);
+        assert_eq!(p.annotations[pcs[0]].ops, vec![copy(V0)]);
+        assert_eq!(p.annotations[exit].ops, vec![destroy(V0)]);
 
-        let func = b.build();
-        assert!(is_in_loop(&func, use_pc));
-        assert!(!is_last_read(&func, a, use_pc));
+        // 6. loop_local_redefined_each_iteration_can_sink
+        let (f, p, _, pcs) = run_scoped("loop_local_sink", &[("tmp", true, false)], |b| {
+            let head = b.create_label();
+            b.bind_label(head);
+            b.emit_scope_enter(S);
+            decl(b, V0, None);
+            let u = consume(b, V0);
+            b.emit_scope_exit(S);
+            b.emit_loop(head, S);
+            vec![u]
+        });
+        assert!(is_last_read(&f, V0, pcs[0]));
+        assert_counts(&p, 0, 1, 0, 0);
 
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 1);
-        assert_eq!(plan.stats.sinks, 0);
-        assert_eq!(plan.stats.destroys, 1);
+        // 7. cursor_borrowing_eliminates_copy_and_destroy
+        let (f, p, _, pcs) =
+            run_scoped("cursor_ok", &[("owner", true, false), ("c", true, false)], |b| {
+                decl(b, V0, None);
+                let cd = decl(b, V1, Some(V0));
+                b.emit_use(V1, UseKind::Read, S);
+                vec![cd]
+            });
+        assert!(is_cursor(&f, V1) && p.is_cursor(V1) && p.stats.cursor_borrows == 1);
+        assert_counts(&p, 0, 0, 1, 0);
         assert_eq!(
-            plan.annotations[use_pc].ops,
-            vec![ArcOp::Copy {
-                var: a,
-                span: S
-            }]
-        );
-        assert_eq!(
-            plan.annotations[exit_pc].ops,
-            vec![ArcOp::Destroy {
-                var: a,
-                span: S
-            }]
-        );
-    }
-
-    #[test]
-    fn loop_local_redefined_each_iteration_can_sink() {
-        // {
-        //     while cond do
-        //         {
-        //             let tmp = new_obj()
-        //             consume(tmp)  // Safe to Sink: redefined before next read
-        //         }
-        //     end
-        // }
-        let mut b = CfgBuilder::new("loop_local_sink");
-        let tmp = b.add_local("tmp", true, false);
-        let loop_head = b.create_label();
-
-        b.emit_scope_enter(S);
-        b.bind_label(loop_head);
-        b.emit_scope_enter(S);
-        b.emit_def(tmp, None, DefKind::Decl, S);
-        let use_pc = b.emit_use(tmp, UseKind::Consume, S);
-        b.emit_scope_exit(S);
-        b.emit_loop(loop_head, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(is_last_read(&func, tmp, use_pc));
-
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 0);
-        assert_eq!(plan.stats.sinks, 1);
-        assert_eq!(plan.stats.destroys, 0);
-    }
-
-    #[test]
-    fn cursor_borrowing_eliminates_copy_and_destroy() {
-        // {
-        //     let owner = new_obj()
-        //     let c = owner   // cursor: immutable, read-only, owner not mutated while c live
-        //     read(c)
-        // }
-        let mut b = CfgBuilder::new("cursor_ok");
-        let owner = b.add_local("owner", true, false);
-        let c = b.add_local("c", true, false);
-
-        b.emit_scope_enter(S);
-        b.emit_def(owner, None, DefKind::Decl, S);
-        let cursor_def = b.emit_def(c, Some(owner), DefKind::Decl, S);
-        b.emit_use(c, UseKind::Read, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(is_cursor(&func, c));
-
-        let plan = run_arc_pass(&func);
-        assert!(plan.is_cursor(c));
-        assert_eq!(plan.stats.cursor_borrows, 1);
-        assert_eq!(plan.stats.copies, 0);
-        // Only `owner` is destroyed, never `c`.
-        assert_eq!(plan.stats.destroys, 1);
-        assert_eq!(
-            plan.annotations[cursor_def].ops,
+            p.annotations[pcs[0]].ops,
             vec![ArcOp::CursorBorrow {
-                dst: c,
-                src: owner,
+                dst: V1,
+                src: V0,
                 span: S,
             }]
         );
-    }
 
-    #[test]
-    fn cursor_rejected_when_source_mutated_while_live() {
-        // {
-        //     var owner = new_obj()
-        //     let c = owner
-        //     owner = new_obj()  // mutates source while `c` is still read below!
-        //     read(c)
-        // }
-        let mut b = CfgBuilder::new("cursor_invalidated");
-        let owner = b.add_local("owner", true, true);
-        let c = b.add_local("c", true, false);
+        // 8. cursor_rejected_when_source_mutated_while_live
+        let (f, p, _, _) =
+            run_scoped("cursor_invalidated", &[("owner", true, true), ("c", true, false)], |b| {
+                decl(b, V0, None);
+                decl(b, V1, Some(V0));
+                b.emit_def(V0, None, DefKind::Assign, S);
+                b.emit_use(V1, UseKind::Read, S);
+                vec![]
+            });
+        assert!(!is_cursor(&f, V1) && !p.is_cursor(V1) && p.stats.cursor_borrows == 0);
+        assert_eq!(p.stats.sinks + p.stats.copies, 1);
 
-        b.emit_scope_enter(S);
-        b.emit_def(owner, None, DefKind::Decl, S);
-        b.emit_def(c, Some(owner), DefKind::Decl, S);
-        b.emit_def(owner, None, DefKind::Assign, S);
-        b.emit_use(c, UseKind::Read, S);
-        b.emit_scope_exit(S);
+        // 9. first_write_vs_reassignment_emits_destroy_only_on_reassign
+        let (f, p, _, pcs) = run_scoped("first_write_reassign", &[("x", true, true)], |b| {
+            let d = decl(b, V0, None);
+            let r = b.emit_def(V0, None, DefKind::Assign, S);
+            vec![d, r]
+        });
+        assert!(is_first_write(&f, V0, pcs[0]) && !is_first_write(&f, V0, pcs[1]));
+        assert!(p.annotations[pcs[0]].is_first_write && p.annotations[pcs[0]].before.is_empty());
+        assert!(!p.annotations[pcs[1]].is_first_write);
+        assert_eq!(p.annotations[pcs[1]].before, vec![destroy(V0)]);
 
-        let func = b.build();
-        assert!(!is_cursor(&func, c));
-
-        let plan = run_arc_pass(&func);
-        assert!(!plan.is_cursor(c));
-        assert_eq!(plan.stats.cursor_borrows, 0);
-        // `c` must copy or sink `owner`, and both `c` and `owner` are properly managed.
-        assert_eq!(plan.stats.sinks + plan.stats.copies, 1);
-    }
-
-    #[test]
-    fn first_write_vs_reassignment_emits_destroy_only_on_reassign() {
-        // {
-        //     var x = new_obj()  // Decl -> nfFirstWrite (no Destroy)
-        //     x = new_obj()      // Assign -> NOT first write (Destroy old x before write)
-        // }
-        let mut b = CfgBuilder::new("first_write_reassign");
-        let x = b.add_local("x", true, true);
-
-        b.emit_scope_enter(S);
-        let decl_pc = b.emit_def(x, None, DefKind::Decl, S);
-        let reassign_pc = b.emit_def(x, None, DefKind::Assign, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(is_first_write(&func, x, decl_pc));
-        assert!(!is_first_write(&func, x, reassign_pc));
-
-        let plan = run_arc_pass(&func);
-        assert!(plan.annotations[decl_pc].is_first_write);
-        assert!(plan.annotations[decl_pc].before.is_empty());
-        assert!(!plan.annotations[reassign_pc].is_first_write);
-        assert_eq!(
-            plan.annotations[reassign_pc].before,
-            vec![ArcOp::Destroy {
-                var: x,
-                span: S
-            }]
+        // 10. early_exit_and_scope_exit_destroy_in_reverse_order
+        let (_, p, outer, pcs) = run_scoped(
+            "early_exit_lifo",
+            &[("a", true, false), ("b", true, false), ("c", true, false)],
+            |b| {
+                let no_err = b.create_label();
+                decl(b, V0, None);
+                decl(b, V1, None);
+                b.emit_scope_enter(S);
+                decl(b, V2, None);
+                b.emit_fork(no_err, S);
+                let early = b.emit_early_exit(S);
+                b.bind_label(no_err);
+                let inner = b.emit_scope_exit(S);
+                vec![early, inner]
+            },
         );
-    }
+        assert_eq!(p.annotations[pcs[0]].ops, vec![destroy(V2), destroy(V1), destroy(V0)]);
+        assert_eq!(p.annotations[pcs[1]].ops, vec![destroy(V2)]);
+        assert_eq!(p.annotations[outer].ops, vec![destroy(V1), destroy(V0)]);
 
-    #[test]
-    fn early_exit_and_scope_exit_destroy_in_reverse_order() {
-        // {
-        //     let a = new_obj()
-        //     let b = new_obj()
-        //     {
-        //         let c = new_obj()
-        //         if err then try_early_exit()  // Destroy c, b, a
-        //     } // Destroy c
-        // } // Destroy b, a
-        let mut b = CfgBuilder::new("early_exit_lifo");
-        let va = b.add_local("a", true, false);
-        let vb = b.add_local("b", true, false);
-        let vc = b.add_local("c", true, false);
-        let no_err = b.create_label();
+        // 11. return_moves_returned_local_and_destroys_others_in_reverse_order
+        let (_, p, _, pcs) =
+            run_scoped("return_move", &[("a", true, false), ("b", true, false)], |b| {
+                decl(b, V0, None);
+                decl(b, V1, None);
+                vec![b.emit_return(Some(V0), S)]
+            });
+        assert_eq!(p.annotations[pcs[0]].ops, vec![sink(V0)]);
+        assert_eq!(p.annotations[pcs[0]].after, vec![destroy(V1)]);
 
-        b.emit_scope_enter(S);
-        b.emit_def(va, None, DefKind::Decl, S);
-        b.emit_def(vb, None, DefKind::Decl, S);
-        b.emit_scope_enter(S);
-        b.emit_def(vc, None, DefKind::Decl, S);
-        b.emit_fork(no_err, S);
-        let early_pc = b.emit_early_exit(S);
-        b.bind_label(no_err);
-        let inner_exit = b.emit_scope_exit(S);
-        let outer_exit = b.emit_scope_exit(S);
+        // 12. alias_prevents_unsafe_last_read_move
+        let (f, p, _, pcs) =
+            run_scoped("alias_safety", &[("a", true, false), ("b", true, false)], |b| {
+                b.add_alias(V0, V1);
+                decl(b, V0, None);
+                let c = consume(b, V0);
+                b.emit_use(V1, UseKind::Read, S);
+                vec![c]
+            });
+        assert!(!is_last_read(&f, V0, pcs[0]));
+        assert_counts(&p, 1, 0, 1, 0);
 
-        let func = b.build();
-        let plan = run_arc_pass(&func);
-
-        assert_eq!(
-            plan.annotations[early_pc].ops,
-            vec![
-                ArcOp::Destroy {
-                    var: vc,
-                    span: S
-                },
-                ArcOp::Destroy {
-                    var: vb,
-                    span: S
-                },
-                ArcOp::Destroy {
-                    var: va,
-                    span: S
-                },
-            ]
-        );
-        assert_eq!(
-            plan.annotations[inner_exit].ops,
-            vec![ArcOp::Destroy {
-                var: vc,
-                span: S
-            }]
-        );
-        assert_eq!(
-            plan.annotations[outer_exit].ops,
-            vec![
-                ArcOp::Destroy {
-                    var: vb,
-                    span: S
-                },
-                ArcOp::Destroy {
-                    var: va,
-                    span: S
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn return_moves_returned_local_and_destroys_others_in_reverse_order() {
-        // {
-        //     let a = new_obj()
-        //     let b = new_obj()
-        //     return a  // Sink(a), then Destroy(b)
-        // }
-        let mut b = CfgBuilder::new("return_move");
-        let va = b.add_local("a", true, false);
-        let vb = b.add_local("b", true, false);
-
-        b.emit_scope_enter(S);
-        b.emit_def(va, None, DefKind::Decl, S);
-        b.emit_def(vb, None, DefKind::Decl, S);
-        let ret_pc = b.emit_return(Some(va), S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        let plan = run_arc_pass(&func);
-
-        assert_eq!(
-            plan.annotations[ret_pc].ops,
-            vec![ArcOp::Sink {
-                src: va,
-                dst: None,
-                span: S,
-            }]
-        );
-        assert_eq!(
-            plan.annotations[ret_pc].after,
-            vec![ArcOp::Destroy {
-                var: vb,
-                span: S
-            }]
-        );
-    }
-
-    #[test]
-    fn alias_prevents_unsafe_last_read_move() {
-        // a and b may alias; reading b after consuming a means a is NOT last read.
-        let mut b = CfgBuilder::new("alias_safety");
-        let va = b.add_local("a", true, false);
-        let vb = b.add_local("b", true, false);
-        b.add_alias(va, vb);
-
-        b.emit_scope_enter(S);
-        b.emit_def(va, None, DefKind::Decl, S);
-        let consume_pc = b.emit_use(va, UseKind::Consume, S);
-        b.emit_use(vb, UseKind::Read, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        assert!(!is_last_read(&func, va, consume_pc));
-
-        let plan = run_arc_pass(&func);
-        assert_eq!(plan.stats.copies, 1);
-        assert_eq!(plan.stats.sinks, 0);
-    }
-
-    #[test]
-    fn value_types_emit_zero_arc_ops() {
-        let mut b = CfgBuilder::new("value_types");
-        let x = b.add_local("x", false, true);
-
-        b.emit_scope_enter(S);
-        b.emit_def(x, None, DefKind::Decl, S);
-        b.emit_use(x, UseKind::Consume, S);
-        b.emit_def(x, None, DefKind::Assign, S);
-        b.emit_scope_exit(S);
-
-        let func = b.build();
-        let plan = run_arc_pass(&func);
-        assert!(plan.all_ops().is_empty());
+        // 13. value_types_emit_zero_arc_ops
+        let (_, p, _, _) = run_scoped("value_types", &[("x", false, true)], |b| {
+            decl(b, V0, None);
+            consume(b, V0);
+            b.emit_def(V0, None, DefKind::Assign, S);
+            vec![]
+        });
+        assert!(p.all_ops().is_empty());
     }
 }

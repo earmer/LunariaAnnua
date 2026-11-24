@@ -8,461 +8,242 @@
 //! 5. `processScope` reverse-order destructor emission on `ScopeExit`, `Return`, and `EarlyExit`
 
 use crate::cursor::find_cursors;
-use crate::ir::{CfgFunction, CfgInstr, DefKind, UseKind, VarId};
-use crate::liveness::{is_first_write, is_last_read};
+use crate::ir::{CfgFunction, CfgInstr, DefKind, Span, UseKind, VarId};
+use crate::liveness::{is_first_write, is_last_read, reach_two_state};
 use crate::ops::{AnnotatedInstr, ArcOp, ArcPlan, ArcStats};
 
-/// Lexical scope frame tracking managed variables in declaration order.
-#[derive(Debug, Default)]
-struct ScopeFrame {
-    vars: Vec<(VarId, usize)>,
+struct PassCtx<'a> {
+    func: &'a CfgFunction,
+    cursors: Vec<VarId>,
+    annotations: Vec<AnnotatedInstr>,
+    moved_pcs: Vec<Vec<(usize, Span)>>,
+    has_destroy: Vec<bool>,
+    stats: ArcStats,
+}
+
+impl<'a> PassCtx<'a> {
+    fn new(func: &'a CfgFunction) -> Self {
+        let annotations = (0..func.instrs.len())
+            .map(|pc| AnnotatedInstr {
+                pc,
+                before: Vec::new(),
+                ops: Vec::new(),
+                after: Vec::new(),
+                is_first_write: false,
+            })
+            .collect();
+        Self {
+            func,
+            cursors: find_cursors(func),
+            annotations,
+            moved_pcs: vec![Vec::new(); func.vars.len()],
+            has_destroy: vec![false; func.vars.len()],
+            stats: ArcStats::default(),
+        }
+    }
+
+    fn emit_move_or_copy(&mut self, var: VarId, dst: Option<VarId>, pc: usize, span: Span) {
+        let info = self.func.var_info(var);
+        let can_move = !info.is_param || info.is_sink_param;
+        if !self.cursors.contains(&var) && is_last_read(self.func, var, pc) && can_move {
+            self.annotations[pc].ops.push(ArcOp::Sink {
+                src: var,
+                dst,
+                span,
+            });
+            self.moved_pcs[var.index()].push((pc, span));
+            self.stats.sinks += 1;
+        } else {
+            self.annotations[pc].ops.push(ArcOp::Copy {
+                var,
+                span,
+            });
+            self.stats.copies += 1;
+        }
+    }
+
+    fn destroy_vars(
+        &mut self,
+        vars: &[(VarId, usize)],
+        pc: usize,
+        span: Span,
+        skip_if_moved: Option<VarId>,
+        to_after: bool,
+    ) {
+        for &(var, decl_pc) in vars.iter().rev() {
+            let moved = &self.moved_pcs[var.index()];
+            let suppressed = (skip_if_moved == Some(var) && moved.iter().any(|&(p, _)| p == pc))
+                || !reach_two_state(self.func, var, decl_pc, true, pc, moved, true);
+            if suppressed {
+                self.stats.suppressed_destroys += 1;
+            } else {
+                let op = ArcOp::Destroy {
+                    var,
+                    span,
+                };
+                let target = if to_after {
+                    &mut self.annotations[pc].after
+                } else {
+                    &mut self.annotations[pc].ops
+                };
+                target.push(op);
+                self.has_destroy[var.index()] = true;
+                self.stats.destroys += 1;
+            }
+        }
+    }
+
+    fn process_scopes(&mut self) {
+        let root_vars: Vec<(VarId, usize)> = self
+            .func
+            .vars
+            .iter()
+            .filter(|v| {
+                v.is_managed && v.is_param && v.is_sink_param && !self.cursors.contains(&v.id)
+            })
+            .map(|v| (v.id, 0))
+            .collect();
+        let mut scopes = vec![root_vars];
+
+        for (pc, instr) in self.func.instrs.iter().enumerate() {
+            match instr {
+                CfgInstr::ScopeEnter {
+                    ..
+                } => scopes.push(Vec::new()),
+                CfgInstr::Def {
+                    dst,
+                    kind: DefKind::Decl,
+                    ..
+                } => {
+                    if self.func.var_info(*dst).is_managed
+                        && !self.cursors.contains(dst)
+                        && let Some(frame) = scopes.last_mut()
+                        && !frame.iter().any(|(v, _)| v == dst)
+                    {
+                        frame.push((*dst, pc));
+                    }
+                }
+                CfgInstr::ScopeExit {
+                    span,
+                } => {
+                    if let Some(frame) = scopes.pop() {
+                        self.destroy_vars(&frame, pc, *span, None, false);
+                    }
+                }
+                CfgInstr::Return {
+                    span,
+                    ..
+                }
+                | CfgInstr::EarlyExit {
+                    span,
+                } => {
+                    let (skip, to_after) = if let CfgInstr::Return {
+                        value,
+                        ..
+                    } = instr
+                    {
+                        (*value, true)
+                    } else {
+                        (None, false)
+                    };
+                    for frame in scopes.iter().rev() {
+                        self.destroy_vars(frame, pc, *span, skip, to_after);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Runs the complete compile-time ARC optimization pass on `func`.
 #[must_use]
 pub fn run_arc_pass(func: &CfgFunction) -> ArcPlan {
-    let cursors = find_cursors(func);
-    let len = func.instrs.len();
+    let mut ctx = PassCtx::new(func);
 
-    let mut annotations: Vec<AnnotatedInstr> = (0..len)
-        .map(|pc| AnnotatedInstr {
-            pc,
-            before: Vec::new(),
-            ops: Vec::new(),
-            after: Vec::new(),
-            is_first_write: false,
-        })
-        .collect();
-
-    // Track per-variable PCs where the variable is sunk/moved.
-    let mut moved_pcs: Vec<Vec<usize>> = vec![Vec::new(); func.vars.len()];
-    // Track per-variable whether a Destroy was emitted at any exit point.
-    let mut has_destroy: Vec<bool> = vec![false; func.vars.len()];
-
-    let mut stats = ArcStats::default();
-
-    // Phase 1: Analyze Uses and Defs (nfFirstWrite, isCursor, isLastReadImpl -> Sink vs Copy).
+    // Phase 1: Analyze Uses, Defs, and Returns (nfFirstWrite, isCursor, isLastReadImpl).
     for (pc, instr) in func.instrs.iter().enumerate() {
         match instr {
             CfgInstr::Use {
                 var,
-                kind,
+                kind: UseKind::Consume,
                 span,
             } => {
-                let info = func.var_info(*var);
-                if !info.is_managed || cursors.contains(var) {
-                    continue;
-                }
-                if matches!(kind, UseKind::Consume) {
-                    if is_last_read(func, *var, pc) && can_move_var(func, *var) {
-                        annotations[pc].ops.push(ArcOp::Sink {
-                            src: *var,
-                            dst: None,
-                            span: *span,
-                        });
-                        moved_pcs[var.index()].push(pc);
-                        stats.sinks += 1;
-                    } else {
-                        annotations[pc].ops.push(ArcOp::Copy {
-                            var: *var,
-                            span: *span,
-                        });
-                        stats.copies += 1;
-                    }
+                if func.var_info(*var).is_managed && !ctx.cursors.contains(var) {
+                    ctx.emit_move_or_copy(*var, None, pc, *span);
                 }
             }
             CfgInstr::Def {
                 dst,
                 src,
-                kind: _,
                 span,
-            } => {
-                let dst_info = func.var_info(*dst);
-                if !dst_info.is_managed {
-                    continue;
-                }
-
-                // Cursor binding: zero-overhead borrow, no RC_INC, no Destroy.
-                if cursors.contains(dst) {
+                ..
+            } if func.var_info(*dst).is_managed => {
+                if ctx.cursors.contains(dst) {
                     if let Some(s) = src {
-                        annotations[pc].ops.push(ArcOp::CursorBorrow {
+                        ctx.annotations[pc].ops.push(ArcOp::CursorBorrow {
                             dst: *dst,
                             src: *s,
                             span: *span,
                         });
-                        annotations[pc].is_first_write = true;
-                        stats.cursor_borrows += 1;
-                        stats.first_writes += 1;
+                        ctx.annotations[pc].is_first_write = true;
+                        ctx.stats.cursor_borrows += 1;
+                        ctx.stats.first_writes += 1;
                     }
                     continue;
                 }
 
-                // Rule 1: `nfFirstWrite` — skip Destroy(dst) on guaranteed first write.
                 let first_write = is_first_write(func, *dst, pc);
-                annotations[pc].is_first_write = first_write;
+                ctx.annotations[pc].is_first_write = first_write;
                 if first_write {
-                    stats.first_writes += 1;
+                    ctx.stats.first_writes += 1;
                 } else {
-                    annotations[pc].before.push(ArcOp::Destroy {
+                    ctx.annotations[pc].before.push(ArcOp::Destroy {
                         var: *dst,
                         span: *span,
                     });
-                    has_destroy[dst.index()] = true;
-                    stats.destroys += 1;
+                    ctx.has_destroy[dst.index()] = true;
+                    ctx.stats.destroys += 1;
                 }
 
-                // Rule 2: RHS source variable — Sink on last read, otherwise Copy.
-                if let Some(s) = src {
-                    let src_info = func.var_info(*s);
-                    if src_info.is_managed {
-                        if !cursors.contains(s)
-                            && is_last_read(func, *s, pc)
-                            && can_move_var(func, *s)
-                        {
-                            annotations[pc].ops.push(ArcOp::Sink {
-                                src: *s,
-                                dst: Some(*dst),
-                                span: *span,
-                            });
-                            moved_pcs[s.index()].push(pc);
-                            stats.sinks += 1;
-                        } else {
-                            annotations[pc].ops.push(ArcOp::Copy {
-                                var: *s,
-                                span: *span,
-                            });
-                            stats.copies += 1;
-                        }
-                    }
+                if let Some(s) = src
+                    && func.var_info(*s).is_managed
+                {
+                    ctx.emit_move_or_copy(*s, Some(*dst), pc, *span);
                 }
             }
             CfgInstr::Return {
-                value,
+                value: Some(ret_var),
                 span,
-            } => {
-                if let Some(ret_var) = value {
-                    let info = func.var_info(*ret_var);
-                    if info.is_managed {
-                        if !cursors.contains(ret_var)
-                            && is_last_read(func, *ret_var, pc)
-                            && can_move_var(func, *ret_var)
-                        {
-                            annotations[pc].ops.push(ArcOp::Sink {
-                                src: *ret_var,
-                                dst: None,
-                                span: *span,
-                            });
-                            moved_pcs[ret_var.index()].push(pc);
-                            stats.sinks += 1;
-                        } else {
-                            annotations[pc].ops.push(ArcOp::Copy {
-                                var: *ret_var,
-                                span: *span,
-                            });
-                            stats.copies += 1;
-                        }
-                    }
-                }
+            } if func.var_info(*ret_var).is_managed => {
+                ctx.emit_move_or_copy(*ret_var, None, pc, *span);
             }
-            CfgInstr::Kill {
-                ..
-            }
-            | CfgInstr::Goto {
-                ..
-            }
-            | CfgInstr::Fork {
-                ..
-            }
-            | CfgInstr::Loop {
-                ..
-            }
-            | CfgInstr::EarlyExit {
-                ..
-            }
-            | CfgInstr::ScopeEnter {
-                ..
-            }
-            | CfgInstr::ScopeExit {
-                ..
-            } => {}
+            _ => {}
         }
     }
 
-    // Phase 2: `processScope` — reverse-order destructor emission on ScopeExit, Return, EarlyExit.
-    process_scopes(func, &cursors, &moved_pcs, &mut annotations, &mut has_destroy, &mut stats);
+    // Phase 2: `processScope` — reverse-order destructor emission on exits.
+    ctx.process_scopes();
 
-    // Phase 3: `wasMoved` zeroing — for any variable that was sunk AND still has a
-    // reachable `Destroy` (e.g., moved on only one branch of an `if/else`), emit `WasMoved`
-    // right after the `Sink` to prevent double-free.
-    for (var_idx, sink_list) in moved_pcs.iter().enumerate() {
-        if sink_list.is_empty() || !has_destroy[var_idx] {
+    // Phase 3: `wasMoved` zeroing for partially moved variables that still have a Destroy.
+    for (var_idx, sink_list) in ctx.moved_pcs.iter().enumerate() {
+        if sink_list.is_empty() || !ctx.has_destroy[var_idx] {
             continue;
         }
         let var = VarId(var_idx as u32);
-        for &sink_pc in sink_list {
-            let span = instr_span(&func.instrs[sink_pc]);
-            annotations[sink_pc].after.push(ArcOp::WasMoved {
+        for &(sink_pc, span) in sink_list {
+            ctx.annotations[sink_pc].after.push(ArcOp::WasMoved {
                 var,
                 span,
             });
-            stats.was_moved += 1;
+            ctx.stats.was_moved += 1;
         }
     }
 
     ArcPlan {
         function_name: func.name.clone(),
-        annotations,
-        cursors,
-        stats,
-    }
-}
-
-/// Returns `true` if `var` is owned by this function and therefore eligible to be moved/sunk.
-/// Non-sink parameters are borrowed from the caller and must not be moved out of.
-fn can_move_var(func: &CfgFunction, var: VarId) -> bool {
-    let info = func.var_info(var);
-    !info.is_param || info.is_sink_param
-}
-
-/// Emits reverse-order `Destroy` operations on `ScopeExit`, `Return`, and `EarlyExit`.
-fn process_scopes(
-    func: &CfgFunction,
-    cursors: &[VarId],
-    moved_pcs: &[Vec<usize>],
-    annotations: &mut [AnnotatedInstr],
-    has_destroy: &mut [bool],
-    stats: &mut ArcStats,
-) {
-    // Implicit root frame for owned (`sink`) parameters.
-    let mut root_frame = ScopeFrame::default();
-    for info in &func.vars {
-        if info.is_managed && info.is_param && info.is_sink_param && !cursors.contains(&info.id) {
-            root_frame.vars.push((info.id, 0));
-        }
-    }
-    let mut scopes = vec![root_frame];
-
-    for (pc, instr) in func.instrs.iter().enumerate() {
-        match instr {
-            CfgInstr::ScopeEnter {
-                ..
-            } => {
-                scopes.push(ScopeFrame::default());
-            }
-            CfgInstr::Def {
-                dst,
-                kind: DefKind::Decl,
-                ..
-            } => {
-                let info = func.var_info(*dst);
-                if info.is_managed
-                    && !cursors.contains(dst)
-                    && let Some(frame) = scopes.last_mut()
-                    && !frame.vars.iter().any(|(v, _)| v == dst)
-                {
-                    frame.vars.push((*dst, pc));
-                }
-            }
-            CfgInstr::ScopeExit {
-                span,
-            } => {
-                if let Some(frame) = scopes.pop() {
-                    for &(var, decl_pc) in frame.vars.iter().rev() {
-                        if can_reach_live_at(func, var, decl_pc, pc, &moved_pcs[var.index()]) {
-                            annotations[pc].ops.push(ArcOp::Destroy {
-                                var,
-                                span: *span,
-                            });
-                            has_destroy[var.index()] = true;
-                            stats.destroys += 1;
-                        } else {
-                            stats.suppressed_destroys += 1;
-                        }
-                    }
-                }
-            }
-            CfgInstr::Return {
-                value,
-                span,
-            } => {
-                for frame in scopes.iter().rev() {
-                    for &(var, decl_pc) in frame.vars.iter().rev() {
-                        // If this Return itself sunk `var`, do not destroy it.
-                        if *value == Some(var) && moved_pcs[var.index()].contains(&pc) {
-                            stats.suppressed_destroys += 1;
-                            continue;
-                        }
-                        if can_reach_live_at(func, var, decl_pc, pc, &moved_pcs[var.index()]) {
-                            annotations[pc].after.push(ArcOp::Destroy {
-                                var,
-                                span: *span,
-                            });
-                            has_destroy[var.index()] = true;
-                            stats.destroys += 1;
-                        } else {
-                            stats.suppressed_destroys += 1;
-                        }
-                    }
-                }
-            }
-            CfgInstr::EarlyExit {
-                span,
-            } => {
-                for frame in scopes.iter().rev() {
-                    for &(var, decl_pc) in frame.vars.iter().rev() {
-                        if can_reach_live_at(func, var, decl_pc, pc, &moved_pcs[var.index()]) {
-                            annotations[pc].ops.push(ArcOp::Destroy {
-                                var,
-                                span: *span,
-                            });
-                            has_destroy[var.index()] = true;
-                            stats.destroys += 1;
-                        } else {
-                            stats.suppressed_destroys += 1;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Forward 2-state reachability check: can execution reach `target_pc` from `decl_pc`
-/// with `var` still holding a live (unmoved, unkilled) value?
-fn can_reach_live_at(
-    func: &CfgFunction,
-    var: VarId,
-    decl_pc: usize,
-    target_pc: usize,
-    var_moved_pcs: &[usize],
-) -> bool {
-    let len = func.instrs.len();
-    if decl_pc >= len || target_pc >= len {
-        return false;
-    }
-
-    let mut visited = vec![[false; 2]; len];
-    let mut stack = vec![(decl_pc, true)];
-
-    while let Some((pc, mut live)) = stack.pop() {
-        if pc >= len {
-            continue;
-        }
-        let state_idx = usize::from(live);
-        if visited[pc][state_idx] {
-            continue;
-        }
-        visited[pc][state_idx] = true;
-
-        if pc == target_pc {
-            if live {
-                return true;
-            }
-            continue;
-        }
-
-        if var_moved_pcs.contains(&pc) {
-            live = false;
-        }
-
-        match &func.instrs[pc] {
-            CfgInstr::Def {
-                dst,
-                ..
-            } => {
-                if *dst == var {
-                    live = true;
-                }
-                stack.push((pc + 1, live));
-            }
-            CfgInstr::Kill {
-                var: k,
-                ..
-            } => {
-                if *k == var {
-                    live = false;
-                }
-                stack.push((pc + 1, live));
-            }
-            CfgInstr::Goto {
-                target,
-                ..
-            } => {
-                stack.push((*target, live));
-            }
-            CfgInstr::Fork {
-                target,
-                ..
-            }
-            | CfgInstr::Loop {
-                target,
-                ..
-            } => {
-                stack.push((*target, live));
-                stack.push((pc + 1, live));
-            }
-            CfgInstr::Return {
-                ..
-            }
-            | CfgInstr::EarlyExit {
-                ..
-            } => {}
-            CfgInstr::Use {
-                ..
-            }
-            | CfgInstr::ScopeEnter {
-                ..
-            }
-            | CfgInstr::ScopeExit {
-                ..
-            } => {
-                stack.push((pc + 1, live));
-            }
-        }
-    }
-
-    false
-}
-
-fn instr_span(instr: &CfgInstr) -> crate::ir::Span {
-    match instr {
-        CfgInstr::Use {
-            span,
-            ..
-        }
-        | CfgInstr::Def {
-            span,
-            ..
-        }
-        | CfgInstr::Kill {
-            span,
-            ..
-        }
-        | CfgInstr::Goto {
-            span,
-            ..
-        }
-        | CfgInstr::Fork {
-            span,
-            ..
-        }
-        | CfgInstr::Loop {
-            span,
-            ..
-        }
-        | CfgInstr::Return {
-            span,
-            ..
-        }
-        | CfgInstr::EarlyExit {
-            span,
-        }
-        | CfgInstr::ScopeEnter {
-            span,
-        }
-        | CfgInstr::ScopeExit {
-            span,
-        } => *span,
+        annotations: ctx.annotations,
+        cursors: ctx.cursors,
+        stats: ctx.stats,
     }
 }

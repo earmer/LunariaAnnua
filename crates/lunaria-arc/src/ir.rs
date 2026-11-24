@@ -132,6 +132,33 @@ pub enum CfgInstr {
     },
 }
 
+impl CfgInstr {
+    /// Returns `(primary_next_pc, optional_branch_pc)` for CFG traversal.
+    pub(crate) fn next_pcs(&self, pc: usize) -> (Option<usize>, Option<usize>) {
+        match self {
+            Self::Goto {
+                target,
+                ..
+            } => (Some(*target), None),
+            Self::Fork {
+                target,
+                ..
+            }
+            | Self::Loop {
+                target,
+                ..
+            } => (Some(pc + 1), Some(*target)),
+            Self::Return {
+                ..
+            }
+            | Self::EarlyExit {
+                ..
+            } => (None, None),
+            _ => (Some(pc + 1), None),
+        }
+    }
+}
+
 /// A complete linearized CFG for a single function.
 #[derive(Debug, Clone)]
 pub struct CfgFunction {
@@ -194,17 +221,7 @@ impl CfgBuilder {
         is_managed: bool,
         is_mutable: bool,
     ) -> VarId {
-        let id = VarId(self.vars.len() as u32);
-        self.vars.push(VarInfo {
-            id,
-            name: name.into(),
-            is_managed,
-            is_mutable,
-            is_param: false,
-            is_sink_param: false,
-            aliases: Vec::new(),
-        });
-        id
+        self.add_var(name, is_managed, is_mutable, false, false)
     }
 
     /// Declares a function parameter and returns its [`VarId`].
@@ -215,13 +232,24 @@ impl CfgBuilder {
         is_mutable: bool,
         is_sink_param: bool,
     ) -> VarId {
+        self.add_var(name, is_managed, is_mutable, true, is_sink_param)
+    }
+
+    fn add_var(
+        &mut self,
+        name: impl Into<String>,
+        is_managed: bool,
+        is_mutable: bool,
+        is_param: bool,
+        is_sink_param: bool,
+    ) -> VarId {
         let id = VarId(self.vars.len() as u32);
         self.vars.push(VarInfo {
             id,
             name: name.into(),
             is_managed,
             is_mutable,
-            is_param: true,
+            is_param,
             is_sink_param,
             aliases: Vec::new(),
         });
@@ -282,41 +310,44 @@ impl CfgBuilder {
 
     /// Emits an unconditional `Goto` to `label`.
     pub fn emit_goto(&mut self, label: LabelId, span: Span) -> usize {
-        let idx = self.push_instr(CfgInstr::Goto {
-            target: 0,
-            span,
-        });
-        self.patches.push(PendingPatch {
-            instr_idx: idx,
+        self.emit_jump(
+            CfgInstr::Goto {
+                target: 0,
+                span,
+            },
             label,
-        });
-        idx
+        )
     }
 
     /// Emits a conditional `Fork` to `label` (falls through to `pc + 1`).
     pub fn emit_fork(&mut self, label: LabelId, span: Span) -> usize {
-        let idx = self.push_instr(CfgInstr::Fork {
-            target: 0,
-            span,
-        });
-        self.patches.push(PendingPatch {
-            instr_idx: idx,
+        self.emit_jump(
+            CfgInstr::Fork {
+                target: 0,
+                span,
+            },
             label,
-        });
-        idx
+        )
     }
 
     /// Emits a `Loop` back-edge to `label` (and exits to `pc + 1`).
     pub fn emit_loop(&mut self, label: LabelId, span: Span) -> usize {
-        let idx = self.push_instr(CfgInstr::Loop {
-            target: 0,
-            span,
-        });
+        self.emit_jump(
+            CfgInstr::Loop {
+                target: 0,
+                span,
+            },
+            label,
+        )
+    }
+
+    fn emit_jump(&mut self, instr: CfgInstr, label: LabelId) -> usize {
+        let instr_idx = self.push_instr(instr);
         self.patches.push(PendingPatch {
-            instr_idx: idx,
+            instr_idx,
             label,
         });
-        idx
+        instr_idx
     }
 
     /// Emits a `Return` instruction.
