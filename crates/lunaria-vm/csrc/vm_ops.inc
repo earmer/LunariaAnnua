@@ -131,6 +131,30 @@ OP_END()
 JMP_COND(OP_JMP_IF, op_jmp_if, base[a] != 0u)
 JMP_COND(OP_JMP_IF_NOT, op_jmp_if_not, base[a] == 0u)
 
+#define JMP_UNLESS_CMP(op_enum, fn_name, cmp)                                     \
+    OP_BEGIN(op_enum, fn_name)                                                     \
+    uint32_t insn = *pc;                                                           \
+    uint8_t a = LUNARIA_INSN_A(insn);                                              \
+    uint8_t b = LUNARIA_INSN_B(insn);                                              \
+    const uint32_t *aux = pc + 1;                                                 \
+    if (LUNARIA_UNLIKELY(aux >= code_end || a >= regs_left || b >= regs_left)) {    \
+        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                    \
+    }                                                                              \
+    const uint32_t *next = aux + 1;                                               \
+    if (!(cmp)) {                                                                  \
+        int64_t target = (int64_t)(aux - ctx->code_base) + LUNARIA_INSN_SD(*aux);  \
+        if (LUNARIA_UNLIKELY(!pc_in_bounds(ctx, target))) {                        \
+            return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);                \
+        }                                                                          \
+        next = ctx->code_base + target;                                            \
+    }                                                                              \
+    DISPATCH_TO(next);                                                             \
+    OP_END()
+
+JMP_UNLESS_CMP(OP_JMP_UNLESS_EQ, op_jmp_unless_eq, base[a] == base[b])
+JMP_UNLESS_CMP(OP_JMP_UNLESS_LT_I64, op_jmp_unless_lt_i64, (int64_t)base[a] < (int64_t)base[b])
+JMP_UNLESS_CMP(OP_JMP_UNLESS_LE_I64, op_jmp_unless_le_i64, (int64_t)base[a] <= (int64_t)base[b])
+
 OP_BEGIN(OP_JMP_BACK, op_jmp_back)
     fuel -= 1;
     if (LUNARIA_UNLIKELY(fuel <= 0)) {
@@ -350,3 +374,4 @@ OP_END()
 
 #undef BINOP_ABC
 #undef JMP_COND
+#undef JMP_UNLESS_CMP

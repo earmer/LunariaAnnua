@@ -260,6 +260,18 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
 
     pub(super) fn patch_jump_ad(&mut self, jmp_pc: usize, cond_reg: u8, target_pc: usize) {
         let offset = (target_pc as isize - jmp_pc as isize) as i16;
+        let cmp = self.cg.code[jmp_pc - 1];
+        let branch = match cmp.opcode() {
+            Some(Opcode::CmpEq) => Some(Opcode::JmpUnlessEq),
+            Some(Opcode::CmpLtI64) => Some(Opcode::JmpUnlessLtI64),
+            Some(Opcode::CmpLeI64) => Some(Opcode::JmpUnlessLeI64),
+            _ => None,
+        };
+        if let Some(branch) = branch.filter(|_| cmp.a() == cond_reg) {
+            self.cg.code[jmp_pc - 1] = Instruction::abc(branch, cmp.b(), cmp.c(), 0);
+            self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::Nop, 0, offset);
+            return;
+        }
         self.cg.code[jmp_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, offset);
     }
 

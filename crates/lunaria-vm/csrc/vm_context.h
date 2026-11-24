@@ -61,7 +61,10 @@ enum LunariaOpcode {
     OP_WEAK_NEW     = 0x1D,
     OP_WEAK_UPGRADE = 0x1E,
     OP_ARENA_ALLOC  = 0x1F,
-    OP_COUNT        = 0x20
+    OP_JMP_UNLESS_EQ     = 0x20,
+    OP_JMP_UNLESS_LT_I64 = 0x21,
+    OP_JMP_UNLESS_LE_I64 = 0x22,
+    OP_COUNT            = 0x23
 };
 
 typedef struct VmContext VmContext;

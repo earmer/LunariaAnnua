@@ -67,6 +67,9 @@ define_opcodes!(
     WeakNew = 0x1D,
     WeakUpgrade = 0x1E,
     ArenaAlloc = 0x1F,
+    JmpUnlessEq = 0x20,
+    JmpUnlessLtI64 = 0x21,
+    JmpUnlessLeI64 = 0x22,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -75,6 +78,9 @@ define_opcodes!(
 /// - `ABC`: `[ C: u8 (24..31) ][ B: u8 (16..23) ][ A: u8 (8..15) ][ Op: u8 (0..7) ]`
 /// - `AD`:  `[ D: u16/i16 (16..31) ][ A: u8 (8..15) ][ Op: u8 (0..7) ]`
 /// - `E`:   `[ E: i24 (8..31) ][ Op: u8 (0..7) ]`
+///
+/// `JmpUnless*` compares registers A and B, then branches on false. The following
+/// word holds the signed D displacement relative to that word.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instruction(pub u32);

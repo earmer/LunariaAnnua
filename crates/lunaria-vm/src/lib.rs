@@ -199,6 +199,15 @@ mod tests {
     }
 
     #[test]
+    fn compare_branches_check_aux_and_taken_target() {
+        let branch = abc(JmpUnlessLtI64, 0, 1, 0);
+        let bad_target = Instruction::ad_signed(Nop, 0, i16::MAX);
+        run_code(vec![branch], VmStatus::TrapOob);
+        run_code(vec![branch, bad_target, halt()], VmStatus::TrapOob);
+        run_code(vec![imm(0, -1), branch, bad_target, halt()], VmStatus::Ok);
+    }
+
+    #[test]
     fn arc_heap_and_sso_strings() {
         let mut heap = ArcHeap::new();
 

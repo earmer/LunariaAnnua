@@ -148,7 +148,10 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_WEAK_NEW]     = op_weak_new,
     [OP_WEAK_UPGRADE] = op_weak_upgrade,
     [OP_ARENA_ALLOC]  = op_arena_alloc,
-    [32 ... 255]      = op_invalid
+    [OP_JMP_UNLESS_EQ]     = op_jmp_unless_eq,
+    [OP_JMP_UNLESS_LT_I64] = op_jmp_unless_lt_i64,
+    [OP_JMP_UNLESS_LE_I64] = op_jmp_unless_le_i64,
+    [OP_COUNT ... 255]     = op_invalid
 };
 
 uint32_t lunaria_vm_run(VmContext *ctx) {
@@ -185,7 +188,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_JMP, &&L_OP_JMP_IF, &&L_OP_JMP_IF_NOT, &&L_OP_JMP_BACK,
         &&L_OP_CALL, &&L_OP_RET, &&L_OP_CALL_HOST, &&L_OP_YIELD,
         &&L_OP_CTX_PUSH, &&L_OP_CTX_POP, &&L_OP_ARC_ALLOC, &&L_OP_RC_INC,
-        &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC
+        &&L_OP_RC_DEC, &&L_OP_WEAK_NEW, &&L_OP_WEAK_UPGRADE, &&L_OP_ARENA_ALLOC,
+        &&L_OP_JMP_UNLESS_EQ, &&L_OP_JMP_UNLESS_LT_I64, &&L_OP_JMP_UNLESS_LE_I64
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {
@@ -224,11 +228,12 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
 #define DISPATCH_TO(next_pc)                                                       \
     do {                                                                           \
         pc = (next_pc);                                                            \
-        continue;                                                                  \
+        goto dispatch;                                                             \
     } while (0)
 #define DISPATCH_NEXT() DISPATCH_TO(pc + 1)
 
     for (;;) {
+    dispatch:
         if (LUNARIA_UNLIKELY(pc < ctx->code_base || pc >= code_end)) {
             return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
         }
