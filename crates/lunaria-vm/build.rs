@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=csrc/vm_context.h");
+    println!("cargo:rerun-if-changed=csrc/vm_ops.inc");
     println!("cargo:rerun-if-changed=csrc/vm_dispatch.c");
 
     let mut build = cc::Build::new();
