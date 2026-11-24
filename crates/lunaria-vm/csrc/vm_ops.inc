@@ -195,26 +195,23 @@ OP_BEGIN(OP_CALL, op_call)
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
     FuncEntry entry = ctx->func_table[func_id];
-    uint32_t old_base_offset = (uint32_t)(base - ctx->regs_base);
-    uint64_t new_base_offset = (uint64_t)old_base_offset + (uint64_t)win_off;
-    if (LUNARIA_UNLIKELY(new_base_offset + (uint64_t)entry.max_stack_size > (uint64_t)ctx->regs_cap ||
+    if (LUNARIA_UNLIKELY((uint64_t)win_off + entry.max_stack_size > regs_left ||
                          entry.entry_pc >= ctx->code_len)) {
         return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
     }
 
     CallFrame *frame = &ctx->frames_base[ctx->frame_count++];
-    frame->func_id = func_id;
-    frame->base_offset = old_base_offset;
-    frame->saved_pc = (uint32_t)((pc + 1) - ctx->code_base);
-    frame->ret_reg = ret_reg;
-    frame->_pad[0] = 0;
-    frame->_pad[1] = 0;
-    frame->_pad[2] = 0;
+    *frame = (CallFrame){
+        .func_id = func_id,
+        .base_offset = ctx->base_offset,
+        .saved_pc = (uint32_t)((pc + 1) - ctx->code_base),
+        .ret_reg = ret_reg
+    };
 
     /* Re-anchor register window */
-    ctx->base_offset = (uint32_t)new_base_offset;
+    ctx->base_offset += win_off;
     base = ctx->regs_base + ctx->base_offset;
-    regs_left = ctx->regs_cap - ctx->base_offset;
+    regs_left -= win_off;
     DISPATCH_TO(ctx->code_base + entry.entry_pc);
 OP_END()
 

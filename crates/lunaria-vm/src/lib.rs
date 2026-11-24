@@ -184,18 +184,22 @@ mod tests {
     fn dispatch_checks_fallthrough_and_shifted_register_window() {
         run_code(vec![abc(Nop, 0, 0, 0)], VmStatus::TrapOob);
 
-        let mut vm = Vm::with_config(
-            &Module::new(
-                vec![fn_meta(2, 0, 1)],
-                vec![],
-                vec![abc(Call, 1, 0, 0), halt(), imm(1, 9), abc(Ret, 0, 0, 0)],
-            ),
-            VmConfig {
-                regs_cap: 2,
-                ..VmConfig::default()
-            },
-        );
-        assert_eq!(vm.run(0), VmStatus::TrapOob);
+        for (frame_slots, dst, status) in
+            [(1, 0, VmStatus::Ok), (1, 1, VmStatus::TrapOob), (2, 0, VmStatus::TrapOob)]
+        {
+            let mut vm = Vm::with_config(
+                &Module::new(
+                    vec![fn_meta(2, 0, frame_slots)],
+                    vec![],
+                    vec![abc(Call, 1, 0, 0), halt(), imm(dst, 9), abc(Ret, 0, 0, 0)],
+                ),
+                VmConfig {
+                    regs_cap: 2,
+                    ..VmConfig::default()
+                },
+            );
+            assert_eq!(vm.run(0), status);
+        }
     }
 
     #[test]
