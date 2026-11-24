@@ -1,5 +1,7 @@
 //! Expression and call-site bytecode emission.
 
+use std::ops::Range;
+
 use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, UnaryOp};
 use lunaria_vm::Opcode;
 
@@ -80,17 +82,40 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             } => {
                 let sty = self.expr_type(expr_id);
                 let width = self.cg.slot_width(&sty).max(1);
-                self.emit_zero_range(dst, width);
+                let mut field_values = Vec::new();
                 for &fid in self.module.arena.slice(fields) {
                     if let AstNode::StructLitField {
                         name,
                         value,
                     } = *self.module.arena.get(fid)
-                        && let Some((off, _)) =
+                        && let Some((off, ty)) =
                             self.cg.field_slot_offset(&sty, self.module.interner.resolve(name))
                     {
-                        self.emit_expr_into(value, dst + off)?;
+                        field_values.push((off, ty, value));
                     }
+                }
+                let mut filled = [false; 256];
+                let destination = dst..dst.saturating_add(width);
+                // Field expressions can observe the initial zeroes when rebuilding a local.
+                if field_values
+                    .iter()
+                    .all(|&(_, _, value)| self.is_pure_operand(value, Some(&destination)))
+                {
+                    for &(off, ref ty, value) in &field_values {
+                        if self.cg.slot_width(ty) == 1
+                            && self.cg.slot_width(&self.expr_type(value)) == 1
+                        {
+                            filled[usize::from(off)] = true;
+                        }
+                    }
+                }
+                for off in 0..width {
+                    if !filled[usize::from(off)] {
+                        self.imm(dst + off, 0);
+                    }
+                }
+                for (off, _, value) in field_values {
+                    self.emit_expr_into(value, dst + off)?;
                 }
             }
             AstNode::FieldAccess {
@@ -143,7 +168,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             let left = scalar
                 .then(|| this.resolve_lvalue_reg(lhs))
                 .flatten()
-                .filter(|_| this.is_pure_operand(rhs));
+                .filter(|_| this.is_pure_operand(rhs, None));
             let right = scalar.then(|| this.resolve_lvalue_reg(rhs)).flatten();
             if scalar
                 && !this.expr_type(lhs).is_float()
@@ -221,7 +246,13 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
         self.resolve_lvalue_reg(id).filter(|_| self.cg.slot_width(&self.expr_type(id)) == 1)
     }
 
-    fn is_pure_operand(&self, id: AstId) -> bool {
+    fn is_pure_operand(&self, id: AstId, overwritten: Option<&Range<u8>>) -> bool {
+        if let Some(range) = overwritten
+            && let Some(src) = self.resolve_lvalue_reg(id)
+        {
+            let width = self.cg.slot_width(&self.expr_type(id)).max(1);
+            return src >= range.end || src.saturating_add(width) <= range.start;
+        }
         match *self.module.arena.get(id) {
             AstNode::Ident(_) | AstNode::IntLit(_) | AstNode::FloatLit(_) | AstNode::BoolLit(_) => {
                 true
@@ -233,12 +264,16 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             | AstNode::FieldAccess {
                 object: operand,
                 ..
-            } => self.is_pure_operand(operand),
+            } => self.is_pure_operand(operand, overwritten),
             AstNode::Binary {
+                op,
                 lhs,
                 rhs,
-                ..
-            } => self.is_pure_operand(lhs) && self.is_pure_operand(rhs),
+            } => {
+                (op != BinOp::Div || overwritten.is_none())
+                    && self.is_pure_operand(lhs, overwritten)
+                    && self.is_pure_operand(rhs, overwritten)
+            }
             _ => false,
         }
     }

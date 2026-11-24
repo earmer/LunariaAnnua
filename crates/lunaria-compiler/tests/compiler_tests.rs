@@ -77,6 +77,24 @@ end
 "#,
         ),
         (
+            12,
+            r#"
+struct Pair
+    x: i64
+    y: i64
+end
+
+pub fn main() -> i64
+    var pair = Pair{ x = 5, y = 7 }
+    pair = Pair{ x = pair.y + 1 }
+    let a = pair.x + pair.y
+    pair = Pair{ x = 6, y = 8 }
+    pair = Pair{ x = 2 }
+    return a * 10 + pair.x + pair.y
+end
+"#,
+        ),
+        (
             36,
             r#"
 struct Vec2
