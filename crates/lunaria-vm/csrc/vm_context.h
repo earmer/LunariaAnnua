@@ -27,42 +27,47 @@ extern "C" {
 #define LUNARIA_INSN_SD(insn) ((int16_t)(((insn) >> 16) & 0xFFFFu))
 #define LUNARIA_INSN_E(insn)  ((int32_t)(insn) >> 8)
 
-/* Opcodes */
+/* Opcode table: X(ENUM, VALUE, HANDLER) */
+#define LUNARIA_OPCODES(X)                  \
+    X(OP_NOP,          0x00, op_nop)          \
+    X(OP_HALT,         0x01, op_halt)         \
+    X(OP_MOV,          0x02, op_mov)          \
+    X(OP_LOAD_IMM,     0x03, op_load_imm)     \
+    X(OP_LOAD_CONST,   0x04, op_load_const)   \
+    X(OP_ADD_I64,      0x05, op_add_i64)      \
+    X(OP_SUB_I64,      0x06, op_sub_i64)      \
+    X(OP_MUL_I64,      0x07, op_mul_i64)      \
+    X(OP_DIV_I64,      0x08, op_div_i64)      \
+    X(OP_ADD_F64,      0x09, op_add_f64)      \
+    X(OP_SUB_F64,      0x0A, op_sub_f64)      \
+    X(OP_MUL_F64,      0x0B, op_mul_f64)      \
+    X(OP_DIV_F64,      0x0C, op_div_f64)      \
+    X(OP_CMP_EQ,       0x0D, op_cmp_eq)       \
+    X(OP_CMP_LT_I64,   0x0E, op_cmp_lt_i64)   \
+    X(OP_CMP_LE_I64,   0x0F, op_cmp_le_i64)   \
+    X(OP_JMP,          0x10, op_jmp)          \
+    X(OP_JMP_IF,       0x11, op_jmp_if)       \
+    X(OP_JMP_IF_NOT,   0x12, op_jmp_if_not)   \
+    X(OP_JMP_BACK,     0x13, op_jmp_back)     \
+    X(OP_CALL,         0x14, op_call)         \
+    X(OP_RET,          0x15, op_ret)          \
+    X(OP_CALL_HOST,    0x16, op_call_host)    \
+    X(OP_YIELD,        0x17, op_yield)        \
+    X(OP_CTX_PUSH,     0x18, op_ctx_push)     \
+    X(OP_CTX_POP,      0x19, op_ctx_pop)      \
+    X(OP_ARC_ALLOC,    0x1A, op_arc_alloc)    \
+    X(OP_RC_INC,       0x1B, op_rc_inc)       \
+    X(OP_RC_DEC,       0x1C, op_rc_dec)       \
+    X(OP_WEAK_NEW,     0x1D, op_weak_new)     \
+    X(OP_WEAK_UPGRADE, 0x1E, op_weak_upgrade) \
+    X(OP_ARENA_ALLOC,  0x1F, op_arena_alloc)
+
+#define LUNARIA_OP_ENUM(name, val, fn) name = val,
 enum LunariaOpcode {
-    OP_NOP          = 0x00,
-    OP_HALT         = 0x01,
-    OP_MOV          = 0x02,
-    OP_LOAD_IMM     = 0x03,
-    OP_LOAD_CONST   = 0x04,
-    OP_ADD_I64      = 0x05,
-    OP_SUB_I64      = 0x06,
-    OP_MUL_I64      = 0x07,
-    OP_DIV_I64      = 0x08,
-    OP_ADD_F64      = 0x09,
-    OP_SUB_F64      = 0x0A,
-    OP_MUL_F64      = 0x0B,
-    OP_DIV_F64      = 0x0C,
-    OP_CMP_EQ       = 0x0D,
-    OP_CMP_LT_I64   = 0x0E,
-    OP_CMP_LE_I64   = 0x0F,
-    OP_JMP          = 0x10,
-    OP_JMP_IF       = 0x11,
-    OP_JMP_IF_NOT   = 0x12,
-    OP_JMP_BACK     = 0x13,
-    OP_CALL         = 0x14,
-    OP_RET          = 0x15,
-    OP_CALL_HOST    = 0x16,
-    OP_YIELD        = 0x17,
-    OP_CTX_PUSH     = 0x18,
-    OP_CTX_POP      = 0x19,
-    OP_ARC_ALLOC    = 0x1A,
-    OP_RC_INC       = 0x1B,
-    OP_RC_DEC       = 0x1C,
-    OP_WEAK_NEW     = 0x1D,
-    OP_WEAK_UPGRADE = 0x1E,
-    OP_ARENA_ALLOC  = 0x1F,
-    OP_COUNT        = 0x20
+    LUNARIA_OPCODES(LUNARIA_OP_ENUM)
+    OP_COUNT = 0x20
 };
+#undef LUNARIA_OP_ENUM
 
 typedef struct VmContext VmContext;
 typedef struct ArcHeap ArcHeap;

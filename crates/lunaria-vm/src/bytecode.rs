@@ -14,10 +14,27 @@ pub const I24_MIN: i32 = -(1 << 23);
 /// Maximum signed 24-bit jump offset (`2^23 - 1`).
 pub const I24_MAX: i32 = (1 << 23) - 1;
 
-/// 8-bit VM opcode matching `enum LunariaOpcode` in `csrc/vm_context.h`.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Opcode {
+macro_rules! define_opcodes {
+    ($($name:ident = $val:expr),+ $(,)?) => {
+        /// 8-bit VM opcode matching `enum LunariaOpcode` in `csrc/vm_context.h`.
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Opcode {
+            $($name = $val),+
+        }
+
+        impl Opcode {
+            pub const fn from_u8(raw: u8) -> Option<Self> {
+                match raw {
+                    $($val => Some(Self::$name),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+define_opcodes!(
     Nop = 0x00,
     Halt = 0x01,
     Mov = 0x02,
@@ -50,47 +67,7 @@ pub enum Opcode {
     WeakNew = 0x1D,
     WeakUpgrade = 0x1E,
     ArenaAlloc = 0x1F,
-}
-
-impl Opcode {
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0x00 => Some(Self::Nop),
-            0x01 => Some(Self::Halt),
-            0x02 => Some(Self::Mov),
-            0x03 => Some(Self::LoadImm),
-            0x04 => Some(Self::LoadConst),
-            0x05 => Some(Self::AddI64),
-            0x06 => Some(Self::SubI64),
-            0x07 => Some(Self::MulI64),
-            0x08 => Some(Self::DivI64),
-            0x09 => Some(Self::AddF64),
-            0x0A => Some(Self::SubF64),
-            0x0B => Some(Self::MulF64),
-            0x0C => Some(Self::DivF64),
-            0x0D => Some(Self::CmpEq),
-            0x0E => Some(Self::CmpLtI64),
-            0x0F => Some(Self::CmpLeI64),
-            0x10 => Some(Self::Jmp),
-            0x11 => Some(Self::JmpIf),
-            0x12 => Some(Self::JmpIfNot),
-            0x13 => Some(Self::JmpBack),
-            0x14 => Some(Self::Call),
-            0x15 => Some(Self::Ret),
-            0x16 => Some(Self::CallHost),
-            0x17 => Some(Self::Yield),
-            0x18 => Some(Self::CtxPush),
-            0x19 => Some(Self::CtxPop),
-            0x1A => Some(Self::ArcAlloc),
-            0x1B => Some(Self::RcInc),
-            0x1C => Some(Self::RcDec),
-            0x1D => Some(Self::WeakNew),
-            0x1E => Some(Self::WeakUpgrade),
-            0x1F => Some(Self::ArenaAlloc),
-            _ => None,
-        }
-    }
-}
+);
 
 /// A 32-bit fixed-width Lunaria VM instruction.
 ///
@@ -251,48 +228,43 @@ impl Module {
 
     /// Decodes a `.lbc` binary payload into a [`Module`].
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let mut cursor = 0;
+        let mut r = Reader(bytes);
 
-        let magic = read_u32_be(bytes, &mut cursor)?;
+        let magic = u32::from_be_bytes(r.take()?);
         if magic != LBC_MAGIC {
             return Err(DecodeError::InvalidMagic(magic));
         }
 
-        let version = read_u16_le(bytes, &mut cursor)?;
+        let version = u16::from_le_bytes(r.take()?);
         if version != LBC_VERSION {
             return Err(DecodeError::UnsupportedVersion(version));
         }
-        let _flags = read_u16_le(bytes, &mut cursor)?;
+        let _flags = r.take::<2>()?;
 
-        let func_count = read_u32_le(bytes, &mut cursor)? as usize;
-        let const_count = read_u32_le(bytes, &mut cursor)? as usize;
-        let code_count = read_u32_le(bytes, &mut cursor)? as usize;
+        let func_count = r.u32_le()? as usize;
+        let const_count = r.u32_le()? as usize;
+        let code_count = r.u32_le()? as usize;
 
-        let mut functions = Vec::with_capacity(func_count);
-        for _ in 0..func_count {
-            let entry_pc = read_u32_le(bytes, &mut cursor)?;
-            let num_params = read_u8(bytes, &mut cursor)?;
-            let max_stack_size = read_u8(bytes, &mut cursor)?;
-            let _pad0 = read_u8(bytes, &mut cursor)?;
-            let _pad1 = read_u8(bytes, &mut cursor)?;
-            functions.push(FunctionMeta {
-                entry_pc,
-                num_params,
-                max_stack_size,
-            });
-        }
+        let functions = (0..func_count)
+            .map(|_| {
+                let entry_pc = r.u32_le()?;
+                let [num_params, max_stack_size, _, _] = r.take()?;
+                Ok(FunctionMeta {
+                    entry_pc,
+                    num_params,
+                    max_stack_size,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let mut constants = Vec::with_capacity(const_count);
-        for _ in 0..const_count {
-            constants.push(read_u64_le(bytes, &mut cursor)?);
-        }
+        let constants = (0..const_count)
+            .map(|_| Ok(u64::from_le_bytes(r.take()?)))
+            .collect::<Result<Vec<_>, _>>()?;
 
-        let mut code = Vec::with_capacity(code_count);
-        for _ in 0..code_count {
-            code.push(Instruction(read_u32_le(bytes, &mut cursor)?));
-        }
+        let code =
+            (0..code_count).map(|_| Ok(Instruction(r.u32_le()?))).collect::<Result<Vec<_>, _>>()?;
 
-        if cursor != bytes.len() {
+        if !r.0.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
 
@@ -304,34 +276,16 @@ impl Module {
     }
 }
 
-fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, DecodeError> {
-    let val = *bytes.get(*cursor).ok_or(DecodeError::UnexpectedEof)?;
-    *cursor += 1;
-    Ok(val)
-}
+struct Reader<'a>(&'a [u8]);
 
-fn read_u16_le(bytes: &[u8], cursor: &mut usize) -> Result<u16, DecodeError> {
-    let slice = bytes.get(*cursor..*cursor + 2).ok_or(DecodeError::UnexpectedEof)?;
-    *cursor += 2;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
+impl<'a> Reader<'a> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let (head, tail) = self.0.split_at_checked(N).ok_or(DecodeError::UnexpectedEof)?;
+        self.0 = tail;
+        Ok(head.try_into().expect("slice length matches N"))
+    }
 
-fn read_u32_le(bytes: &[u8], cursor: &mut usize) -> Result<u32, DecodeError> {
-    let slice = bytes.get(*cursor..*cursor + 4).ok_or(DecodeError::UnexpectedEof)?;
-    *cursor += 4;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u32_be(bytes: &[u8], cursor: &mut usize) -> Result<u32, DecodeError> {
-    let slice = bytes.get(*cursor..*cursor + 4).ok_or(DecodeError::UnexpectedEof)?;
-    *cursor += 4;
-    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(bytes: &[u8], cursor: &mut usize) -> Result<u64, DecodeError> {
-    let slice = bytes.get(*cursor..*cursor + 8).ok_or(DecodeError::UnexpectedEof)?;
-    *cursor += 8;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
+    fn u32_le(&mut self) -> Result<u32, DecodeError> {
+        Ok(u32::from_le_bytes(self.take()?))
+    }
 }
