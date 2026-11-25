@@ -387,7 +387,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 | BinOp::BitXor
                 | BinOp::Shl
                 | BinOp::Shr => {
-                    this.abc(super::bin_arith_opc(op, is_float)?, dst, lreg, rreg);
+                    this.abc(super::bin_arith_opc(op, &lhs_ty)?, dst, lreg, rreg);
                 }
                 BinOp::Eq => {
                     this.abc(eq_op.expect("validated equality operator"), dst, lreg, rreg);
@@ -401,6 +401,8 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let (lt, le) = if is_float {
                         (Opcode::CmpLtF64, Opcode::CmpLeF64)
+                    } else if lhs_ty == Type::U64 {
+                        (Opcode::CmpLtU64, Opcode::CmpLeU64)
                     } else {
                         (Opcode::CmpLtI64, Opcode::CmpLeI64)
                     };

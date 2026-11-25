@@ -91,7 +91,12 @@ enum LunariaOpcode {
     OP_CMP_LT_F64           = 0x3B,
     OP_CMP_LE_F64           = 0x3C,
     OP_MAP_FIND             = 0x3D,
-    OP_COUNT                = 0x3E
+    OP_REM_U64              = 0x3E,
+    OP_SHR_U64              = 0x3F,
+    OP_DIV_U64              = 0x40,
+    OP_CMP_LT_U64           = 0x41,
+    OP_CMP_LE_U64           = 0x42,
+    OP_COUNT                = 0x43
 };
 
 typedef struct VmContext VmContext;

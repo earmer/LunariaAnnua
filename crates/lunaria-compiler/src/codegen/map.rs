@@ -28,18 +28,19 @@ impl FnCodegen<'_, '_> {
 
     fn emit_map_insert(
         &mut self,
-        object: u8,
+        receiver: (Place, u8),
         entry: u8,
         key: &Type,
         value_width: u8,
     ) -> Result<(), String> {
+        let (_, object) = receiver;
         let key_width = self.cg.slot_width(key);
         let index = self.map_find(object, entry, key)?;
         let missing = self.regs.alloc_temp()?;
         self.imm(missing, -1);
         self.abc(Opcode::CmpEq, missing, index, missing);
         let replace = self.emit(Instruction::ad_signed(Opcode::JmpIfNot, missing, 0));
-        self.abc(Opcode::ArrayPush, object, entry, key_width + value_width);
+        self.push_collection(receiver, entry, key_width + value_width)?;
         let done = self.emit(Instruction::e(Opcode::Jmp, 0));
         self.patch_jump_ad(replace, missing, self.current_pc())?;
         self.store_place(self.map_entry(object, index, key), entry + key_width, value_width);
@@ -73,7 +74,9 @@ impl FnCodegen<'_, '_> {
                 };
                 this.emit_typed(k, entry, &key)?;
                 this.emit_typed(v, entry + key_width, &value)?;
-                this.with_temps(|this| this.emit_map_insert(array, entry, &key, value_width))?;
+                this.with_temps(|this| {
+                    this.emit_map_insert((Place::Slots(array), array), entry, &key, value_width)
+                })?;
             }
             this.emit_mov_range(dst, array, 1);
             Ok(())
@@ -110,12 +113,11 @@ impl FnCodegen<'_, '_> {
         let key_width = self.cg.slot_width(&key);
         let value_width = self.cg.slot_width(&value).max(1);
         let width = key_width.checked_add(value_width).ok_or("map entry exceeds 255 slots")?;
-        let map = self.regs.alloc_temp()?;
-        self.emit_expr_into(object, map)?;
+        let receiver = self.collection_receiver(object)?;
         let entry = self.regs.alloc_range(width)?;
         self.emit_typed(index, entry, &key)?;
         self.emit_typed(rhs, entry + key_width, &value)?;
-        self.emit_map_insert(map, entry, &key, value_width)?;
+        self.emit_map_insert(receiver, entry, &key, value_width)?;
         Ok(true)
     }
 

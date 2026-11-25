@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use lunaria_syntax::CapabilityKind;
 
 use super::{FnId, FnInfo, StructInfo, TypeChecker};
-use crate::types::StructKind;
+use crate::types::{StructKind, Type};
 
 impl<'a> TypeChecker<'a> {
     /// Pass 3: Enforce Arena POD isolation rules on struct definitions.
@@ -13,15 +13,23 @@ impl<'a> TypeChecker<'a> {
         let structs_snapshot: Vec<StructInfo> = self.program.structs.clone();
         for s in &structs_snapshot {
             for f in &s.fields {
+                if s.kind == StructKind::Value && self.has_recursive_layout(&f.ty, s.id) {
+                    self.err(
+                        s.id.module,
+                        "E3105",
+                        format!("struct `{}` embeds itself inline", s.name),
+                        f.span,
+                    );
+                }
                 let diag = match s.kind {
-                    StructKind::Arena if f.ty.is_arc_managed() => Some((
+                    StructKind::Arena if !self.arena_payload_is_pod(&f.ty) => Some((
                         "E3101",
                         format!(
                             "arena struct `{}` field `{}` has ARC-managed type `{}`; arena structs must be POD",
                             s.name, f.name, f.ty
                         ),
                     )),
-                    StructKind::Ref if f.ty.is_arena_type() => Some((
+                    StructKind::Ref if self.contains_type(&f.ty, Type::is_arena_type) => Some((
                         "E3102",
                         format!(
                             "ref struct `{}` field `{}` holds arena type `{}`; arena values must not escape into persistent ref structs",
@@ -35,6 +43,28 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+    }
+
+    pub(super) fn arena_payload_is_pod(&self, ty: &Type) -> bool {
+        !self.contains_type(ty, |field| !field.is_arena_pod() || matches!(field, Type::Slice(_)))
+    }
+
+    fn has_recursive_layout(&self, ty: &Type, id: crate::types::TypeDefId) -> bool {
+        let mut pending = vec![ty];
+        let mut visited = HashSet::new();
+        while let Some(field) = pending.pop() {
+            match field {
+                Type::Struct(target) if *target == id => return true,
+                Type::Struct(target) if visited.insert(*target) => {
+                    if let Some(info) = self.program.get_struct(*target) {
+                        pending.extend(info.fields.iter().map(|field| &field.ty));
+                    }
+                }
+                Type::Optional(inner) => pending.push(inner),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Pass 5: Transitive call-graph capability guard enforcement.

@@ -96,7 +96,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                     AssignOp::RemAssign => BinOp::Rem,
                     AssignOp::Assign => unreachable!(),
                 };
-                let opc = super::bin_arith_opc(op, ty.is_float())?;
+                let opc = super::bin_arith_opc(op, &ty)?;
                 let lhs = match dst {
                     Place::Slots(reg) if this.is_pure_operand(value, None) => reg,
                     _ => {

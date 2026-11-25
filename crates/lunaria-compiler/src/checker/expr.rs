@@ -327,6 +327,9 @@ impl<'a> TypeChecker<'a> {
         let arg_ids: Vec<AstId> = m.arena.slice(args).to_vec();
 
         if let Some(ty) = self.check_builtin_call(callee, &arg_ids, span) {
+            if let Some(tb) = trailing_block {
+                self.check_stmt(tb);
+            }
             return ty;
         }
 
@@ -422,10 +425,18 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         match name {
+            "len" if !self.program.module_fns.contains_key(&(mod_id, name.to_string())) => {
+                for &id in arg_ids {
+                    if let Some(value) = arg_val(id) {
+                        self.check_expr(value, None);
+                    }
+                }
+                Some(Type::I64)
+            }
             "arena_alloc" => Some(match arg_ids.first().copied().and_then(arg_val) {
                 Some(val) => {
                     let vty = self.check_expr(val, None);
-                    if !vty.is_arena_pod() {
+                    if !self.arena_payload_is_pod(&vty) {
                         self.err(
                             mod_id,
                             "E3103",

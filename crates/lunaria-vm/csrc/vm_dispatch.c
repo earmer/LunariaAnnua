@@ -211,6 +211,11 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_CMP_LT_F64] = op_cmp_lt_f64,
     [OP_CMP_LE_F64] = op_cmp_le_f64,
     [OP_MAP_FIND] = op_map_find,
+    [OP_REM_U64] = op_rem_u64,
+    [OP_SHR_U64] = op_shr_u64,
+    [OP_DIV_U64] = op_div_u64,
+    [OP_CMP_LT_U64] = op_cmp_lt_u64,
+    [OP_CMP_LE_U64] = op_cmp_le_u64,
     [OP_COUNT ... 255]     = op_invalid
 };
 
@@ -257,7 +262,8 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
         &&L_OP_ARRAY_NEW, &&L_OP_ARRAY_LOAD, &&L_OP_ARRAY_STORE,
         &&L_OP_ARRAY_LEN, &&L_OP_ARRAY_SLICE, &&L_OP_ARRAY_PUSH,
         &&L_OP_LOAD_STR, &&L_OP_CMP_EQ_STR, &&L_OP_CMP_EQ_F64,
-        &&L_OP_CMP_LT_F64, &&L_OP_CMP_LE_F64, &&L_OP_MAP_FIND
+        &&L_OP_CMP_LT_F64, &&L_OP_CMP_LE_F64, &&L_OP_MAP_FIND,
+        &&L_OP_REM_U64, &&L_OP_SHR_U64, &&L_OP_DIV_U64, &&L_OP_CMP_LT_U64, &&L_OP_CMP_LE_U64
     };
 
 #define OP_BEGIN(op_enum, fn_name) L_##op_enum: {

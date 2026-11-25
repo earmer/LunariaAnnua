@@ -446,6 +446,24 @@ BINOP_ABC(OP_BIT_OR, op_bit_or, base[b] | base[c])
 BINOP_ABC(OP_BIT_XOR, op_bit_xor, base[b] ^ base[c])
 BINOP_ABC(OP_SHL, op_shl, base[b] << (base[c] & 63u))
 BINOP_ABC(OP_SHR, op_shr, arithmetic_shr(base[b], base[c]))
+BINOP_ABC(OP_SHR_U64, op_shr_u64, base[b] >> (base[c] & 63u))
+BINOP_ABC(OP_CMP_LT_U64, op_cmp_lt_u64, base[b] < base[c])
+BINOP_ABC(OP_CMP_LE_U64, op_cmp_le_u64, base[b] <= base[c])
+
+#define UNSIGNED_DIV_OP(op_enum, fn_name, op)                                      \
+    OP_BEGIN(op_enum, fn_name)                                                     \
+    uint32_t insn = *pc;                                                           \
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn); \
+    if (LUNARIA_UNLIKELY(a >= regs_left || b >= regs_left || c >= regs_left || base[c] == 0)) { \
+        return trap_oob(ctx, pc, base, fuel);                                      \
+    }                                                                              \
+    base[a] = base[b] op base[c];                                                  \
+    DISPATCH_NEXT();                                                               \
+    OP_END()
+
+UNSIGNED_DIV_OP(OP_DIV_U64, op_div_u64, /)
+UNSIGNED_DIV_OP(OP_REM_U64, op_rem_u64, %)
+#undef UNSIGNED_DIV_OP
 
 #define FIELD_OP(op_enum, fn_name, accessor, transfer)                            \
     OP_BEGIN(op_enum, fn_name)                                                     \
@@ -490,16 +508,21 @@ OP_BEGIN(OP_ARRAY_PUSH, op_array_push)
     if (LUNARIA_UNLIKELY(a >= regs_left || width == 0 || (unsigned)b + width > regs_left)) {
         return trap_oob(ctx, pc, base, fuel);
     }
-    if (base[a] == 0) {
-        uint32_t status = lunaria_rt_array_new(ctx, width, &base[a]);
+    uint64_t array = base[a];
+    if (array == 0) {
+        uint32_t status = lunaria_rt_array_new(ctx, width, &array);
         if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
             return trap_exit(ctx, pc, base, fuel, status);
         }
     }
-    uint32_t status = lunaria_rt_array_push(ctx, base[a], &base[b], width);
+    uint32_t status = lunaria_rt_array_push(ctx, array, &base[b], width);
     if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        if (base[a] == 0) {
+            lunaria_rt_rc_dec(ctx, array);
+        }
         return trap_exit(ctx, pc, base, fuel, status);
     }
+    base[a] = array;
     DISPATCH_NEXT();
 OP_END()
 

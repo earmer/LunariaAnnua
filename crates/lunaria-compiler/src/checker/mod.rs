@@ -210,6 +210,33 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    pub(super) fn contains_type(&self, ty: &Type, predicate: fn(&Type) -> bool) -> bool {
+        let mut pending = vec![ty];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(ty) = pending.pop() {
+            if predicate(ty) {
+                return true;
+            }
+            match ty {
+                Type::Struct(id) if visited.insert(*id) => {
+                    if let Some(info) = self.program.get_struct(*id) {
+                        pending.extend(info.fields.iter().map(|field| &field.ty));
+                    }
+                }
+                Type::Optional(inner)
+                | Type::Result(inner)
+                | Type::DynArray(inner)
+                | Type::Slice(inner) => pending.push(inner),
+                Type::Map(key, value) => {
+                    pending.push(key);
+                    pending.push(value);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub(super) fn mark_current_alloc(&mut self) {
         if let Some(fid) = self.current_fn {
             self.program.functions[fid.0].direct_alloc = true;

@@ -258,7 +258,12 @@ impl<'a> Codegen<'a> {
         };
 
         fn_cg.emit_stmt(body)?;
-        fn_cg.ret_zero()?;
+        if fn_cg.cg.slot_width(&fn_cg.ret_ty) <= 1
+            || !matches!(m.arena.get(body), AstNode::Block { stmts }
+            if m.arena.slice(*stmts).last().is_some_and(|&id| matches!(m.arena.get(id), AstNode::Return { .. })))
+        {
+            fn_cg.ret_zero()?;
+        }
 
         let max_stack = fn_cg.regs.max_stack_size().max(1);
         let vm_idx = self.fn_vm_index[&fn_id];
@@ -635,8 +640,11 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     }
 }
 
-pub(super) fn bin_arith_opc(op: BinOp, is_float: bool) -> Result<Opcode, String> {
-    Ok(match (op, is_float) {
+pub(super) fn bin_arith_opc(op: BinOp, ty: &Type) -> Result<Opcode, String> {
+    Ok(match (op, ty.is_float()) {
+        (BinOp::Rem, false) if *ty == Type::U64 => Opcode::RemU64,
+        (BinOp::Div, false) if *ty == Type::U64 => Opcode::DivU64,
+        (BinOp::Shr, false) if *ty == Type::U64 => Opcode::ShrU64,
         (BinOp::Add, false) => Opcode::AddI64,
         (BinOp::Sub, false) => Opcode::SubI64,
         (BinOp::Mul, false) => Opcode::MulI64,

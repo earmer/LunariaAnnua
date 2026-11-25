@@ -4,7 +4,7 @@ use std::{alloc::Layout, ffi::c_void, mem::offset_of};
 
 use lunaria_handles::FrameArena;
 
-use crate::arc::{ArcHeap, ArcObject, LunaStr};
+use crate::arc::{ArcHeap, ArcObject, LunaStr, SSO_MAX_LEN};
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_YIELDED: u32 = 1;
@@ -202,6 +202,7 @@ pub unsafe extern "C" fn lunaria_rt_array_new(
     if width == 0 {
         return STATUS_TRAP_OOB;
     }
+    // SAFETY: the dispatch kernel supplies the active context and an in-bounds output register.
     unsafe {
         with_ctx_out(ctx, out, |c| {
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
@@ -221,11 +222,13 @@ pub unsafe extern "C" fn lunaria_rt_array_buffer(
     obj: u64,
     out: *mut ArrayBuffer,
 ) -> u32 {
+    // SAFETY: the dispatch kernel exclusively owns the heap.
     let Some(array) = (unsafe { arc_heap_mut(ctx) })
         .and_then(|heap| heap.array_mut(obj as usize as *const ArcObject))
     else {
         return STATUS_TRAP_OOB;
     };
+    // SAFETY: out points to the dispatcher’s ArrayBuffer on the stack.
     unsafe {
         out.write(ArrayBuffer {
             slots: array.slots.as_mut_ptr(),
@@ -239,7 +242,8 @@ pub unsafe extern "C" fn lunaria_rt_array_buffer(
 /// Appends one element to a live array.
 ///
 /// # Safety
-/// The input must reference the given number of initialized register slots.
+/// The context must be valid and active. The input must reference initialized,
+/// in-bounds registers that do not alias the array buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_rt_array_push(
     ctx: *mut VmContext,
@@ -247,6 +251,7 @@ pub unsafe extern "C" fn lunaria_rt_array_push(
     slots: *const u64,
     width: u8,
 ) -> u32 {
+    // SAFETY: the dispatch kernel exclusively owns the heap.
     let Some(array) = (unsafe { arc_heap_mut(ctx) })
         .and_then(|heap| heap.array_mut(obj as usize as *const ArcObject))
     else {
@@ -259,6 +264,7 @@ pub unsafe extern "C" fn lunaria_rt_array_push(
     if array.slots.len() / width >= u32::MAX as usize || array.slots.try_reserve(width).is_err() {
         return STATUS_TRAP_OOM;
     }
+    // SAFETY: the dispatch kernel validates the input range in its register file.
     array.slots.extend_from_slice(unsafe { std::slice::from_raw_parts(slots, width) });
     STATUS_OK
 }
@@ -266,14 +272,16 @@ pub unsafe extern "C" fn lunaria_rt_array_push(
 /// Loads a UTF-8 string packed in the constant pool into two registers.
 ///
 /// # Safety
-/// The context and destination must be valid, with room for two registers.
+/// The active context must provide a valid constant buffer and two writable registers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lunaria_rt_load_str(
     ctx: *mut VmContext,
     constant: u16,
     dst: *mut [u64; 2],
 ) -> u32 {
-    let c = unsafe { &mut *ctx };
+    // SAFETY: the context and its constant table are valid for this call.
+    let c = unsafe { &*ctx };
+    // SAFETY: the VM provides a non-null table pointer, even for an empty table.
     let constants = unsafe { std::slice::from_raw_parts(c.consts_base, c.consts_len as usize) };
     let Some((&len, words)) = constants.get(usize::from(constant)..).and_then(<[_]>::split_first)
     else {
@@ -285,17 +293,28 @@ pub unsafe extern "C" fn lunaria_rt_load_str(
     let Some(words) = words.get(..len.div_ceil(8)) else {
         return STATUS_TRAP_OOB;
     };
-    let mut bytes = Vec::with_capacity(len);
-    for word in words {
-        let ascii = word.to_le_bytes();
-        bytes.extend_from_slice(&ascii[..(len - bytes.len()).min(8)]);
+    let mut inline = [0; SSO_MAX_LEN];
+    let mut heap_bytes = Vec::new();
+    let bytes = if len <= inline.len() {
+        &mut inline[..len]
+    } else {
+        if heap_bytes.try_reserve_exact(len).is_err() {
+            return STATUS_TRAP_OOM;
+        }
+        heap_bytes.resize(len, 0);
+        heap_bytes.as_mut_slice()
+    };
+    for (chunk, word) in bytes.chunks_mut(8).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
     }
-    let Ok(str) = std::str::from_utf8(&bytes) else {
+    let Ok(str) = std::str::from_utf8(bytes) else {
         return STATUS_TRAP_OOB;
     };
+    // SAFETY: the active VM context owns the heap exclusively during this allocation.
     let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
         return STATUS_TRAP_OOM;
     };
+    // SAFETY: the C handler validates that dst spans two writable registers.
     unsafe { dst.write(LunaStr::from_str(str, heap).slots()) };
     STATUS_OK
 }
@@ -310,11 +329,12 @@ pub unsafe extern "C" fn lunaria_rt_str_eq(
     lhs: *const [u64; 2],
     rhs: *const [u64; 2],
 ) -> u32 {
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
+    // SAFETY: the context points to a live heap and comparison only reads it.
+    let Some(heap) = (unsafe { (*ctx).arc_heap.cast::<ArcHeap>().as_ref() }) else {
         return 0;
     };
-    let left = LunaStr::from_slots(unsafe { &*lhs });
-    let right = LunaStr::from_slots(unsafe { &*rhs });
+    // SAFETY: the caller checks that each operand spans two initialized slots.
+    let (left, right) = unsafe { (LunaStr::from_slots(&*lhs), LunaStr::from_slots(&*rhs)) };
     u32::from(left.as_str(heap).zip(right.as_str(heap)).is_some_and(|(a, b)| a == b))
 }
 
@@ -354,10 +374,8 @@ pub unsafe extern "C" fn lunaria_rt_arena_field(
         .ok()
         .and_then(|addr| addr.checked_sub(start.addr()))
         .and_then(|off| off.checked_add(usize::from(slot) * size));
-    match requested {
-        Some(off) if off <= arena.used().saturating_sub(size) && arena.used() >= size => {
-            start.wrapping_add(off)
-        }
+    match requested.zip(arena.used().checked_sub(size)) {
+        Some((off, last)) if off <= last => start.wrapping_add(off),
         _ => std::ptr::null_mut(),
     }
 }

@@ -126,19 +126,60 @@ impl FnCodegen<'_, '_> {
         })
     }
 
+    // Push may create the backing object for a default-initialized handle.
+    pub(super) fn collection_receiver(&mut self, id: AstId) -> Result<(Place, u8), String> {
+        let place = self.emit_place(id, false)?;
+        let array = self.regs.alloc_temp()?;
+        self.load_place(array, place, 1);
+        Ok((place, array))
+    }
+
+    pub(super) fn push_collection(
+        &mut self,
+        receiver: (Place, u8),
+        src: u8,
+        width: u8,
+    ) -> Result<(), String> {
+        let (place, array) = receiver;
+        let original = self.regs.alloc_temp()?;
+        self.emit_mov_range(original, array, 1);
+        self.abc(Opcode::ArrayPush, array, src, width);
+        let existing = self.emit(Instruction::ad_signed(Opcode::JmpIf, original, 0));
+        self.store_place(place, array, 1);
+        let delta =
+            i16::try_from(self.current_pc() - existing).map_err(|_| "push branch is too long")?;
+        self.cg.code[existing] = Instruction::ad_signed(Opcode::JmpIf, original, delta);
+        Ok(())
+    }
+
     pub(super) fn emit_collection_call(
         &mut self,
         callee: AstId,
         args: AstRange,
         dst: u8,
     ) -> Result<bool, String> {
-        let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(callee)
-        else {
-            return Ok(false);
+        let object_and_field = match *self.module.arena.get(callee) {
+            AstNode::Ident(name) if self.module.interner.resolve(name) == "len" => {
+                let [arg] = self.module.arena.slice(args) else {
+                    return Err("len requires one argument".into());
+                };
+                let AstNode::CallArg {
+                    value,
+                    ..
+                } = *self.module.arena.get(*arg)
+                else {
+                    return Err("invalid len argument".into());
+                };
+                self.emit_array_len(value, dst)?;
+                return Ok(true);
+            }
+            AstNode::FieldAccess {
+                object,
+                field,
+            } => (object, field),
+            _ => return Ok(false),
         };
+        let (object, field) = object_and_field;
         let ty = self.expr_type(object);
         match (self.module.interner.resolve(field), ty) {
             ("len", Type::DynArray(_) | Type::Slice(_)) if args.is_empty() => {
@@ -156,11 +197,11 @@ impl FnCodegen<'_, '_> {
                 else {
                     return Err("invalid push argument".into());
                 };
-                let array = this.emit_array_operand(object, false)?;
+                let receiver = this.collection_receiver(object)?;
                 let width = this.cg.slot_width(&elem).max(1);
                 let src = this.regs.alloc_range(width)?;
                 this.emit_typed(value, src, &elem)?;
-                this.abc(Opcode::ArrayPush, array, src, width);
+                this.push_collection(receiver, src, width)?;
                 this.imm(dst, 0);
                 Ok(true)
             }),

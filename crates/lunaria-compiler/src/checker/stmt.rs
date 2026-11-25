@@ -88,6 +88,9 @@ impl<'a> TypeChecker<'a> {
                     (Some(t), None) | (None, Some(t)) => t,
                     (None, None) => Type::Unknown,
                 };
+                if init.is_none() && matches!(final_ty, Type::DynArray(_) | Type::Map(_, _)) {
+                    self.mark_current_alloc();
+                }
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
                 self.define_var(var_name, final_ty);
             }
@@ -98,6 +101,17 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let tty = self.check_expr(target, None);
                 let _ = self.check_expr(value, Some(&tty));
+                if let AstNode::Index {
+                    object,
+                    ..
+                } = *m.arena.get(target)
+                    && self
+                        .program
+                        .expr_type(mod_id, object)
+                        .is_some_and(|ty| matches!(ty, Type::Map(_, _)))
+                {
+                    self.mark_current_alloc();
+                }
             }
             AstNode::Return {
                 value,

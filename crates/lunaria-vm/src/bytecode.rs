@@ -97,6 +97,11 @@ define_opcodes!(
     CmpLtF64 = 0x3B,
     CmpLeF64 = 0x3C,
     MapFind = 0x3D,
+    RemU64 = 0x3E,
+    ShrU64 = 0x3F,
+    DivU64 = 0x40,
+    CmpLtU64 = 0x41,
+    CmpLeU64 = 0x42,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -112,6 +117,18 @@ define_opcodes!(
 /// `LoopIf*` charges fuel, compares A and B, and jumps backwards by C words on true.
 /// `LoopIfLtI64Const` uses B as a constant-pool index.
 /// `Mov2` copies two consecutive slots in ascending order from B to A.
+/// Shifts use the low six bits of C's register value. `Shr` sign-extends and
+/// `ShrU64` zero-extends. Signed remainder uses the dividend's sign.
+///
+/// `ArrayNew` writes a handle to A with element width B. `ArrayPush` appends C
+/// slots starting at B to the array in A. `ArrayLen` reads an array or slice in
+/// B and writes the length to A. C is nonzero for a slice.
+/// `ArrayLoad` and `ArrayStore` transfer slots at A to or from the element in
+/// B at index C. The following ABC word gives slot count, field offset and
+/// whether B is a slice.
+/// `ArraySlice` writes a two-slot view at A of the collection in B. The next
+/// word's A operand encodes slice input (bit 0), inclusive upper bound (bit 1),
+/// and full range (bit 2). Otherwise C and C+1 contain the endpoints.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instruction(pub u32);

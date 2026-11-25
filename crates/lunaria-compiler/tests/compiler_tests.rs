@@ -574,7 +574,7 @@ end
 
 pub fn main() -> i64
     let a = [4, -2, 7, 4, 0, -8, 1]
-    quicksort(a, 0, a.len - 1)
+    quicksort(a, 0, len(a) - 1)
     var signature = 0
     for i, x in a do
         signature = signature * 10 + (x + 8) + i
@@ -703,4 +703,109 @@ pub fn main() -> i64
 end
 "#;
     assert_eq!(run_source(src), 370);
+}
+
+#[test]
+fn vm_e2e_unsigned_integer_edges() {
+    let src = r#"
+pub fn main() -> i64
+    let high: u64 = 1 << 63
+    var shifted = high >> 63
+    shifted += high % 3
+    shifted += high / high
+    if high > 0 and high >= 1 then
+        return shifted
+    end
+    return -1
+end
+"#;
+    assert_eq!(run_source(src), 4);
+    for op in ["/", "%"] {
+        let src = format!("pub fn main() -> u64\n let x: u64 = 1 << 63\n return x {op} 0\nend");
+        execute_source(&src, VmStatus::TrapOob);
+    }
+}
+
+#[test]
+fn vm_e2e_push_initializes_collection_places() {
+    let src = r#"
+struct Holder
+    values: [..]i64
+end
+ref struct Store
+    holders: [..]Holder
+    lookup: [str]i64
+end
+pub fn main() -> i64
+    let s = Store{ holders = [Holder{}] }
+    s.holders[0].values.push(7)
+    let alias = s.holders[0].values
+    alias.push(8)
+    s.lookup["total"] = s.holders[0].values[0] + alias[1]
+    var more: [..]i64 = nil
+    more.push(3)
+    return s.lookup["total"] + more[0]
+end
+"#;
+    assert_eq!(run_source(src), 18);
+}
+
+#[test]
+fn collection_defaults_and_nested_arena_payloads_are_checked() {
+    for (code, src) in [
+        ("E3201", "@no_alloc\npub fn main() -> i64\n var a: [..]i64\n return a.len\nend"),
+        ("E3101", "struct Box\n a: [..]i64\nend\narena struct Draw\n box: Box\nend"),
+        ("E3101", "arena struct Draw\n view: []i64\nend"),
+        (
+            "E3102",
+            "arena struct Draw\n n: i64\nend\nstruct Box\n a: Draw\nend\nref struct Persistent\n box: Box\nend",
+        ),
+        (
+            "E3103",
+            "struct Box\n a: [..]i64\nend\npub fn main()\n let _ = arena_alloc(Box{ a = [1] })\nend",
+        ),
+        ("E3105", "struct Box\n next: ?Box\nend"),
+    ] {
+        let err = compile_source("allocation rules", src).expect_err("invalid allocation rules");
+        assert!(err.to_json().unwrap().contains(code), "{err:?}");
+    }
+}
+
+#[test]
+fn vm_e2e_value_struct_binary_heap() {
+    let src = r#"
+struct Entry
+    priority: i64
+    id: i64
+end
+
+fn push(h: [..]Entry, entry: Entry)
+    h.push(entry)
+    var child = h.len - 1
+    while child > 0 do
+        let parent = (child - 1) >> 1
+        if h[parent].priority <= h[child].priority then
+            break
+        end
+        let saved = h[parent]
+        h[parent] = h[child]
+        h[child] = saved
+        child = parent
+    end
+end
+
+pub fn main() -> i64
+    var h: [..]Entry = []
+    push(h, Entry{ priority = 4, id = 1 })
+    push(h, Entry{ priority = 1, id = 2 })
+    push(h, Entry{ priority = 3, id = 3 })
+    h[0].priority += 1
+    var result = 0
+    for entry in h do
+        result = result * 100 + entry.priority * 10 + entry.id
+    end
+    return result
+end
+"#;
+    assert_eq!(run_source(src), 224133);
 }

@@ -88,6 +88,7 @@ fn compile_graph(
         });
     }
 
+    // shortcut: source allocations live until VM drop, emit ARC plans when bytecode tracks ownership.
     let arc_results = run_arc_for_program(&graph, &checked);
 
     let module = generate_module(&graph, &checked).map_err(|msg| {
