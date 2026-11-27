@@ -1,0 +1,18 @@
+pub fn main() -> i64
+    let ops = 50000
+    var m: [i64]i64 = {}
+    for i in 0..2048 do
+        let k = i * 7 + 3
+        m[k] = i * 13 + 5
+    end
+    var state = 123456789
+    var h = 0
+    for i in 0..ops do
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        let k = ((state >> 16) & 2047) * 7 + 3
+        let v = m[k]
+        h = (h * 31 + v) & 0x7fffffff
+        m[k] = v + 1
+    end
+    return h
+end

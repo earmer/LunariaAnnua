@@ -27,6 +27,7 @@ pub struct VmConfig {
     pub frames_cap: usize,
     pub ctx_cap: usize,
     pub arena_capacity: usize,
+    pub arena_max_bytes: usize,
     pub initial_fuel: i32,
 }
 
@@ -37,6 +38,7 @@ impl Default for VmConfig {
             frames_cap: MAX_CALL_DEPTH,
             ctx_cap: DEFAULT_CTX_CAP,
             arena_capacity: 64 * 1024,
+            arena_max_bytes: 64 * 1024 * 1024,
             initial_fuel: DEFAULT_FUEL,
         }
     }
@@ -69,7 +71,10 @@ impl Vm {
     }
 
     pub fn with_config(module: &Module, config: VmConfig) -> Self {
-        let code = module.code.iter().map(|i| i.raw()).collect();
+        let mut code: Vec<u32> = Vec::with_capacity(module.code.len() + 1);
+        code.extend(module.code.iter().map(|i| i.raw()));
+        // Append sentinel invalid opcode (0xFF) so fallthrough traps STATUS_TRAP_OOB without per-op bounds check.
+        code.push(0xFF);
         let func_table = module
             .functions
             .iter()
@@ -80,6 +85,9 @@ impl Vm {
             .collect();
         let frames_cap = config.frames_cap.min(MAX_CALL_DEPTH);
 
+        let frame_arena =
+            Box::new(FrameArena::chained(config.arena_capacity, config.arena_max_bytes));
+
         Self {
             code,
             constants: module.constants.clone(),
@@ -89,7 +97,7 @@ impl Vm {
             ctx_stack: vec![0_u64; config.ctx_cap],
             host_fns: Vec::new(),
             arc_heap: Box::new(ArcHeap::new()),
-            frame_arena: Box::new(FrameArena::with_capacity(config.arena_capacity)),
+            frame_arena,
             pc_idx: 0,
             base_offset: 0,
             frame_count: 0,
@@ -204,7 +212,7 @@ impl Vm {
             frame_arena: (&mut *self.frame_arena as *mut FrameArena).cast(),
             ctx_stack: self.ctx_stack.as_mut_ptr(),
             yield_value: self.yield_value,
-            code_len: self.code.len() as u32,
+            code_len: (self.code.len().saturating_sub(1)) as u32,
             pc_idx: self.pc_idx,
             regs_cap: self.regs.len() as u32,
             base_offset: self.base_offset,

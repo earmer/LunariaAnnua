@@ -93,6 +93,18 @@ impl FnCodegen<'_, '_> {
                     ..
                 } => 2,
                 _ => {
+                    if let Type::Map(key_ty, val_ty) = this.expr_type(object)
+                        && super::map::is_fast_scalar_map(&key_ty, &val_ty)
+                    {
+                        let map = this.regs.alloc_temp()?;
+                        this.emit_expr_into(object, map)?;
+                        let k_reg = this.regs.alloc_temp()?;
+                        this.emit_typed(index, k_reg, &key_ty)?;
+                        let pair = this.regs.alloc_range(2)?;
+                        this.abc(Opcode::MapGet, pair, map, k_reg);
+                        this.emit_mov_range(dst, pair, 1);
+                        return Ok(());
+                    }
                     let place = this.emit_element_place(object, index)?;
                     this.load_place(dst, place, this.cg.slot_width(&this.expr_type(id)).max(1));
                     return Ok(());
@@ -119,7 +131,11 @@ impl FnCodegen<'_, '_> {
 
     pub(super) fn emit_array_len(&mut self, object: AstId, dst: u8) -> Result<(), String> {
         self.with_temps(|this| {
-            let (_, slice) = collection(this.expr_type(object))?;
+            let slice = match this.expr_type(object) {
+                Type::DynArray(_) | Type::Map(_, _) => false,
+                Type::Slice(_) => true,
+                ty => return Err(format!("unsupported collection type `{ty}`")),
+            };
             let object = this.emit_array_operand(object, slice)?;
             this.abc(Opcode::ArrayLen, dst, object, u8::from(slice));
             Ok(())
@@ -182,7 +198,7 @@ impl FnCodegen<'_, '_> {
         let (object, field) = object_and_field;
         let ty = self.expr_type(object);
         match (self.module.interner.resolve(field), ty) {
-            ("len", Type::DynArray(_) | Type::Slice(_)) if args.is_empty() => {
+            ("len", Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)) if args.is_empty() => {
                 self.emit_array_len(object, dst)?;
                 Ok(true)
             }

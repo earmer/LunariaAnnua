@@ -164,7 +164,9 @@ impl<'a> TypeChecker<'a> {
                                 .unwrap_or(Type::Unknown)
                         }
                     }
-                    Type::Slice(_) | Type::DynArray(_) if field_name == "len" => Type::I64,
+                    Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _) if field_name == "len" => {
+                        Type::I64
+                    }
                     other => {
                         self.lookup_struct_field_type(&other, &field_name).unwrap_or(Type::Unknown)
                     }
@@ -341,7 +343,9 @@ impl<'a> TypeChecker<'a> {
             let receiver = self.check_expr(object, None);
             let name = self.sym(mod_id, field);
             let builtin = match (receiver, name.as_str()) {
-                (Type::Slice(_) | Type::DynArray(_), "len") => Some((Type::I64, None)),
+                (Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _), "len") => {
+                    Some((Type::I64, None))
+                }
                 (Type::DynArray(elem), "push") => {
                     self.mark_current_alloc();
                     Some((Type::Unit, Some(elem)))
@@ -426,9 +430,27 @@ impl<'a> TypeChecker<'a> {
         };
         match name {
             "len" if !self.program.module_fns.contains_key(&(mod_id, name.to_string())) => {
+                if arg_ids.len() != 1 {
+                    self.err(mod_id, "E3002", "wrong argument count for `len`", span);
+                }
                 for &id in arg_ids {
                     if let Some(value) = arg_val(id) {
-                        self.check_expr(value, None);
+                        let ty = self.check_expr(value, None);
+                        if !matches!(
+                            ty,
+                            Type::DynArray(_)
+                                | Type::Slice(_)
+                                | Type::Map(_, _)
+                                | Type::Unknown
+                                | Type::Error
+                        ) {
+                            self.err(
+                                mod_id,
+                                "E3002",
+                                format!("`len` expects an array, slice, or map, found `{ty}`"),
+                                span,
+                            );
+                        }
                     }
                 }
                 Some(Type::I64)

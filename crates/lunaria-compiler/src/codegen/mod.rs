@@ -215,6 +215,28 @@ impl<'a> Codegen<'a> {
         let m = self.graph.get(mod_id);
         let entry_pc = self.code.len() as u32;
 
+        // Try the flat SSA IR + 4-pass optimizing pipeline first.
+        if let Some(mut ir_func) = crate::ir::lower::lower_function(self.graph, self.checked, fn_id)?
+        {
+            crate::ir::opt::optimize(&mut ir_func);
+            let ra = crate::ir::regalloc::allocate_regs(&ir_func)?;
+            let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots().max(1)).sum();
+            let mut emit_ctx = crate::ir::emit::EmitContext {
+                code: &mut self.code,
+                constants: &mut self.constants,
+                const_map: &mut self.const_map,
+                fn_vm_index: &self.fn_vm_index,
+            };
+            let max_stack = crate::ir::emit::emit_function(&mut emit_ctx, &ir_func, &ra)?;
+            let vm_idx = self.fn_vm_index[&fn_id];
+            self.functions[vm_idx] = FunctionMeta {
+                entry_pc,
+                num_params,
+                max_stack_size: max_stack,
+            };
+            return Ok(());
+        }
+
         let mut regs = RegAllocator::new();
 
         let AstNode::FnDecl {
@@ -564,8 +586,16 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 offset,
                 slice,
             } => {
-                self.abc(Opcode::ArrayLoad, dst, object, index);
-                self.abc(Opcode::Nop, width, offset, u8::from(slice));
+                if !slice && width <= 2 && let Ok(ptr) = self.regs.alloc_temp() {
+                    self.abc(Opcode::ElemAddr, ptr, object, index);
+                    for i in 0..width {
+                        self.abc(Opcode::LoadOff, dst + i, ptr, offset + i);
+                    }
+                    self.regs.free_temps_to(ptr);
+                } else {
+                    self.abc(Opcode::ArrayLoad, dst, object, index);
+                    self.abc(Opcode::Nop, width, offset, u8::from(slice));
+                }
             }
             Place::Memory {
                 object,
@@ -593,8 +623,16 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 offset,
                 slice,
             } => {
-                self.abc(Opcode::ArrayStore, src, object, index);
-                self.abc(Opcode::Nop, width, offset, u8::from(slice));
+                if !slice && width <= 2 && let Ok(ptr) = self.regs.alloc_temp() {
+                    self.abc(Opcode::ElemAddr, ptr, object, index);
+                    for i in 0..width {
+                        self.abc(Opcode::StoreOff, src + i, ptr, offset + i);
+                    }
+                    self.regs.free_temps_to(ptr);
+                } else {
+                    self.abc(Opcode::ArrayStore, src, object, index);
+                    self.abc(Opcode::Nop, width, offset, u8::from(slice));
+                }
             }
             Place::Memory {
                 object,
@@ -642,9 +680,9 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
 
 pub(super) fn bin_arith_opc(op: BinOp, ty: &Type) -> Result<Opcode, String> {
     Ok(match (op, ty.is_float()) {
-        (BinOp::Rem, false) if *ty == Type::U64 => Opcode::RemU64,
-        (BinOp::Div, false) if *ty == Type::U64 => Opcode::DivU64,
-        (BinOp::Shr, false) if *ty == Type::U64 => Opcode::ShrU64,
+        (BinOp::Rem, false) if ty.is_unsigned_int() => Opcode::RemU64,
+        (BinOp::Div, false) if ty.is_unsigned_int() => Opcode::DivU64,
+        (BinOp::Shr, false) if ty.is_unsigned_int() => Opcode::ShrU64,
         (BinOp::Add, false) => Opcode::AddI64,
         (BinOp::Sub, false) => Opcode::SubI64,
         (BinOp::Mul, false) => Opcode::MulI64,

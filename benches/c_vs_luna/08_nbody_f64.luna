@@ -1,0 +1,82 @@
+struct Body
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+end
+
+pub fn main() -> i64
+    let n = 64
+    let steps = 40
+    var bodies: [..]Body = []
+    var state = 123456789
+    for i in 0..n do
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        let xi_int = state & 1023
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        let yi_int = state & 1023
+        var x = -5.0
+        var y = -5.0
+        var k = 0
+        while k < xi_int do
+            x = x + 0.01
+            k = k + 1
+        end
+        k = 0
+        while k < yi_int do
+            y = y + 0.01
+            k = k + 1
+        end
+        bodies.push(Body{ x = x, y = y, vx = y * 0.05, vy = -x * 0.05 })
+    end
+
+    let dt = 0.01
+    let eps = 0.25
+    for s in 0..steps do
+        for i in 0..n do
+            let bi = bodies[i]
+            let xi = bi.x
+            let yi = bi.y
+            var ax = 0.0
+            var ay = 0.0
+            for j in 0..n do
+                let bj = bodies[j]
+                let dx = bj.x - xi
+                let dy = bj.y - yi
+                let inv = 1.0 / (dx * dx + dy * dy + eps)
+                ax = ax + dx * inv
+                ay = ay + dy * inv
+            end
+            bodies[i] = Body{ x = xi, y = yi, vx = bi.vx + ax * dt, vy = bi.vy + ay * dt }
+        end
+        for i in 0..n do
+            let bi = bodies[i]
+            bodies[i] = Body{
+                x = bi.x + bi.vx * dt,
+                y = bi.y + bi.vy * dt,
+                vx = bi.vx,
+                vy = bi.vy,
+            }
+        end
+    end
+
+    var h = 0
+    for i in 0..n do
+        let bi = bodies[i]
+        h = h * 17
+        if bi.x > 0.0 then
+            h = h + 1
+        end
+        if bi.y > 0.0 then
+            h = h + 2
+        end
+        if bi.vx > 0.0 then
+            h = h + 4
+        end
+        if bi.vy > 0.0 then
+            h = h + 8
+        end
+        h = h & 0x7fffffff
+    end
+    return h
+end

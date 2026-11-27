@@ -1,0 +1,431 @@
+//! Minimal function-level flat SSA IR (`Vec`-backed, freed per function).
+//!
+//! Pipeline:
+//! 1. `lower`: AST + `CheckedProgram` -> `IrFunc` (Braun-style SSA with block params)
+//! 2. `opt`:
+//!    - Pass 1: SROA + in-place array-element forwarding
+//!    - Pass 2: Array Header LICM (`ArrHdr` hoisted to loop preheader)
+//!    - Pass 3: Redundant Bounds-Check Hoisting/Elimination (dominated, IV, bitmask)
+//!    - Pass 4: Compile-Time ARC Elision (borrow-by-default `Retain`/`Release`)
+//! 3. `regalloc`: Linear-scan register allocation over RPO live intervals (`0..255`)
+//! 4. `emit`: Lowering to 32-bit fixed-width Lunaria bytecode
+
+pub mod emit;
+pub mod lower;
+pub mod opt;
+pub mod regalloc;
+
+use lunaria_syntax::BinOp;
+
+use crate::checker::FnId;
+use crate::types::TypeDefId;
+
+/// SSA value identifier (index into `IrFunc::val_types` / `val_defs`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
+pub struct ValId(pub u32);
+
+/// Basic block identifier (index into `IrFunc::blocks`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
+pub struct BlockId(pub u32);
+
+/// Instruction identifier (index into `IrFunc::insts`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
+pub struct InstId(pub u32);
+
+/// Sentinel for values defined by function/block parameters rather than an instruction.
+pub const DEF_PARAM: InstId = InstId(u32::MAX);
+
+/// Compact IR type classification.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum IrType {
+    Unit,
+    Bool,
+    I64,
+    U64,
+    F64,
+    /// Internal compiler-only place/data pointer (never exposed to user syntax).
+    Ptr,
+    /// ARC-managed heap handle (`[..]T`, `ref struct`, `map`, `str`).
+    ArcHandle,
+    /// FrameArena POD pointer (`arena struct`).
+    ArenaPtr,
+    /// Multi-slot value struct (before SROA).
+    Struct {
+        def: TypeDefId,
+        slots: u8,
+    },
+}
+
+impl IrType {
+    pub const fn is_arc(self) -> bool {
+        matches!(self, Self::ArcHandle)
+    }
+
+    pub const fn slots(self) -> u8 {
+        match self {
+            Self::Unit => 0,
+            Self::Struct { slots, .. } => slots,
+            _ => 1,
+        }
+    }
+}
+
+/// Comparison operator for `InstOp::Cmp` and fused branches.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    LtI64,
+    LeI64,
+    GtI64,
+    GeI64,
+    LtU64,
+    LeU64,
+    EqF64,
+    LtF64,
+    LeF64,
+}
+
+impl CmpOp {
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::LtI64 => Self::GeI64,
+            Self::LeI64 => Self::GtI64,
+            Self::GtI64 => Self::LeI64,
+            Self::GeI64 => Self::LtI64,
+            Self::LtU64 => Self::LeU64, // approximate; only used when exact
+            Self::LeU64 => Self::LtU64,
+            Self::EqF64 => Self::EqF64,
+            Self::LtF64 => Self::LeF64,
+            Self::LeF64 => Self::LtF64,
+        }
+    }
+}
+
+/// Flat SSA instruction operation.
+#[derive(Clone, Debug)]
+pub enum InstOp {
+    ConstI64(i64),
+    ConstF64(u64),
+    ConstBool(bool),
+    Copy(ValId),
+
+    BinOp {
+        op: BinOp,
+        lhs: ValId,
+        rhs: ValId,
+        is_float: bool,
+        is_unsigned: bool,
+    },
+    AddI64Imm {
+        lhs: ValId,
+        imm: i8,
+    },
+    Neg {
+        val: ValId,
+        is_float: bool,
+    },
+    BitNot(ValId),
+    Not(ValId),
+    Cmp {
+        op: CmpOp,
+        lhs: ValId,
+        rhs: ValId,
+    },
+
+    // --- Value structs (eliminated by Pass 1 SROA when non-escaping) ---
+    StructInit {
+        def: TypeDefId,
+        fields: Vec<ValId>,
+    },
+    FieldGet {
+        base: ValId,
+        slot_off: u8,
+    },
+    FieldSet {
+        base: ValId,
+        slot_off: u8,
+        val: ValId,
+    },
+
+    // --- Arrays & Internal Place Pointers ---
+    ArrayNew {
+        elem_slots: u8,
+    },
+    ArrayPush {
+        arr: ValId,
+        vals: Vec<ValId>,
+    },
+    ArrayLen {
+        arr: ValId,
+    },
+    /// Extracts `(data_ptr, len)` from an array header (0 FFI).
+    /// Produces `data_ptr` as `inst.result`, and writes `len` to `len_val`.
+    ArrHdr {
+        arr: ValId,
+        len_val: ValId,
+    },
+    /// Traps OOB if `(u64)idx >= (u64)len`.
+    BoundsCheck {
+        idx: ValId,
+        len: ValId,
+    },
+    /// Checked 1-slot scalar array load (`i64`/`f64`).
+    ArrGet1 {
+        arr: ValId,
+        idx: ValId,
+    },
+    /// Checked 1-slot scalar array store (`i64`/`f64`).
+    ArrSet1 {
+        arr: ValId,
+        idx: ValId,
+        val: ValId,
+    },
+    /// Unchecked 1-slot scalar array load using hoisted `data_ptr`.
+    ArrGet1Raw {
+        data_ptr: ValId,
+        idx: ValId,
+    },
+    /// Unchecked 1-slot scalar array store using hoisted `data_ptr`.
+    ArrSet1Raw {
+        data_ptr: ValId,
+        idx: ValId,
+        val: ValId,
+    },
+    /// Checked element address: `ptr = hdr->data + idx * stride_slots * 8`.
+    ElemAddr {
+        arr: ValId,
+        idx: ValId,
+        stride_slots: u8,
+    },
+    /// Unchecked element address using hoisted `data_ptr`.
+    ElemAddrRaw {
+        data_ptr: ValId,
+        idx: ValId,
+        stride_slots: u8,
+    },
+    /// In-place field load from a `Ptr` (`((u64*)ptr)[slot_off]`).
+    LoadOff {
+        ptr: ValId,
+        slot_off: u8,
+    },
+    /// In-place field store to a `Ptr` (`((u64*)ptr)[slot_off] = val`).
+    StoreOff {
+        ptr: ValId,
+        slot_off: u8,
+        val: ValId,
+    },
+    /// In-place multi-slot copy (`memcpy(dst_ptr, src_ptr, n_slots * 8)`).
+    CopySlots {
+        dst_ptr: ValId,
+        src_ptr: ValId,
+        n_slots: u8,
+    },
+
+    // --- Arena & Ref Structs ---
+    ArenaAlloc {
+        size_bytes: u16,
+        align_shift: u8,
+    },
+    LoadArenaField {
+        ptr: ValId,
+        slot_off: u8,
+    },
+    StoreArenaField {
+        ptr: ValId,
+        slot_off: u8,
+        val: ValId,
+    },
+    ArcAlloc {
+        size_bytes: u16,
+    },
+    LoadField {
+        obj: ValId,
+        slot_off: u8,
+    },
+    StoreField {
+        obj: ValId,
+        slot_off: u8,
+        val: ValId,
+    },
+
+    // --- Calls ---
+    Call {
+        callee: FnId,
+        args: Vec<ValId>,
+        ret_slots: u8,
+    },
+
+    // --- Borrow-by-Default ARC (inserted by Pass 4) ---
+    Retain(ValId),
+    Release(ValId),
+
+    /// Dead/eliminated instruction placeholder (skipped during regalloc & emit).
+    Nop,
+}
+
+/// A single SSA instruction.
+#[derive(Clone, Debug)]
+pub struct Inst {
+    pub result: Option<ValId>,
+    pub op: InstOp,
+}
+
+/// Block terminator.
+#[derive(Clone, Debug)]
+pub enum Terminator {
+    /// Unconditional jump with block-parameter arguments.
+    Jump {
+        target: BlockId,
+        args: Vec<ValId>,
+    },
+    /// Conditional branch on `cond` (nonzero -> `then_bb`, zero -> `else_bb`).
+    Branch {
+        cond: ValId,
+        then_bb: BlockId,
+        then_args: Vec<ValId>,
+        else_bb: BlockId,
+        else_args: Vec<ValId>,
+    },
+    /// Return from function (scalar or multi-slot).
+    Return {
+        vals: Vec<ValId>,
+    },
+    /// Unreachable / placeholder during construction.
+    Unreachable,
+}
+
+/// A basic block in the flat SSA IR.
+#[derive(Clone, Debug)]
+pub struct BasicBlock {
+    pub params: Vec<ValId>,
+    pub insts: Vec<InstId>,
+    pub term: Terminator,
+    pub preds: Vec<BlockId>,
+}
+
+/// Function-level flat SSA IR (`Vec`-backed, dropped after bytecode emission).
+#[derive(Clone, Debug)]
+pub struct IrFunc {
+    pub fn_id: FnId,
+    pub name: String,
+    /// `(ValId, IrType, owned)` — params are borrowed (`owned = false`) by default.
+    pub params: Vec<(ValId, IrType, bool)>,
+    pub ret_ty: IrType,
+    pub blocks: Vec<BasicBlock>,
+    pub insts: Vec<Inst>,
+    pub val_types: Vec<IrType>,
+    pub val_defs: Vec<InstId>,
+}
+
+impl IrFunc {
+    pub fn new(fn_id: FnId, name: String, ret_ty: IrType) -> Self {
+        Self {
+            fn_id,
+            name,
+            params: Vec::new(),
+            ret_ty,
+            blocks: Vec::new(),
+            insts: Vec::new(),
+            val_types: Vec::new(),
+            val_defs: Vec::new(),
+        }
+    }
+
+    pub fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+            preds: Vec::new(),
+        });
+        id
+    }
+
+    pub fn new_val(&mut self, ty: IrType, def: InstId) -> ValId {
+        let id = ValId(self.val_types.len() as u32);
+        self.val_types.push(ty);
+        self.val_defs.push(def);
+        id
+    }
+
+    pub fn add_block_param(&mut self, bb: BlockId, ty: IrType) -> ValId {
+        let v = self.new_val(ty, DEF_PARAM);
+        self.blocks[bb.0 as usize].params.push(v);
+        v
+    }
+
+    pub fn push_inst(&mut self, bb: BlockId, ty: Option<IrType>, op: InstOp) -> (InstId, Option<ValId>) {
+        let iid = InstId(self.insts.len() as u32);
+        let result = ty.map(|t| self.new_val(t, iid));
+        self.insts.push(Inst { result, op });
+        self.blocks[bb.0 as usize].insts.push(iid);
+        (iid, result)
+    }
+
+    pub fn set_term(&mut self, bb: BlockId, term: Terminator) {
+        self.blocks[bb.0 as usize].term = term;
+    }
+
+    /// Recomputes `preds` for all blocks from terminators.
+    pub fn recompute_preds(&mut self) {
+        for b in &mut self.blocks {
+            b.preds.clear();
+        }
+        let n = self.blocks.len();
+        for i in 0..n {
+            let bb = BlockId(i as u32);
+            match &self.blocks[i].term {
+                Terminator::Jump { target, .. } => {
+                    let t = target.0 as usize;
+                    if !self.blocks[t].preds.contains(&bb) {
+                        self.blocks[t].preds.push(bb);
+                    }
+                }
+                Terminator::Branch { then_bb, else_bb, .. } => {
+                    let t1 = then_bb.0 as usize;
+                    let t2 = else_bb.0 as usize;
+                    if !self.blocks[t1].preds.contains(&bb) {
+                        self.blocks[t1].preds.push(bb);
+                    }
+                    if !self.blocks[t2].preds.contains(&bb) {
+                        self.blocks[t2].preds.push(bb);
+                    }
+                }
+                Terminator::Return { .. } | Terminator::Unreachable => {}
+            }
+        }
+    }
+
+    /// Computes reverse postorder (RPO) of reachable blocks starting from `BlockId(0)`.
+    pub fn rpo(&self) -> Vec<BlockId> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut visited = vec![false; n];
+        let mut post = Vec::with_capacity(n);
+        fn dfs(f: &IrFunc, bb: BlockId, visited: &mut [bool], post: &mut Vec<BlockId>) {
+            let idx = bb.0 as usize;
+            if visited[idx] {
+                return;
+            }
+            visited[idx] = true;
+            match &f.blocks[idx].term {
+                Terminator::Jump { target, .. } => dfs(f, *target, visited, post),
+                Terminator::Branch { then_bb, else_bb, .. } => {
+                    dfs(f, *else_bb, visited, post);
+                    dfs(f, *then_bb, visited, post);
+                }
+                Terminator::Return { .. } | Terminator::Unreachable => {}
+            }
+            post.push(bb);
+        }
+        dfs(self, BlockId(0), &mut visited, &mut post);
+        post.reverse();
+        post
+    }
+}

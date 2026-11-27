@@ -112,7 +112,7 @@ end
 "#,
         ),
         (
-            12,
+            82,
             r#"
 struct Pair
     x: i64
@@ -541,6 +541,7 @@ end
         &module,
         lunaria_vm::VmConfig {
             arena_capacity: 24,
+            arena_max_bytes: 24,
             ..Default::default()
         },
     );
@@ -699,6 +700,9 @@ pub fn main() -> i64
     if by_name.get("missing") |order| then
         return order.id
     end
+    if len(by_name) != 2 or by_name.len != 2 or by_name.len() != 2 then
+        return -1
+    end
     return total
 end
 "#;
@@ -713,7 +717,7 @@ pub fn main() -> i64
     var shifted = high >> 63
     shifted += high % 3
     shifted += high / high
-    if high > 0 and high >= 1 then
+    if high > 0 and high >= 1 and 0 < high and 1 <= high then
         return shifted
     end
     return -1

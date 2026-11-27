@@ -6,6 +6,10 @@ use lunaria_vm::{Instruction, Opcode};
 use super::{FnCodegen, Place};
 use crate::types::Type;
 
+pub(super) fn is_fast_scalar_map(key: &Type, value: &Type) -> bool {
+    key.is_int() && (value.is_int() || value.is_float() || *value == Type::Bool)
+}
+
 impl FnCodegen<'_, '_> {
     fn map_find(&mut self, object: u8, key: u8, ty: &Type) -> Result<u8, String> {
         if !ty.is_int() && !matches!(ty, Type::Str | Type::Bool) {
@@ -57,6 +61,24 @@ impl FnCodegen<'_, '_> {
         let Type::Map(key, value) = self.expr_type(id) else {
             return Err("missing map type".into());
         };
+        if is_fast_scalar_map(&key, &value) {
+            return self.with_temps(|this| {
+                let map = this.regs.alloc_temp()?;
+                this.abc(Opcode::MapNew, map, 1, 0);
+                let k_reg = this.regs.alloc_temp()?;
+                let v_reg = this.regs.alloc_temp()?;
+                for &id in this.module.arena.slice(entries) {
+                    let AstNode::MapEntry { key: k, value: v } = *this.module.arena.get(id) else {
+                        return Err("invalid map initializer".into());
+                    };
+                    this.emit_typed(k, k_reg, &key)?;
+                    this.emit_typed(v, v_reg, &value)?;
+                    this.abc(Opcode::MapInsert, map, k_reg, v_reg);
+                }
+                this.emit_mov_range(dst, map, 1);
+                Ok(())
+            });
+        }
         let key_width = self.cg.slot_width(&key);
         let value_width = self.cg.slot_width(&value).max(1);
         let width = key_width.checked_add(value_width).ok_or("map entry exceeds 255 slots")?;
@@ -110,6 +132,16 @@ impl FnCodegen<'_, '_> {
         let Type::Map(key, value) = self.expr_type(object) else {
             return Ok(false);
         };
+        if is_fast_scalar_map(&key, &value) {
+            let map = self.regs.alloc_temp()?;
+            self.emit_expr_into(object, map)?;
+            let k_reg = self.regs.alloc_temp()?;
+            let v_reg = self.regs.alloc_temp()?;
+            self.emit_typed(index, k_reg, &key)?;
+            self.emit_typed(rhs, v_reg, &value)?;
+            self.abc(Opcode::MapInsert, map, k_reg, v_reg);
+            return Ok(true);
+        }
         let key_width = self.cg.slot_width(&key);
         let value_width = self.cg.slot_width(&value).max(1);
         let width = key_width.checked_add(value_width).ok_or("map entry exceeds 255 slots")?;
@@ -167,8 +199,9 @@ impl FnCodegen<'_, '_> {
             let done = this.emit(Instruction::ad_signed(Opcode::JmpIf, missing, 0));
             this.imm(dst, 1);
             this.load_place(dst + 1, place, width);
-            this.cg.code[done] =
-                Instruction::ad_signed(Opcode::JmpIf, missing, (this.current_pc() - done) as i16);
+            let delta = i16::try_from(this.current_pc() - done)
+                .map_err(|_| "map get branch is too long")?;
+            this.cg.code[done] = Instruction::ad_signed(Opcode::JmpIf, missing, delta);
             Ok(true)
         })
     }

@@ -6,6 +6,7 @@ pub mod arc_lower;
 pub mod checker;
 pub mod codegen;
 pub mod diagnostic;
+pub mod ir;
 pub mod regalloc;
 pub mod resolver;
 pub mod types;

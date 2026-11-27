@@ -1,5 +1,5 @@
 use std::{
-    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
+    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
     cell::Cell,
     marker::PhantomData,
     mem::needs_drop,
@@ -9,13 +9,25 @@ use std::{
     slice,
 };
 
-const DEFAULT_CAPACITY: usize = 2 * 1024 * 1024;
+const DEFAULT_CAPACITY: usize = 64 * 1024;
+const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_ALIGNMENT: usize = 16;
 
+/// Metadata for one slab in a chained [`FrameArena`].
+#[repr(C)]
+pub struct ArenaSlab {
+    pub prev: *mut ArenaSlab,
+    pub start: *mut u8,
+    pub end: *mut u8,
+    pub capacity: usize,
+}
+
 /// A saved position in a [`FrameArena`] for bulk reclamation.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
     owner: NonNull<u8>,
+    slab: *mut ArenaSlab,
     ptr: NonNull<u8>,
 }
 
@@ -46,66 +58,187 @@ impl<T> DerefMut for FrameBox<'_, T> {
     }
 }
 
-/// Fixed-capacity, downward-bumping allocator for one frame's plain data.
+/// Chained-slab, downward-bumping allocator for one frame's plain data.
 ///
-/// Allocation takes `&self` so multiple values coexist; reset takes `&mut self`
-/// so references cannot escape a reset. Drop-needing types fail at compile time.
+/// Layout is `#[repr(C)]` and synchronized with `struct FrameArena` in `vm_context.h`
+/// so the C dispatch kernel can perform hot-path bump allocation in 3 instructions.
+#[repr(C)]
 pub struct FrameArena {
-    start: NonNull<u8>,
-    end: NonNull<u8>,
-    ptr: Cell<NonNull<u8>>,
+    pub ptr: Cell<NonNull<u8>>,
+    pub start: Cell<NonNull<u8>>,
+    pub end: Cell<NonNull<u8>>,
+    pub current: Cell<*mut ArenaSlab>,
+    pub free_slabs: Cell<*mut ArenaSlab>,
+    pub initial_cap: usize,
+    pub total_bytes: Cell<usize>,
+    pub max_total_bytes: usize,
 }
 
-// SAFETY: uniquely owns its backing chunk and is `!Sync` (via `Cell`).
+const _: () = {
+    assert!(std::mem::size_of::<FrameArena>() == 64);
+    assert!(std::mem::offset_of!(FrameArena, ptr) == 0);
+    assert!(std::mem::offset_of!(FrameArena, start) == 8);
+    assert!(std::mem::offset_of!(FrameArena, end) == 16);
+    assert!(std::mem::offset_of!(FrameArena, current) == 24);
+    assert!(std::mem::offset_of!(FrameArena, free_slabs) == 32);
+    assert!(std::mem::offset_of!(FrameArena, initial_cap) == 40);
+    assert!(std::mem::offset_of!(FrameArena, total_bytes) == 48);
+    assert!(std::mem::offset_of!(FrameArena, max_total_bytes) == 56);
+};
+
+// SAFETY: uniquely owns its backing slabs and is `!Sync` (via `Cell`).
 unsafe impl Send for FrameArena {}
 
+fn alloc_slab(capacity: usize, zeroed: bool) -> *mut ArenaSlab {
+    let (start, end) = if capacity == 0 {
+        let d = NonNull::dangling().as_ptr();
+        (d, d)
+    } else {
+        let layout =
+            Layout::from_size_align(capacity, CHUNK_ALIGNMENT).expect("invalid arena capacity");
+        // SAFETY: `capacity > 0` and `CHUNK_ALIGNMENT` is a power of two.
+        let raw = unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } };
+        let start = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout)).as_ptr();
+        // SAFETY: `start` points to an allocation of `capacity` bytes.
+        (start, unsafe { start.add(capacity) })
+    };
+    Box::into_raw(Box::new(ArenaSlab {
+        prev: ptr::null_mut(),
+        start,
+        end,
+        capacity,
+    }))
+}
+
+unsafe fn free_slab(slab: *mut ArenaSlab) {
+    // SAFETY: `slab` was created via `Box::into_raw` in `alloc_slab`.
+    let boxed = unsafe { Box::from_raw(slab) };
+    if let Some(cap) = NonZeroUsize::new(boxed.capacity) {
+        // SAFETY: `start` was allocated with `(cap, CHUNK_ALIGNMENT)`.
+        unsafe {
+            dealloc(boxed.start, Layout::from_size_align_unchecked(cap.get(), CHUNK_ALIGNMENT));
+        }
+    }
+}
+
 impl FrameArena {
+    /// Creates a fixed-capacity `FrameArena` (no chaining beyond `capacity`).
     pub fn with_capacity(capacity: usize) -> Self {
-        let (start, end) = if capacity == 0 {
-            let d = NonNull::dangling();
-            (d, d)
-        } else {
-            let layout =
-                Layout::from_size_align(capacity, CHUNK_ALIGNMENT).expect("invalid arena capacity");
-            // SAFETY: `capacity > 0` and `CHUNK_ALIGNMENT` is a power of two.
-            let start = NonNull::new(unsafe { alloc_zeroed(layout) })
-                .unwrap_or_else(|| handle_alloc_error(layout));
-            // SAFETY: `start` points to an allocation of `capacity` bytes.
-            (start, unsafe { start.add(capacity) })
+        Self::new_inner(capacity, capacity, true)
+    }
+
+    /// Creates a chained-slab `FrameArena` starting at `initial_cap` and growing up to
+    /// `max_total_bytes` on demand.
+    pub fn chained(initial_cap: usize, max_total_bytes: usize) -> Self {
+        Self::new_inner(initial_cap, max_total_bytes.max(initial_cap), false)
+    }
+
+    fn new_inner(initial_cap: usize, max_total_bytes: usize, zeroed: bool) -> Self {
+        let slab = alloc_slab(initial_cap, zeroed);
+        // SAFETY: `slab` was just allocated.
+        let (start, end) = unsafe {
+            (NonNull::new_unchecked((*slab).start), NonNull::new_unchecked((*slab).end))
         };
         Self {
-            start,
-            end,
             ptr: Cell::new(end),
+            start: Cell::new(start),
+            end: Cell::new(end),
+            current: Cell::new(slab),
+            free_slabs: Cell::new(ptr::null_mut()),
+            initial_cap,
+            total_bytes: Cell::new(initial_cap),
+            max_total_bytes,
         }
     }
 
-    /// Allocates raw bytes for `layout` by bumping downward and masking alignment.
-    ///
-    /// The returned pointer is uninitialized and must not be dereferenced after
-    /// a reset that invalidates its position.
+    /// Allocates raw bytes for `layout` by bumping downward; chains a new slab on overflow
+    /// if `max_total_bytes` permits.
     pub fn alloc_layout(&self, layout: Layout) -> Option<NonNull<u8>> {
         if layout.size() == 0 {
             // SAFETY: `Layout::align()` is always a non-zero power of two.
             let p = ptr::without_provenance_mut(layout.align());
             return Some(unsafe { NonNull::new_unchecked(p) });
         }
-        let addr = self.ptr.get().addr().get().checked_sub(layout.size())? & !(layout.align() - 1);
-        if addr < self.start.addr().get() {
-            return None;
+        let align_mask = layout.align() - 1;
+        let cur = self.ptr.get().addr().get();
+        if let Some(sub) = cur.checked_sub(layout.size()) {
+            let addr = sub & !align_mask;
+            if addr >= self.start.get().addr().get() {
+                // SAFETY: `addr >= self.start.addr() > 0` and lies within `[start, end)`.
+                let ptr = self.start.get().with_addr(unsafe { NonZeroUsize::new_unchecked(addr) });
+                self.ptr.set(ptr);
+                return Some(ptr);
+            }
         }
-        // SAFETY: `addr >= self.start.addr() > 0` and lies within `[start, end)`.
-        let ptr = self.start.with_addr(unsafe { NonZeroUsize::new_unchecked(addr) });
-        self.ptr.set(ptr);
-        Some(ptr)
+        self.alloc_layout_slow(layout)
     }
 
-    /// Allocates and initializes a value, panicking if the chunk is exhausted.
+    #[cold]
+    #[inline(never)]
+    pub fn alloc_layout_slow(&self, layout: Layout) -> Option<NonNull<u8>> {
+        let needed = layout.size().checked_add(layout.align())?;
+        // Check recycled slabs first.
+        let mut prev_ptr: *mut ArenaSlab = ptr::null_mut();
+        let mut cand = self.free_slabs.get();
+        while !cand.is_null() {
+            // SAFETY: `cand` is a valid slab on `free_slabs`.
+            let c_ref = unsafe { &mut *cand };
+            if c_ref.capacity >= needed {
+                // Unlink from free_slabs.
+                if prev_ptr.is_null() {
+                    self.free_slabs.set(c_ref.prev);
+                } else {
+                    // SAFETY: `prev_ptr` is a valid slab on `free_slabs`.
+                    unsafe { (*prev_ptr).prev = c_ref.prev };
+                }
+                c_ref.prev = self.current.get();
+                self.current.set(cand);
+                // SAFETY: slab pointers are non-null.
+                let start = unsafe { NonNull::new_unchecked(c_ref.start) };
+                let end = unsafe { NonNull::new_unchecked(c_ref.end) };
+                self.start.set(start);
+                self.end.set(end);
+                self.ptr.set(end);
+                return self.alloc_layout(layout);
+            }
+            prev_ptr = cand;
+            cand = c_ref.prev;
+        }
+
+        // Allocate a new slab if within `max_total_bytes`.
+        let cur_total = self.total_bytes.get();
+        if cur_total >= self.max_total_bytes {
+            return None;
+        }
+        let remaining = self.max_total_bytes - cur_total;
+        let min_cap = needed.next_multiple_of(4096);
+        if min_cap > remaining {
+            return None;
+        }
+        // SAFETY: `current` is always non-null.
+        let cur_cap = unsafe { (*self.current.get()).capacity };
+        let next_cap = cur_cap.saturating_mul(2).max(min_cap).min(remaining);
+        let new_slab = alloc_slab(next_cap, false);
+        // SAFETY: `new_slab` was just allocated.
+        unsafe {
+            (*new_slab).prev = self.current.get();
+            self.current.set(new_slab);
+            let start = NonNull::new_unchecked((*new_slab).start);
+            let end = NonNull::new_unchecked((*new_slab).end);
+            self.start.set(start);
+            self.end.set(end);
+            self.ptr.set(end);
+        }
+        self.total_bytes.set(cur_total + next_cap);
+        self.alloc_layout(layout)
+    }
+
+    /// Allocates and initializes a value, panicking if the arena is exhausted.
     pub fn alloc<T>(&self, value: T) -> FrameBox<'_, T> {
         self.try_alloc(value).expect("FrameArena capacity exhausted")
     }
 
-    /// Attempts to allocate a value without growing or running destructors.
+    /// Attempts to allocate a value without running destructors.
     ///
     /// ```compile_fail
     /// let arena = lunaria_handles::FrameArena::with_capacity(64);
@@ -123,12 +256,17 @@ impl FrameArena {
     }
 
     pub fn capacity(&self) -> usize {
-        self.end.addr().get() - self.start.addr().get()
+        self.end.get().addr().get() - self.start.get().addr().get()
     }
 
-    /// Bytes consumed from the chunk end, including alignment padding.
+    /// Total bytes allocated across all slabs in this arena.
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes.get()
+    }
+
+    /// Bytes consumed from the active slab end, including alignment padding.
     pub fn used(&self) -> usize {
-        self.end.addr().get() - self.ptr.get().addr().get()
+        self.end.get().addr().get() - self.ptr.get().addr().get()
     }
 
     /// Pointer to the start of the active downward-bump region `[ptr..end)`.
@@ -139,50 +277,96 @@ impl FrameArena {
     /// Contiguous byte view of the active downward-bump region `[ptr..end)`.
     pub fn used_slice(&self) -> &[u8] {
         // SAFETY: `ptr` is non-null, aligned for `u8`, and `[ptr..end)` lies within
-        // the zero-initialized backing chunk of `used()` bytes (or is empty when `used() == 0`).
+        // the backing chunk of `used()` bytes (or is empty when `used() == 0`).
         unsafe { slice::from_raw_parts(self.used_ptr(), self.used()) }
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
-            owner: self.start,
+            owner: self.start.get(),
+            slab: self.current.get(),
             ptr: self.ptr.get(),
         }
     }
 
-    /// Restores a saved chunk position without running destructors.
-    ///
-    /// Checkpoints are reusable positions, not branch-capability tokens. Any
-    /// in-bounds checkpoint from this arena may be restored while no allocations
-    /// are borrowed, regardless of intervening resets or allocation branches.
+    /// Restores a saved position without running destructors, recycling any slabs
+    /// allocated after the checkpoint.
     pub fn reset_to(&mut self, cp: Checkpoint) {
-        assert_eq!(cp.owner, self.start, "checkpoint from another FrameArena");
-        assert!(cp.ptr >= self.start && cp.ptr <= self.end, "checkpoint outside FrameArena");
+        // First validate that `cp.slab` belongs to this arena's active chain before mutating.
+        let mut scan = self.current.get();
+        while !scan.is_null() && scan != cp.slab {
+            // SAFETY: `scan` is a valid slab in the active chain.
+            scan = unsafe { (*scan).prev };
+        }
+        assert!(!scan.is_null(), "checkpoint from another FrameArena");
+        // SAFETY: `scan == cp.slab` is a valid slab.
+        let (start, end) = unsafe {
+            (NonNull::new_unchecked((*scan).start), NonNull::new_unchecked((*scan).end))
+        };
+        assert_eq!(cp.owner, start, "checkpoint from another FrameArena");
+        assert!(cp.ptr >= start && cp.ptr <= end, "checkpoint outside FrameArena");
+
+        let mut cur = self.current.get();
+        while cur != cp.slab {
+            // SAFETY: `cur` is a valid slab in the active chain.
+            let prev = unsafe { (*cur).prev };
+            unsafe { (*cur).prev = self.free_slabs.get() };
+            self.free_slabs.set(cur);
+            cur = prev;
+        }
+        self.current.set(cur);
+        self.start.set(start);
+        self.end.set(end);
         self.ptr.set(cp.ptr);
     }
 
-    /// Reclaims the entire chunk without running destructors.
+    /// Reclaims all slabs without running destructors, keeping the initial slab active
+    /// and recycling overflow slabs for future frames.
     pub fn reset(&mut self) {
-        self.ptr.set(self.end);
+        let mut cur = self.current.get();
+        // Walk down to the initial slab (where `prev == null`).
+        while !cur.is_null() {
+            // SAFETY: `cur` is a valid slab in the active chain.
+            let prev = unsafe { (*cur).prev };
+            if prev.is_null() {
+                // Initial slab reached.
+                let (start, end) = unsafe {
+                    (NonNull::new_unchecked((*cur).start), NonNull::new_unchecked((*cur).end))
+                };
+                self.current.set(cur);
+                self.start.set(start);
+                self.end.set(end);
+                self.ptr.set(end);
+                break;
+            }
+            unsafe { (*cur).prev = self.free_slabs.get() };
+            self.free_slabs.set(cur);
+            cur = prev;
+        }
     }
 }
 
 impl Default for FrameArena {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY)
+        Self::chained(DEFAULT_CAPACITY, DEFAULT_MAX_BYTES)
     }
 }
 
 impl Drop for FrameArena {
     fn drop(&mut self) {
-        if let Some(cap) = NonZeroUsize::new(self.capacity()) {
-            // SAFETY: `start` was allocated with `(cap, CHUNK_ALIGNMENT)` in `with_capacity`.
-            unsafe {
-                dealloc(
-                    self.start.as_ptr(),
-                    Layout::from_size_align_unchecked(cap.get(), CHUNK_ALIGNMENT),
-                );
-            }
+        let mut cur = self.current.get();
+        while !cur.is_null() {
+            // SAFETY: `cur` is a valid slab.
+            let prev = unsafe { (*cur).prev };
+            unsafe { free_slab(cur) };
+            cur = prev;
+        }
+        let mut free = self.free_slabs.get();
+        while !free.is_null() {
+            // SAFETY: `free` is a valid slab.
+            let prev = unsafe { (*free).prev };
+            unsafe { free_slab(free) };
+            free = prev;
         }
     }
 }
@@ -234,6 +418,29 @@ mod tests {
     }
 
     #[test]
+    fn chained_slabs_grow_and_recycle_on_reset() {
+        let mut arena = FrameArena::chained(64, 16 * 1024);
+        let cp = arena.checkpoint();
+        // Allocate more than 64 bytes -> chains a new slab.
+        for i in 0..20_u64 {
+            let b = arena.alloc([i; 4]);
+            assert_eq!(b[0], i);
+        }
+        assert!(arena.total_bytes() > 64);
+        let peak = arena.total_bytes();
+        arena.reset_to(cp);
+        assert_eq!(arena.used(), 0);
+        // Re-allocating reuses recycled slabs without growing total_bytes.
+        for i in 0..20_u64 {
+            let b = arena.alloc([i; 4]);
+            assert_eq!(b[0], i);
+        }
+        assert_eq!(arena.total_bytes(), peak);
+        arena.reset();
+        assert_eq!(arena.used(), 0);
+    }
+
+    #[test]
     #[should_panic(expected = "another FrameArena")]
     fn cross_arena_checkpoint_panics() {
         let mut first = FrameArena::with_capacity(64);
@@ -260,10 +467,11 @@ mod tests {
     #[should_panic(expected = "checkpoint outside FrameArena")]
     fn out_of_bounds_checkpoint_panics() {
         let mut arena = FrameArena::with_capacity(64);
-        let beyond_end = arena.end.addr().get() + 1;
+        let beyond_end = arena.end.get().addr().get() + 1;
         let cp = Checkpoint {
-            owner: arena.start,
-            ptr: arena.end.with_addr(NonZeroUsize::new(beyond_end).unwrap()),
+            owner: arena.start.get(),
+            slab: arena.current.get(),
+            ptr: arena.end.get().with_addr(NonZeroUsize::new(beyond_end).unwrap()),
         };
         arena.reset_to(cp);
     }
@@ -272,13 +480,13 @@ mod tests {
     fn used_ptr_and_slice_on_empty_arenas() {
         let zero = FrameArena::with_capacity(0);
         assert!(!zero.used_ptr().is_null());
-        assert_eq!(zero.used_ptr(), zero.end.as_ptr().cast_const());
+        assert_eq!(zero.used_ptr(), zero.end.get().as_ptr().cast_const());
         assert_eq!(zero.used_slice(), &[]);
         assert_eq!(zero.used_slice().as_ptr(), zero.used_ptr());
 
         let fresh = FrameArena::with_capacity(64);
         assert!(!fresh.used_ptr().is_null());
-        assert_eq!(fresh.used_ptr(), fresh.end.as_ptr().cast_const());
+        assert_eq!(fresh.used_ptr(), fresh.end.get().as_ptr().cast_const());
         assert_eq!(fresh.used_slice(), &[]);
         assert_eq!(fresh.used_slice().as_ptr(), fresh.used_ptr());
     }

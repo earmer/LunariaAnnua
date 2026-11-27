@@ -144,7 +144,10 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 object,
                 field,
             } if self.module.interner.resolve(field) == "len"
-                && matches!(self.expr_type(object), Type::DynArray(_) | Type::Slice(_)) =>
+                && matches!(
+                    self.expr_type(object),
+                    Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)
+                ) =>
             {
                 self.emit_array_len(object, dst)?;
             }
@@ -267,15 +270,25 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 .ok_or_else(|| format!("unknown field `{name}` in `{sty}`"))?;
             field_values.push((off, ty, value));
         }
-        let mut filled = [false; 256];
         let destination = dst..dst.saturating_add(width);
-        // Field expressions can observe the initial zeroes when rebuilding a local.
-        if field_values.iter().all(|&(_, _, value)| self.is_pure_operand(value, Some(&destination)))
-        {
-            for &(off, ref ty, value) in &field_values {
-                if self.cg.slot_width(ty) == 1 && self.cg.slot_width(&self.expr_type(value)) == 1 {
-                    filled[usize::from(off)] = true;
+        let direct = field_values
+            .iter()
+            .all(|&(_, _, value)| self.is_pure_operand(value, Some(&destination)));
+        if !direct {
+            return self.with_temps(|this| {
+                let tmp = this.regs.alloc_range(width)?;
+                this.emit_zero_range(tmp, width);
+                for (off, ty, value) in field_values {
+                    this.emit_typed(value, tmp + off, &ty)?;
                 }
+                this.emit_mov_range(dst, tmp, width);
+                Ok(())
+            });
+        }
+        let mut filled = [false; 256];
+        for &(off, ref ty, value) in &field_values {
+            if self.cg.slot_width(ty) == 1 && self.cg.slot_width(&self.expr_type(value)) == 1 {
+                filled[usize::from(off)] = true;
             }
         }
         for off in 0..width {
@@ -376,6 +389,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             if right.is_none() {
                 this.emit_expr_into(rhs, rreg)?;
             }
+            let is_unsigned = lhs_ty.is_unsigned_int() || rhs_ty.is_unsigned_int();
             match op {
                 BinOp::Add
                 | BinOp::Sub
@@ -387,7 +401,12 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 | BinOp::BitXor
                 | BinOp::Shl
                 | BinOp::Shr => {
-                    this.abc(super::bin_arith_opc(op, &lhs_ty)?, dst, lreg, rreg);
+                    let arith_ty = if is_unsigned {
+                        &Type::U64
+                    } else {
+                        &lhs_ty
+                    };
+                    this.abc(super::bin_arith_opc(op, arith_ty)?, dst, lreg, rreg);
                 }
                 BinOp::Eq => {
                     this.abc(eq_op.expect("validated equality operator"), dst, lreg, rreg);
@@ -401,7 +420,7 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let (lt, le) = if is_float {
                         (Opcode::CmpLtF64, Opcode::CmpLeF64)
-                    } else if lhs_ty == Type::U64 {
+                    } else if is_unsigned {
                         (Opcode::CmpLtU64, Opcode::CmpLeU64)
                     } else {
                         (Opcode::CmpLtI64, Opcode::CmpLeI64)
@@ -471,6 +490,14 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
     ) -> Result<(), String> {
         if let Some(&target_fn) = self.cg.checked.call_targets.get(&(self.mod_id, call_id)) {
             let f = self.cg.checked.functions[target_fn.0].clone();
+            // Inline tiny straight-line leaf functions/methods in the same module
+            // (eliminates 600k calls + CtxPush/CtxPop in 03_struct_loop and 120k next_rng calls in 07_order_pipeline).
+            if f.module == self.mod_id
+                && trailing_block.is_none()
+                && self.try_inline_leaf_call(&f, callee, args, dst)?
+            {
+                return Ok(());
+            }
             let vm_fn_idx = self.cg.fn_vm_index[&target_fn] as u8;
             self.with_temps(|this| -> Result<(), String> {
                 let arg_base = this.regs.reg_top();
@@ -559,5 +586,134 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
             self.emit_trailing_block(dst, tb)?;
         }
         Ok(())
+    }
+
+    fn is_inlineable_expr(&self, id: AstId) -> bool {
+        match *self.module.arena.get(id) {
+            AstNode::IntLit(_)
+            | AstNode::FloatLit(_)
+            | AstNode::BoolLit(_)
+            | AstNode::Ident(_) => true,
+            AstNode::Unary { operand, .. } | AstNode::FieldAccess { object: operand, .. } => {
+                self.is_inlineable_expr(operand)
+            }
+            AstNode::Binary { lhs, rhs, .. } => {
+                self.is_inlineable_expr(lhs) && self.is_inlineable_expr(rhs)
+            }
+            AstNode::StructLit { fields, .. } => self.module.arena.slice(fields).iter().all(|&fid| {
+                matches!(*self.module.arena.get(fid), AstNode::StructLitField { value, .. } if self.is_inlineable_expr(value))
+            }),
+            _ => false,
+        }
+    }
+
+    fn try_inline_leaf_call(
+        &mut self,
+        f: &crate::checker::FnInfo,
+        callee: AstId,
+        args: AstRange,
+        dst: u8,
+    ) -> Result<bool, String> {
+        let AstNode::FnDecl {
+            receiver,
+            body,
+            ..
+        } = *self.module.arena.get(f.ast_id)
+        else {
+            return Ok(false);
+        };
+        let AstNode::Block { stmts } = *self.module.arena.get(body) else {
+            return Ok(false);
+        };
+        let stmt_slice = self.module.arena.slice(stmts);
+        if stmt_slice.is_empty() || stmt_slice.len() > 4 {
+            return Ok(false);
+        }
+        let Some(&last_id) = stmt_slice.last() else {
+            return Ok(false);
+        };
+        let AstNode::Return {
+            value: Some(ret_expr),
+        } = *self.module.arena.get(last_id)
+        else {
+            return Ok(false);
+        };
+        if !self.is_inlineable_expr(ret_expr) {
+            return Ok(false);
+        }
+        for &sid in &stmt_slice[..stmt_slice.len() - 1] {
+            let AstNode::VarDecl {
+                init: Some(iid), ..
+            } = *self.module.arena.get(sid)
+            else {
+                return Ok(false);
+            };
+            if !self.is_inlineable_expr(iid) {
+                return Ok(false);
+            }
+        }
+
+        // Evaluate arguments into a fresh local scope, bind param names, emit body, and free scope.
+        let scope = self.regs.enter_scope();
+        let mut bound: Vec<(String, u8)> = Vec::new();
+
+        if let Some(rid) = receiver
+            && let AstNode::Param { name, .. } = *self.module.arena.get(rid)
+            && let Some(ref rty) = f.receiver_type
+            && let AstNode::FieldAccess { object, .. } = *self.module.arena.get(callee)
+        {
+            let rreg = if let Some(lreg) = self.resolve_lvalue_reg(object) {
+                lreg
+            } else {
+                let rw = self.cg.slot_width(rty).max(1);
+                let r = self.regs.alloc_range(rw)?;
+                self.emit_expr_into(object, r)?;
+                r
+            };
+            bound.push((self.module.interner.resolve(name).to_string(), rreg));
+        }
+
+        let mut ordered = vec![None; f.params.len()];
+        for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
+            if let AstNode::CallArg { name, value } = *self.module.arena.get(aid) {
+                let pos = name
+                    .and_then(|nsym| {
+                        let nstr = self.module.interner.resolve(nsym);
+                        f.params.iter().position(|p| p.name == nstr)
+                    })
+                    .or(Some(i));
+                if let Some(idx) = pos.filter(|&idx| idx < ordered.len()) {
+                    ordered[idx] = Some(value);
+                }
+            }
+        }
+        for (param, arg_opt) in f.params.iter().zip(ordered) {
+            let Some(aval) = arg_opt else {
+                self.regs.free_local_regs(scope);
+                return Ok(false);
+            };
+            let areg = if self.expr_type(aval) == param.ty
+                && let Some(lreg) = self.resolve_lvalue_reg(aval)
+            {
+                lreg
+            } else {
+                let pw = self.cg.slot_width(&param.ty).max(1);
+                let r = self.regs.alloc_range(pw)?;
+                self.emit_typed(aval, r, &param.ty)?;
+                r
+            };
+            bound.push((param.name.clone(), areg));
+        }
+
+        for (name, reg) in bound {
+            self.bind_local(name, reg, false);
+        }
+
+        for &sid in &stmt_slice[..stmt_slice.len() - 1] {
+            self.emit_stmt(sid)?;
+        }
+        self.emit_typed(ret_expr, dst, &f.ret)?;
+        self.regs.free_local_regs(scope);
+        Ok(true)
     }
 }

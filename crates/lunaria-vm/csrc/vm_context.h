@@ -18,6 +18,21 @@ extern "C" {
 /* Call stack depth limit (protects fallback dispatchers from native stack overflow) */
 #define MAX_CALL_DEPTH    256u
 
+/* ARC object kinds & flags */
+#define ARC_KIND_BYTES    0u
+#define ARC_KIND_STRUCT   1u
+#define ARC_KIND_ARRAY    2u
+#define ARC_KIND_MAP      3u
+#define ARC_KIND_STRING   4u
+
+#define ARC_FLAG_HAS_WEAK      1u
+#define ARC_FLAG_HAS_RC_FIELDS 2u
+#define ARC_FLAG_IMMORTAL      4u
+#define ARC_FLAG_INLINE_DATA   8u
+
+#define MAP_CTRL_EMPTY     0x00u
+#define MAP_CTRL_TOMBSTONE 0x01u
+
 /* 32-bit fixed-width instruction decoding macros (ABC / AD / E formats) */
 #define LUNARIA_INSN_OP(insn) ((uint8_t)((insn) & 0xFFu))
 #define LUNARIA_INSN_A(insn)  ((uint8_t)(((insn) >> 8) & 0xFFu))
@@ -96,12 +111,94 @@ enum LunariaOpcode {
     OP_DIV_U64              = 0x40,
     OP_CMP_LT_U64           = 0x41,
     OP_CMP_LE_U64           = 0x42,
-    OP_COUNT                = 0x43
+    OP_ARR_HDR              = 0x43,
+    OP_ELEM_ADDR            = 0x44,
+    OP_BOUNDS_CHECK         = 0x45,
+    OP_ELEM_ADDR_UNCHECKED  = 0x46,
+    OP_PTR_ADD8             = 0x47,
+    OP_PTR_ADD16            = 0x48,
+    OP_ARR_GET1_RAW         = 0x49,
+    OP_ARR_SET1_RAW         = 0x4A,
+    OP_LOAD_OFF             = 0x4B,
+    OP_STORE_OFF            = 0x4C,
+    OP_COPY_SLOTS           = 0x4D,
+    OP_ARR_GET1             = 0x4E,
+    OP_ARR_SET1             = 0x4F,
+    OP_JMP_UNLESS_NE        = 0x50,
+    OP_JMP_UNLESS_GT_I64    = 0x51,
+    OP_JMP_UNLESS_GE_I64    = 0x52,
+    OP_JMP_UNLESS_LT_I64_IMM = 0x53,
+    OP_JMP_UNLESS_EQ_IMM    = 0x54,
+    OP_LOOP_IF_GT_I64       = 0x55,
+    OP_RETAIN               = 0x56,
+    OP_RELEASE              = 0x57,
+    OP_PTR_ADD_SCALED       = 0x58,
+    OP_MAP_NEW              = 0x59,
+    OP_MAP_INSERT           = 0x5A,
+    OP_MAP_GET              = 0x5B,
+    OP_COUNT                = 0x5C
 };
 
 typedef struct VmContext VmContext;
 typedef struct ArcHeap ArcHeap;
-typedef struct FrameArena FrameArena;
+
+/* Intrusive 32-byte ARC header */
+typedef struct ArcHeader {
+    uint32_t          rc;
+    uint8_t           kind;
+    uint8_t           flags;
+    uint16_t          drop_desc_idx;
+    uint64_t          weak_key;
+    struct ArcHeader *prev;
+    struct ArcHeader *next;
+} ArcHeader;
+
+typedef struct ArcBytes {
+    ArcHeader header;
+    size_t    byte_len;
+    size_t    _pad;
+} ArcBytes;
+
+typedef struct ArcArray {
+    ArcHeader header;
+    uint64_t *data;
+    uint32_t  len;
+    uint32_t  cap;
+    uint32_t  elem_width;
+    uint32_t  arr_flags;
+    uint64_t  _pad;
+} ArcArray;
+
+typedef struct ArcMap {
+    ArcHeader header;
+    uint8_t  *ctrl;
+    uint64_t *entries;
+    uint32_t  len;
+    uint32_t  cap_mask;
+    uint32_t  tombstones;
+    uint8_t   key_kind;
+    uint8_t   val_width;
+    uint8_t   entry_stride;
+    uint8_t   _pad;
+} ArcMap;
+
+typedef struct ArenaSlab {
+    struct ArenaSlab *prev;
+    uint8_t          *start;
+    uint8_t          *end;
+    size_t            capacity;
+} ArenaSlab;
+
+typedef struct FrameArena {
+    uint8_t   *ptr;
+    uint8_t   *start;
+    uint8_t   *end;
+    ArenaSlab *current;
+    ArenaSlab *free_slabs;
+    size_t     initial_cap;
+    size_t     total_bytes;
+    size_t     max_total_bytes;
+} FrameArena;
 
 typedef uint32_t (*HostFn)(VmContext *ctx, uint32_t base_offset);
 
@@ -146,6 +243,12 @@ struct VmContext {
 };
 
 /* Layout verification against Rust #[repr(C)] definitions */
+_Static_assert(sizeof(ArcHeader) == 32, "ArcHeader size must be 32 bytes");
+_Static_assert(sizeof(ArcBytes) == 48, "ArcBytes size must be 48 bytes");
+_Static_assert(sizeof(ArcArray) == 64, "ArcArray size must be 64 bytes");
+_Static_assert(sizeof(ArcMap) == 64, "ArcMap size must be 64 bytes");
+_Static_assert(sizeof(FrameArena) == 64, "FrameArena size must be 64 bytes");
+
 _Static_assert(sizeof(CallFrame) == 16, "CallFrame size must be 16 bytes");
 _Static_assert(offsetof(CallFrame, func_id) == 0, "CallFrame.func_id offset");
 _Static_assert(offsetof(CallFrame, base_offset) == 4, "CallFrame.base_offset offset");
@@ -173,23 +276,15 @@ _Static_assert(
 /* C99 dispatch entry point */
 uint32_t lunaria_vm_run(VmContext *ctx);
 
-/* Rust runtime helper functions called by the C99 dispatch kernel */
+/* Rust runtime helper functions called by the C99 dispatch kernel (cold/alloc paths) */
 uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint64_t *out_ptr);
-uint8_t *lunaria_rt_field(VmContext *ctx, uint64_t obj_ptr, uint8_t slot);
-uint8_t *lunaria_rt_arena_field(VmContext *ctx, uint64_t obj_ptr, uint8_t slot);
-typedef struct ArrayBuffer {
-    uint64_t *slots;
-    uint32_t len;
-    uint32_t width;
-} ArrayBuffer;
-
+void     lunaria_rt_arc_drop(VmContext *ctx, ArcHeader *hdr);
 uint32_t lunaria_rt_array_new(VmContext *ctx, uint8_t width, uint64_t *out_ptr);
-uint32_t lunaria_rt_array_buffer(VmContext *ctx, uint64_t obj, ArrayBuffer *out);
 uint32_t lunaria_rt_array_push(VmContext *ctx, uint64_t obj, const uint64_t *slots, uint8_t width);
+uint32_t lunaria_rt_map_new(VmContext *ctx, uint8_t key_kind, uint8_t val_width, uint64_t *out_ptr);
+uint32_t lunaria_rt_map_insert_u64(VmContext *ctx, uint64_t obj, uint64_t key, const uint64_t *val);
 uint32_t lunaria_rt_load_str(VmContext *ctx, uint16_t constant, uint64_t *dst);
 uint32_t lunaria_rt_str_eq(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs);
-void     lunaria_rt_rc_inc(VmContext *ctx, uint64_t obj_ptr);
-void     lunaria_rt_rc_dec(VmContext *ctx, uint64_t obj_ptr);
 uint32_t lunaria_rt_weak_new(VmContext *ctx, uint64_t obj_ptr, uint64_t *out_key);
 uint64_t lunaria_rt_weak_upgrade(VmContext *ctx, uint64_t raw_key);
 uint32_t lunaria_rt_arena_alloc(VmContext *ctx, uint64_t size, uint64_t align_shift, uint64_t *out_ptr);

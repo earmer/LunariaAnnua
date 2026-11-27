@@ -31,6 +31,13 @@ c_sources = [
     "02_fib",
     "03_struct_loop",
     "04_arena_alloc",
+    "05_quicksort",
+    "06_struct_heap",
+    "07_order_pipeline",
+    "08_nbody_f64",
+    "09_map_lookup",
+    "10_matrix_mul",
+    "11_game_ecs_tick",
 ]
 
 luna_sources = [
@@ -39,6 +46,13 @@ luna_sources = [
     ("02_fib", 1_028_457),
     ("03_struct_loop", 200_000),
     ("04_arena_alloc", 200_000),
+    ("05_quicksort", 10_000),
+    ("06_struct_heap", 4_000),
+    ("07_order_pipeline", 30_000),
+    ("08_nbody_f64", 40),
+    ("09_map_lookup", 50_000),
+    ("10_matrix_mul", 262_144),
+    ("11_game_ecs_tick", 122_880),
 ]
 
 compile_times = {"c": {}, "luna": {}}
@@ -74,58 +88,48 @@ for name, _ in luna_sources:
         "meta": json.loads(res.stdout),
     }
 
-# Run C benchmarks (each binary performs internal warmup + timed runs)
-for name in c_sources:
-    exe = os.path.join(build_dir, name)
-    res = subprocess.run([exe], check=True, capture_output=True, text=True)
-    for line in res.stdout.strip().splitlines():
-        row = json.loads(line)
-        c_results[row["name"]] = row
-
-# Run Lunaria VM benchmarks (.lbc only, excluding compile time)
-def bench_lunac(lbc_path: str, ops: int, warmup: int = 3, runs: int = 11):
-    cmd = [lunac, "run", lbc_path, "--fuel", "1000000000", "--json"]
-    last_out = None
-    for _ in range(warmup):
-        r = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        last_out = json.loads(r.stdout)
-    samples = []
-    for _ in range(runs):
-        t0 = time.perf_counter_ns()
-        r = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        t1 = time.perf_counter_ns()
-        last_out = json.loads(r.stdout)
-        samples.append(t1 - t0)
-    samples.sort()
-    return {
-        "result": last_out["result"],
-        "fuel_remaining": last_out["fuel_remaining"],
-        "ops": ops,
-        "min_ns": samples[0],
-        "median_ns": int(statistics.median(samples)),
+rows = [(name, name, name) for name, _ in luna_sources if name != "04_arena_alloc"]
+rows[4:4] = [
+    ("04_arena_alloc", "04b_c_malloc_free_200k", "04_arena_alloc"),
+    ("04b_vm_arena_alloc", "04a_c_arena_bump_2k", "04b_vm_arena_alloc"),
+]
+ops_by_name = dict(luna_sources)
+ops_by_name["04b_vm_arena_alloc"] = 2000
+for label, ck, lk in rows:
+    c_exe = "04_arena_alloc" if label.startswith("04") else label
+    c_cmd = [os.path.join(build_dir, c_exe)]
+    luna_cmd = [lunac, "run", os.path.join(build_dir, f"{lk}.lbc"), "--fuel", "1000000000", "--json"]
+    c_samples, luna_samples = [], []
+    expected = None
+    for i in range(23):
+        outputs = {}
+        commands = [("c", c_cmd), ("luna", luna_cmd)]
+        if i % 2:
+            commands.reverse()
+        for language, cmd in commands:
+            t0 = time.perf_counter_ns()
+            res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            outputs[language] = (res.stdout, time.perf_counter_ns() - t0)
+        c = next(row for row in map(json.loads, outputs["c"][0].splitlines()) if row["name"] == ck)
+        luna = json.loads(outputs["luna"][0])
+        if not label.startswith("04"):
+            assert c["result"] >= 0 and c["result"] == luna["result"], (label, c, luna)
+            if expected is None:
+                expected = c["result"]
+            assert c["result"] == expected and c["ops"] == ops_by_name[lk], (label, c)
+        if i >= 3:
+            c_samples.append(c["median_ns"])
+            luna_samples.append(outputs["luna"][1])
+    c_results[ck] = dict(c, median_ns=int(statistics.median(c_samples)), samples_ns=c_samples)
+    luna_results[lk] = {
+        "result": luna["result"], "fuel_remaining": luna["fuel_remaining"],
+        "ops": ops_by_name[lk], "min_ns": min(luna_samples),
+        "median_ns": int(statistics.median(luna_samples)), "samples_ns": luna_samples,
     }
-
-for name, ops in luna_sources:
-    lbc = os.path.join(build_dir, f"{name}.lbc")
-    luna_results[name] = bench_lunac(lbc, ops, warmup=3, runs=11)
-
-luna_results["04b_vm_arena_alloc"] = bench_lunac(
-    os.path.join(build_dir, "04b_vm_arena_alloc.lbc"), 2000, warmup=3, runs=11
-)
+    print(f"  {label}: C={c['result']} Luna={luna['result']}", flush=True)
 
 noop_med_ns = luna_results["00_noop"]["median_ns"]
 noop_min_ns = luna_results["00_noop"]["min_ns"]
-
-# Verify result parity
-pairs = [
-    ("01_int_loop", "01_int_loop"),
-    ("02_fib", "02_fib"),
-    ("03_struct_loop", "03_struct_loop"),
-]
-for cname, lname in pairs:
-    assert c_results[cname]["result"] == luna_results[lname]["result"], (
-        f"Mismatch on {cname}: C={c_results[cname]['result']} vs Luna={luna_results[lname]['result']}"
-    )
 
 output = {
     "compile_times": compile_times,
@@ -141,24 +145,17 @@ with open(os.path.join(build_dir, "results.json"), "w") as f:
 print("\n[4/4] Benchmark Summary (median):")
 print(f"  lunac noop baseline (process + decode + Vm::new): {noop_med_ns/1e6:.3f} ms (min {noop_min_ns/1e6:.3f} ms)")
 print()
-header = f"{'Benchmark':<22} {'C -O3 (ms)':>12} {'Luna Raw (ms)':>14} {'Luna Net (ms)':>14} {'Ratio (Net/C)':>14} {'Luna Ops/s':>14}"
-print(header)
-print("-" * len(header))
-
-rows = [
-    ("01_int_loop", "01_int_loop", "01_int_loop"),
-    ("02_fib (fib=28)", "02_fib", "02_fib"),
-    ("03_struct_loop", "03_struct_loop", "03_struct_loop"),
-    ("04_arena_struct_200k", "04b_c_malloc_free_200k", "04_arena_alloc"),
-    ("04b_vm_arena_2k", "04a_c_arena_bump_2k", "04b_vm_arena_alloc"),
-]
-
+print(f"{'Benchmark':<23} {'Ops/N':>10} {'C ms':>10} {'Luna total ms':>14} {'Luna net ms':>12} {'Luna/C':>10} {'% of C':>10}")
 for label, ck, lk in rows:
     c_ns = c_results[ck]["median_ns"]
-    l_raw = luna_results[lk]["median_ns"]
-    l_net = max(1, l_raw - noop_med_ns)
-    ops = luna_results[lk]["ops"]
-    ratio = l_net / max(1, c_ns)
-    ops_s = ops / (l_net / 1e9)
-    print(f"{label:<22} {c_ns/1e6:>12.3f} {l_raw/1e6:>14.3f} {l_net/1e6:>14.3f} {ratio:>13.1f}x {ops_s:>14,.0f}")
+    raw = luna_results[lk]["median_ns"]
+    net = raw - noop_med_ns
+    # CLI startup jitter dominates the sub-millisecond arena probe.
+    resolved = lk not in ("00_noop", "04b_vm_arena_alloc") and net > 0
+    ratio = net / c_ns if resolved and c_ns else None
+    net_str = f"{net/1e6:.3f}" if resolved else "0.000" if lk == "00_noop" else "unresolved"
+    ratio_str = f"{ratio:.2f}x" if ratio is not None else "-"
+    pct_str = f"{ratio*100:.0f}%" if ratio is not None else "-"
+    print(f"{label:<23} {luna_results[lk]['ops']:>10,} {c_ns/1e6:>10.6f} "
+          f"{raw/1e6:>14.3f} {net_str:>12} {ratio_str:>10} {pct_str:>10}")
 PY

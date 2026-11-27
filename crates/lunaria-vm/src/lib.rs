@@ -292,6 +292,7 @@ mod tests {
         );
         let cfg = VmConfig {
             arena_capacity: 64,
+            arena_max_bytes: 64,
             ..VmConfig::default()
         };
         let mut vm = Vm::with_config(&module, cfg);
@@ -341,5 +342,145 @@ mod tests {
 
         assert_eq!(vm.resume(Some(27)), VmStatus::Ok);
         assert_eq!(vm.reg(0), Some(42));
+    }
+
+    #[test]
+    fn nested_yield_and_resume_in_fast_path() {
+        // main calls helper(10); helper yields 10, adds resume value, returns to main.
+        let module = Module::new(
+            vec![fn_meta(0, 0, 8), fn_meta(4, 1, 8)],
+            vec![],
+            vec![
+                imm(2, 10),
+                abc(Call, 2, 1, 0),
+                abc(AddI64Imm, 0, 0, 5),
+                halt(),
+                // helper: r0 = 10
+                abc(Yield, 0, 1, 0),
+                abc(AddI64, 2, 0, 1),
+                abc(Ret, 2, 0, 0),
+            ],
+        );
+        let mut vm = Vm::new(&module);
+        assert_eq!(vm.run(0), VmStatus::Yielded);
+        assert_eq!(vm.yield_value(), 10);
+        assert_eq!(vm.resume(Some(27)), VmStatus::Ok);
+        assert_eq!(vm.reg(0), Some(42));
+    }
+
+    #[test]
+    fn nested_arc_container_drop_reaches_zero_live_count() {
+        let mut heap = ArcHeap::new();
+        let outer = heap.alloc_array(1);
+        unsafe { heap.set_drop_mask(outer, 1) }; // slot 0 holds child ARC handle
+        for _ in 0..8 {
+            let inner = heap.alloc_array(1);
+            let raw = inner as usize as u64;
+            unsafe { heap.array_push(outer.cast(), &raw, 1).unwrap() };
+        }
+        assert_eq!(heap.live_count(), 9);
+        heap.rc_dec(outer);
+        assert_eq!(heap.live_count(), 0);
+    }
+
+    #[test]
+    fn place_pointer_copy_slots_and_imm_branch_oob() {
+        // Array of 4x 1-slot i64: test ArrHdr, BoundsCheck, ArrSet1Raw/ArrGet1Raw,
+        // ElemAddr, LoadOff/StoreOff, overlapping CopySlots, Retain/Release.
+        let vm = run_code(
+            vec![
+                abc(ArrayNew, 0, 1, 0), // r0 = arr
+                imm(1, 10),
+                abc(ArrayPush, 0, 1, 1),
+                imm(1, 20),
+                abc(ArrayPush, 0, 1, 1),
+                imm(1, 30),
+                abc(ArrayPush, 0, 1, 1),
+                abc(ArrHdr, 2, 0, 3),     // r2 = data_ptr, r3 = len (3)
+                imm(4, 1),
+                abc(BoundsCheck, 4, 3, 0),
+                abc(ArrGet1Raw, 5, 2, 4), // r5 = 20
+                imm(6, 99),
+                abc(ArrSet1Raw, 6, 2, 4), // arr[1] = 99
+                abc(ElemAddr, 7, 0, 4),   // r7 = &arr[1]
+                abc(LoadOff, 8, 7, 0),    // r8 = 99
+                imm(9, 0),
+                abc(ElemAddr, 10, 0, 9),  // r10 = &arr[0]
+                abc(CopySlots, 7, 10, 2), // overlapping copy: arr[1..3] = arr[0..2] -> [10, 10, 99]
+                imm(11, 2),
+                abc(ArrGet1, 12, 0, 11),  // r12 = 99
+                abc(Retain, 0, 0, 0),
+                abc(Release, 0, 0, 0),
+                abc(Release, 0, 0, 0),
+                halt(),
+            ],
+            VmStatus::Ok,
+        );
+        assert_eq!(vm.reg(5), Some(20));
+        assert_eq!(vm.reg(8), Some(99));
+        assert_eq!(vm.reg(12), Some(99));
+        assert_eq!(vm.arc_heap().live_count(), 0);
+
+        // JmpUnlessLtI64Imm / JmpUnlessEqImm out-of-bounds jump must trap OOB.
+        run_code(vec![imm(0, 5), abc(JmpUnlessLtI64Imm, 0, 2, 50), halt()], VmStatus::TrapOob);
+        run_code(vec![imm(0, 5), abc(JmpUnlessEqImm, 0, 2, 50), halt()], VmStatus::TrapOob);
+    }
+
+    #[test]
+    fn vm_arena_multi_slab_chaining_and_reset() {
+        // Allocate 32 KiB three times (> 64 KiB initial slab) -> chains a second slab cleanly.
+        let mut vm = Vm::new(&Module::new(
+            vec![],
+            vec![],
+            vec![
+                imm(1, 16384),
+                abc(AddI64, 1, 1, 1), // r1 = 32768
+                abc(ArenaAlloc, 2, 1, 4),
+                abc(ArenaAlloc, 3, 1, 4),
+                abc(ArenaAlloc, 4, 1, 4),
+                halt(),
+            ],
+        ));
+        assert_eq!(vm.run(0), VmStatus::Ok);
+        assert!(vm.frame_arena().total_bytes() > 64 * 1024);
+        vm.frame_arena_mut().reset();
+        assert_eq!(vm.frame_arena().used(), 0);
+    }
+
+    #[test]
+    fn map_new_insert_find_get_rehash_and_miss() {
+        // Insert 2500 keys (triggers multiple rehashes), overwrite key 42,
+        // verify MapGet hit, MapFind hit, and MapGet miss.
+        let vm = run_code(
+            vec![
+                abc(MapNew, 0, 1, 0),    // r0 = map (val_slots=1, key_kind=0)
+                imm(1, 0),               // r1 = i
+                imm(2, 2500),            // r2 = limit
+                abc(AddI64, 3, 1, 1),    // r3 = i * 2
+                abc(MapInsert, 0, 1, 3), // map[i] = i * 2
+                abc(AddI64Imm, 1, 1, 1), // i += 1
+                abc(LoopIfLtI64, 1, 2, 3),
+                // Overwrite key 42 with 9999
+                imm(4, 42),
+                imm(5, 9999),
+                abc(MapInsert, 0, 4, 5),
+                // MapGet hit (key 42 -> r6=9999, r7=1)
+                abc(MapGet, 6, 0, 4),
+                // MapGet miss (key 9999 -> r8=0, r9=0)
+                abc(MapGet, 8, 0, 5),
+                // MapFind hit (key 42 -> r10 != u64::MAX)
+                abc(MapFind, 10, 0, 4),
+                abc(Nop, 0, 0, 0), // aux word: str_key = 0
+                abc(Release, 0, 0, 0),
+                halt(),
+            ],
+            VmStatus::Ok,
+        );
+        assert_eq!(vm.reg(6), Some(9999));
+        assert_eq!(vm.reg(7), Some(1));
+        assert_eq!(vm.reg(8), Some(0));
+        assert_eq!(vm.reg(9), Some(0));
+        assert_ne!(vm.reg(10), Some(u64::MAX));
+        assert_eq!(vm.arc_heap().live_count(), 0);
     }
 }

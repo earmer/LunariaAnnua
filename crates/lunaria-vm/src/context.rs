@@ -4,7 +4,10 @@ use std::{alloc::Layout, ffi::c_void, mem::offset_of};
 
 use lunaria_handles::FrameArena;
 
-use crate::arc::{ArcHeap, ArcObject, LunaStr, SSO_MAX_LEN};
+use crate::arc::{
+    ARC_KIND_ARRAY, ARC_KIND_MAP, ArcArray, ArcHeader, ArcHeap, ArcMap, ArcObject, LunaStr,
+    SSO_MAX_LEN,
+};
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_YIELDED: u32 = 1;
@@ -144,23 +147,6 @@ unsafe fn with_ctx_out(
     }
 }
 
-/// Runs `f` on a non-zero `obj_ptr` if `ctx` has a valid `ArcHeap`.
-///
-/// # Safety
-/// `ctx` must be null or a valid `VmContext` pointer.
-unsafe fn with_arc_obj(
-    ctx: *mut VmContext,
-    obj_ptr: u64,
-    f: impl FnOnce(&mut ArcHeap, *mut ArcObject),
-) {
-    // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    if obj_ptr != 0
-        && let Some(heap) = (unsafe { arc_heap_mut(ctx) })
-    {
-        f(heap, obj_ptr as usize as *mut ArcObject);
-    }
-}
-
 /// Allocates a zeroed ARC object of `size` bytes on `ctx->arc_heap`.
 ///
 /// # Safety
@@ -182,11 +168,19 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
     }
 }
 
-#[repr(C)]
-pub struct ArrayBuffer {
-    slots: *mut u64,
-    len: u32,
-    width: u32,
+/// Cold drop helper called by C `OP_RELEASE` / `OP_RC_DEC` when `hdr->rc == 0`.
+///
+/// # Safety
+/// `ctx` must be a valid `VmContext` with a live `arc_heap` and `hdr` must be a live `ArcHeader` with `rc == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_arc_drop(ctx: *mut VmContext, hdr: *mut ArcHeader) {
+    if hdr.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is a valid active `VmContext` with exclusive `arc_heap` access.
+    if let Some(heap) = unsafe { arc_heap_mut(ctx) } {
+        unsafe { heap.drop_object(hdr) };
+    }
 }
 
 /// Creates an ARC array with the given nonzero slot width.
@@ -211,34 +205,6 @@ pub unsafe extern "C" fn lunaria_rt_array_new(
     }
 }
 
-/// Returns the current backing buffer for a live array. The pointer stays valid
-/// until the next operation on this heap.
-///
-/// # Safety
-/// The dispatch kernel must provide a valid context and output buffer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_array_buffer(
-    ctx: *mut VmContext,
-    obj: u64,
-    out: *mut ArrayBuffer,
-) -> u32 {
-    // SAFETY: the dispatch kernel exclusively owns the heap.
-    let Some(array) = (unsafe { arc_heap_mut(ctx) })
-        .and_then(|heap| heap.array_mut(obj as usize as *const ArcObject))
-    else {
-        return STATUS_TRAP_OOB;
-    };
-    // SAFETY: out points to the dispatcher’s ArrayBuffer on the stack.
-    unsafe {
-        out.write(ArrayBuffer {
-            slots: array.slots.as_mut_ptr(),
-            len: (array.slots.len() / usize::from(array.width)) as u32,
-            width: u32::from(array.width),
-        })
-    };
-    STATUS_OK
-}
-
 /// Appends one element to a live array.
 ///
 /// # Safety
@@ -251,22 +217,71 @@ pub unsafe extern "C" fn lunaria_rt_array_push(
     slots: *const u64,
     width: u8,
 ) -> u32 {
+    if obj == 0 {
+        return STATUS_TRAP_OOB;
+    }
     // SAFETY: the dispatch kernel exclusively owns the heap.
-    let Some(array) = (unsafe { arc_heap_mut(ctx) })
-        .and_then(|heap| heap.array_mut(obj as usize as *const ArcObject))
-    else {
+    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
         return STATUS_TRAP_OOB;
     };
-    if width != array.width {
+    let hdr = obj as usize as *mut ArcHeader;
+    // SAFETY: `hdr` is a live ARC object pointer.
+    if unsafe { (*hdr).kind } != ARC_KIND_ARRAY {
         return STATUS_TRAP_OOB;
     }
-    let width = usize::from(width);
-    if array.slots.len() / width >= u32::MAX as usize || array.slots.try_reserve(width).is_err() {
-        return STATUS_TRAP_OOM;
+    let arr = hdr.cast::<ArcArray>();
+    // SAFETY: `arr` is a live `ArcArray` and `slots` has `width` valid u64s.
+    match unsafe { heap.array_push(arr, slots, width) } {
+        Ok(()) => STATUS_OK,
+        Err(()) => STATUS_TRAP_OOM,
     }
-    // SAFETY: the dispatch kernel validates the input range in its register file.
-    array.slots.extend_from_slice(unsafe { std::slice::from_raw_parts(slots, width) });
-    STATUS_OK
+}
+
+/// Creates an empty O(1) open-addressing `ArcMap`.
+///
+/// # Safety
+/// The dispatch kernel must provide a valid context and output slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_map_new(
+    ctx: *mut VmContext,
+    key_kind: u8,
+    val_width: u8,
+    out: *mut u64,
+) -> u32 {
+    // SAFETY: the dispatch kernel supplies the active context and an in-bounds output register.
+    unsafe {
+        with_ctx_out(ctx, out, |c| {
+            let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
+            Ok(heap.alloc_map(key_kind, val_width) as usize as u64)
+        })
+    }
+}
+
+/// Inserts or updates a scalar `u64` key in a live `ArcMap` (cold path for growth/rehash).
+///
+/// # Safety
+/// `ctx` must be valid, `obj` must point to a live `ArcMap`, and `val` must be valid for `val_width` u64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_map_insert_u64(
+    ctx: *mut VmContext,
+    obj: u64,
+    key: u64,
+    val: *const u64,
+) -> u32 {
+    if obj == 0 {
+        return STATUS_TRAP_OOB;
+    }
+    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
+        return STATUS_TRAP_OOB;
+    };
+    let hdr = obj as usize as *mut ArcHeader;
+    if unsafe { (*hdr).kind } != ARC_KIND_MAP {
+        return STATUS_TRAP_OOB;
+    }
+    match unsafe { heap.map_insert_u64(hdr.cast::<ArcMap>(), key, val) } {
+        Ok(()) => STATUS_OK,
+        Err(()) => STATUS_TRAP_OOM,
+    }
 }
 
 /// Loads a UTF-8 string packed in the constant pool into two registers.
@@ -279,9 +294,14 @@ pub unsafe extern "C" fn lunaria_rt_load_str(
     constant: u16,
     dst: *mut [u64; 2],
 ) -> u32 {
-    // SAFETY: the context and its constant table are valid for this call.
-    let c = unsafe { &*ctx };
-    // SAFETY: the VM provides a non-null table pointer, even for an empty table.
+    // SAFETY: `ctx` is null or points to a valid active `VmContext`.
+    let Some(c) = (unsafe { ctx.as_ref() }) else {
+        return STATUS_TRAP_OOB;
+    };
+    if c.consts_len == 0 || c.consts_base.is_null() {
+        return STATUS_TRAP_OOB;
+    }
+    // SAFETY: `consts_base` is non-null and valid for `consts_len` elements.
     let constants = unsafe { std::slice::from_raw_parts(c.consts_base, c.consts_len as usize) };
     let Some((&len, words)) = constants.get(usize::from(constant)..).and_then(<[_]>::split_first)
     else {
@@ -329,75 +349,14 @@ pub unsafe extern "C" fn lunaria_rt_str_eq(
     lhs: *const [u64; 2],
     rhs: *const [u64; 2],
 ) -> u32 {
-    // SAFETY: the context points to a live heap and comparison only reads it.
-    let Some(heap) = (unsafe { (*ctx).arc_heap.cast::<ArcHeap>().as_ref() }) else {
+    // SAFETY: `ctx` is null or points to a valid active `VmContext` with a live heap.
+    let Some(heap) = (unsafe { ctx.as_ref().and_then(|c| c.arc_heap.cast::<ArcHeap>().as_ref()) })
+    else {
         return 0;
     };
     // SAFETY: the caller checks that each operand spans two initialized slots.
     let (left, right) = unsafe { (LunaStr::from_slots(&*lhs), LunaStr::from_slots(&*rhs)) };
     u32::from(left.as_str(heap).zip(right.as_str(heap)).is_some_and(|(a, b)| a == b))
-}
-
-/// Resolves an eight-byte field of a live ARC object by slot offset.
-///
-/// # Safety
-/// `ctx` must be a valid active VM context, or null. The pointer is valid until
-/// the next heap operation and must only be used to access the selected slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_field(ctx: *mut VmContext, obj_ptr: u64, slot: u8) -> *mut u8 {
-    let offset = usize::from(slot) * size_of::<u64>();
-    // SAFETY: the dispatch kernel owns the heap for the duration of this call.
-    unsafe { arc_heap_mut(ctx) }
-        .and_then(|heap| heap.payload_mut(obj_ptr as usize as *const ArcObject))
-        .and_then(|payload| payload.get_mut(offset..offset + size_of::<u64>()))
-        .map_or(std::ptr::null_mut(), |field| field.as_mut_ptr())
-}
-
-/// Resolves an eight-byte slot within the active FrameArena region.
-///
-/// # Safety
-/// `ctx` must be a valid active VM context with exclusive access to the arena.
-/// The returned pointer is valid until the arena is reset or dropped.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_arena_field(
-    ctx: *mut VmContext,
-    obj_ptr: u64,
-    slot: u8,
-) -> *mut u8 {
-    // SAFETY: the active VM context owns the arena and cannot reset it here.
-    let Some(arena) = (unsafe { (*ctx).frame_arena.cast::<FrameArena>().as_mut() }) else {
-        return std::ptr::null_mut();
-    };
-    let start = arena.used_ptr().cast_mut();
-    let size = size_of::<u64>();
-    let requested = usize::try_from(obj_ptr)
-        .ok()
-        .and_then(|addr| addr.checked_sub(start.addr()))
-        .and_then(|off| off.checked_add(usize::from(slot) * size));
-    match requested.zip(arena.used().checked_sub(size)) {
-        Some((off, last)) if off <= last => start.wrapping_add(off),
-        _ => std::ptr::null_mut(),
-    }
-}
-
-/// Increments the non-atomic `u32` refcount of an ARC object.
-///
-/// # Safety
-/// `ctx` must be a valid `VmContext` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_rc_inc(ctx: *mut VmContext, obj_ptr: u64) {
-    // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    unsafe { with_arc_obj(ctx, obj_ptr, ArcHeap::rc_inc) };
-}
-
-/// Decrements the non-atomic `u32` refcount of an ARC object, freeing it if `rc == 0`.
-///
-/// # Safety
-/// `ctx` must be a valid `VmContext` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_rc_dec(ctx: *mut VmContext, obj_ptr: u64) {
-    // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    unsafe { with_arc_obj(ctx, obj_ptr, ArcHeap::rc_dec) };
 }
 
 /// Creates a `SlotMap` weak reference (`HandleKey`) for a live ARC object.

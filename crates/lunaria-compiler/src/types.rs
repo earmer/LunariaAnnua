@@ -68,6 +68,11 @@ impl Type {
         matches!(self, Self::U8 | Self::I32 | Self::I64 | Self::U64)
     }
 
+    /// Returns `true` if this type is an unsigned integer primitive.
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(self, Self::U8 | Self::U64)
+    }
+
     /// Returns `true` if this type is a floating-point primitive.
     pub fn is_float(&self) -> bool {
         matches!(self, Self::F32 | Self::F64)

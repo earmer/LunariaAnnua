@@ -78,6 +78,36 @@ impl<'a, 'b> FnCodegen<'a, 'b> {
                     if let Place::Slots(reg) = dst {
                         return this.emit_typed(value, reg, &ty);
                     }
+                    // Direct in-place element-to-element struct copy (`a[i] = a[parent]`) via CopySlots.
+                    if let Place::Element {
+                        object: dst_obj,
+                        index: dst_idx,
+                        offset: 0,
+                        slice: false,
+                    } = dst
+                        && width >= 2
+                        && let AstNode::Index {
+                            object: src_obj_ast,
+                            index: src_idx_ast,
+                        } = *this.module.arena.get(value)
+                        && matches!(this.expr_type(src_obj_ast), Type::DynArray(_))
+                    {
+                        let src_place = this.emit_element_place(src_obj_ast, src_idx_ast)?;
+                        if let Place::Element {
+                            object: src_obj,
+                            index: src_idx,
+                            offset: 0,
+                            slice: false,
+                        } = src_place
+                        {
+                            let dst_ptr = this.regs.alloc_temp()?;
+                            let src_ptr = this.regs.alloc_temp()?;
+                            this.abc(Opcode::ElemAddr, dst_ptr, dst_obj, dst_idx);
+                            this.abc(Opcode::ElemAddr, src_ptr, src_obj, src_idx);
+                            this.abc(Opcode::CopySlots, dst_ptr, src_ptr, width);
+                            return Ok(());
+                        }
+                    }
                     let rhs = this.regs.alloc_range(width)?;
                     this.emit_typed(value, rhs, &ty)?;
                     this.store_place(dst, rhs, width);

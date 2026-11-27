@@ -1,0 +1,116 @@
+struct Account
+    id: i64
+    status: i64
+    tier: i64
+    balance: i64
+    tx_count: i64
+    flags: i64
+end
+
+arena struct Receipt
+    account_id: i64
+    settled_amount: i64
+    fee: i64
+    tier: i64
+end
+
+fn calc_fee(amount: i64, tier: i64, tx_count: i64) -> i64
+    if tier == 0 then
+        return amount * 3 / 100
+    end
+    if tier == 1 then
+        return amount * 2 / 100
+    end
+    if tier == 2 then
+        if tx_count > 10 then
+            return amount / 200
+        end
+        return amount / 100
+    end
+    if amount > 2000 then
+        return 5 + amount / 100
+    end
+    return 5
+end
+
+fn validate_transition(status: i64, op: i64, balance: i64, amount: i64) -> bool
+    if op == 2 then
+        return status == 1 and balance >= amount
+    end
+    return (status == 1 or status == 2) and balance >= amount
+end
+
+fn next_rng(state: i64) -> i64
+    return (state * 1103515245 + 12345) & 0x7fffffff
+end
+
+pub fn main() -> i64
+    let n = 30000
+    var accounts: [..]Account = []
+    for i in 0..1024 do
+        accounts.push(Account{ id = i })
+    end
+    var state = 123456789
+    var settled = 0
+    var fees = 0
+    var rejected = 0
+    var receipts = 0
+    for i in 0..n do
+        state = next_rng(state)
+        let slot = (state >> 16) & 1023
+        state = next_rng(state)
+        let op = (state >> 16) & 3
+        state = next_rng(state)
+        let tier = (state >> 16) & 3
+        state = next_rng(state)
+        let amount = ((state >> 16) & 4095) + 1
+        var account = accounts[slot]
+        if op == 0 then
+            if account.status == 0 or account.status == 3 then
+                account = Account{ id = slot, status = 1, tier = tier, balance = amount }
+            end
+        elif op == 1 then
+            if account.status == 1 then
+                account.balance = account.balance + amount
+                account.tx_count = account.tx_count + 1
+                if account.balance >= 8192 then
+                    account.flags = account.flags | 1
+                end
+            end
+        else
+            let fee = calc_fee(amount, account.tier, account.tx_count)
+            if validate_transition(account.status, op, account.balance, amount + fee) then
+                if op == 2 then
+                    account.balance = account.balance - amount - fee
+                    if account.balance < 100 then
+                        account.status = 2
+                    end
+                else
+                    let receipt = arena_alloc(Receipt{
+                        account_id = account.id, settled_amount = amount,
+                        fee = fee, tier = account.tier,
+                    })
+                    settled = settled + receipt.settled_amount
+                    fees = fees + receipt.fee
+                    receipts = receipts + 1
+                    account = Account{ id = receipt.account_id, status = 3 }
+                end
+            else
+                rejected = rejected + 1
+                if op == 2 and account.status == 1 then
+                    account.status = 2
+                end
+            end
+        end
+        accounts[slot] = account
+    end
+    var h = settled + fees + rejected + receipts
+    for i in 0..1024 do
+        let account = accounts[i]
+        if account.balance >= 8192 and account.flags == 0 then
+            return -1
+        end
+        h = h + account.balance + account.tx_count
+    end
+    return h & 0x7fffffff
+end
