@@ -1,5 +1,5 @@
 use std::{
-    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
+    alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     cell::Cell,
     marker::PhantomData,
     mem::needs_drop,
@@ -29,6 +29,7 @@ pub struct Checkpoint {
     owner: NonNull<u8>,
     slab: *mut ArenaSlab,
     ptr: NonNull<u8>,
+    generation: u64,
 }
 
 /// Exclusive allocation inside a [`FrameArena`]. Never runs `Drop` for `T`.
@@ -72,10 +73,11 @@ pub struct FrameArena {
     pub initial_cap: usize,
     pub total_bytes: Cell<usize>,
     pub max_total_bytes: usize,
+    pub generation: Cell<u64>,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<FrameArena>() == 64);
+    assert!(std::mem::size_of::<FrameArena>() == 72);
     assert!(std::mem::offset_of!(FrameArena, ptr) == 0);
     assert!(std::mem::offset_of!(FrameArena, start) == 8);
     assert!(std::mem::offset_of!(FrameArena, end) == 16);
@@ -84,36 +86,37 @@ const _: () = {
     assert!(std::mem::offset_of!(FrameArena, initial_cap) == 40);
     assert!(std::mem::offset_of!(FrameArena, total_bytes) == 48);
     assert!(std::mem::offset_of!(FrameArena, max_total_bytes) == 56);
+    assert!(std::mem::offset_of!(FrameArena, generation) == 64);
 };
 
 // SAFETY: uniquely owns its backing slabs and is `!Sync` (via `Cell`).
 unsafe impl Send for FrameArena {}
 
-fn alloc_slab(capacity: usize, zeroed: bool) -> *mut ArenaSlab {
+fn try_alloc_slab(capacity: usize) -> Option<*mut ArenaSlab> {
     let (start, end) = if capacity == 0 {
         let d = NonNull::dangling().as_ptr();
         (d, d)
     } else {
-        let layout =
-            Layout::from_size_align(capacity, CHUNK_ALIGNMENT).expect("invalid arena capacity");
+        let layout = Layout::from_size_align(capacity, CHUNK_ALIGNMENT).ok()?;
         // SAFETY: `capacity > 0` and `CHUNK_ALIGNMENT` is a power of two.
-        let raw = unsafe {
-            if zeroed {
-                alloc_zeroed(layout)
-            } else {
-                alloc(layout)
-            }
-        };
-        let start = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout)).as_ptr();
+        // Zero-initialize every slab so `used_slice()` never reads uninitialized bytes.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let start = NonNull::new(raw)?.as_ptr();
         // SAFETY: `start` points to an allocation of `capacity` bytes.
         (start, unsafe { start.add(capacity) })
     };
-    Box::into_raw(Box::new(ArenaSlab {
+    Some(Box::into_raw(Box::new(ArenaSlab {
         prev: ptr::null_mut(),
         start,
         end,
         capacity,
-    }))
+    })))
+}
+
+fn alloc_slab(capacity: usize) -> *mut ArenaSlab {
+    try_alloc_slab(capacity).unwrap_or_else(|| {
+        handle_alloc_error(Layout::from_size_align(capacity.max(1), CHUNK_ALIGNMENT).unwrap())
+    })
 }
 
 unsafe fn free_slab(slab: *mut ArenaSlab) {
@@ -139,8 +142,8 @@ impl FrameArena {
         Self::new_inner(initial_cap, max_total_bytes.max(initial_cap), false)
     }
 
-    fn new_inner(initial_cap: usize, max_total_bytes: usize, zeroed: bool) -> Self {
-        let slab = alloc_slab(initial_cap, zeroed);
+    fn new_inner(initial_cap: usize, max_total_bytes: usize, _zeroed: bool) -> Self {
+        let slab = alloc_slab(initial_cap);
         // SAFETY: `slab` was just allocated.
         let (start, end) =
             unsafe { (NonNull::new_unchecked((*slab).start), NonNull::new_unchecked((*slab).end)) };
@@ -153,6 +156,7 @@ impl FrameArena {
             initial_cap,
             total_bytes: Cell::new(initial_cap),
             max_total_bytes,
+            generation: Cell::new(0),
         }
     }
 
@@ -223,7 +227,7 @@ impl FrameArena {
         // SAFETY: `current` is always non-null.
         let cur_cap = unsafe { (*self.current.get()).capacity };
         let next_cap = cur_cap.saturating_mul(2).max(min_cap).min(remaining);
-        let new_slab = alloc_slab(next_cap, false);
+        let new_slab = try_alloc_slab(next_cap)?;
         // SAFETY: `new_slab` was just allocated.
         unsafe {
             (*new_slab).prev = self.current.get();
@@ -291,12 +295,14 @@ impl FrameArena {
             owner: self.start.get(),
             slab: self.current.get(),
             ptr: self.ptr.get(),
+            generation: self.generation.get(),
         }
     }
 
     /// Restores a saved position without running destructors, recycling any slabs
-    /// allocated after the checkpoint.
+    /// allocated after the checkpoint. Rejects stale checkpoints from prior resets.
     pub fn reset_to(&mut self, cp: Checkpoint) {
+        assert_eq!(cp.generation, self.generation.get(), "stale FrameArena checkpoint");
         // First validate that `cp.slab` belongs to this arena's active chain before mutating.
         let mut scan = self.current.get();
         while !scan.is_null() && scan != cp.slab {
@@ -322,6 +328,7 @@ impl FrameArena {
         self.start.set(start);
         self.end.set(end);
         self.ptr.set(cp.ptr);
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// Reclaims all slabs without running destructors, keeping the initial slab active
@@ -347,6 +354,7 @@ impl FrameArena {
             self.free_slabs.set(cur);
             cur = prev;
         }
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 }
 
@@ -453,7 +461,8 @@ mod tests {
     }
 
     #[test]
-    fn checkpoints_are_reusable_across_allocation_branches() {
+    #[should_panic(expected = "stale FrameArena checkpoint")]
+    fn stale_checkpoint_panics_after_reset() {
         let mut arena = FrameArena::with_capacity(64);
         let start = arena.checkpoint();
         arena.alloc(1_u64);
@@ -462,9 +471,7 @@ mod tests {
         arena.reset_to(start);
         arena.alloc(3_u64);
         arena.alloc(4_u64);
-
         arena.reset_to(branch);
-        assert_eq!(arena.used(), 8);
     }
 
     #[test]
@@ -476,6 +483,7 @@ mod tests {
             owner: arena.start.get(),
             slab: arena.current.get(),
             ptr: arena.end.get().with_addr(NonZeroUsize::new(beyond_end).unwrap()),
+            generation: arena.generation.get(),
         };
         arena.reset_to(cp);
     }

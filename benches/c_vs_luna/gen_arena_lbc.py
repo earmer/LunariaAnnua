@@ -2,6 +2,7 @@
 """Generate 04b_vm_arena_alloc.lbc exercising OP_ARENA_ALLOC (2000 * 32B = 64,000B)."""
 import struct
 import sys
+import zlib
 
 LBC_MAGIC = 0x4C554E41
 LBC_VERSION = 1
@@ -65,6 +66,7 @@ def main() -> None:
         buf += struct.pack("<IBB2x", entry_pc, num_params, max_stack)
     for insn in code:
         buf += struct.pack("<I", insn)
+    buf += struct.pack("<I", zlib.crc32(buf) & 0xFFFFFFFF)
 
     with open(out_path, "wb") as f:
         f.write(buf)

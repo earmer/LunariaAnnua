@@ -133,6 +133,8 @@ pub fn h2_tag(hash: u64) -> u8 {
 pub struct ArcHeap {
     head: *mut ArcHeader,
     live_count: usize,
+    allocated_bytes: usize,
+    max_heap_bytes: usize,
     weak_slots: SlotMap<*mut ArcHeader>,
     /// Bitmasks of u64 slot offsets containing child ARC pointers (index 0 = 0 / POD).
     drop_masks: Vec<u64>,
@@ -144,13 +146,30 @@ unsafe impl Send for ArcHeap {}
 
 impl ArcHeap {
     pub fn new() -> Self {
+        Self::with_max_bytes(usize::MAX)
+    }
+
+    /// Creates an [`ArcHeap`] enforcing a `max_heap_bytes` cap (returning `None` on OOM).
+    pub fn with_max_bytes(max_heap_bytes: usize) -> Self {
         Self {
             head: ptr::null_mut(),
             live_count: 0,
+            allocated_bytes: 0,
+            max_heap_bytes,
             weak_slots: SlotMap::new(),
             drop_masks: vec![0],
             drop_worklist: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn try_reserve_bytes(&mut self, bytes: usize) -> Option<()> {
+        let next = self.allocated_bytes.checked_add(bytes)?;
+        if next > self.max_heap_bytes {
+            return None;
+        }
+        self.allocated_bytes = next;
+        Some(())
     }
 
     /// Registers a 64-bit slot bitmask describing which u64 slots of an object/element hold
@@ -222,14 +241,16 @@ impl ArcHeap {
         self.live_count -= 1;
     }
 
-    /// Allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
-    pub fn alloc_zeroed(&mut self, size: usize) -> *mut ArcHeader {
-        let total = std::mem::size_of::<ArcBytes>().checked_add(size).expect("ARC alloc overflow");
-        let layout = Layout::from_size_align(total, 16).expect("invalid ARC layout");
+    /// Fallibly allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
+    pub fn try_alloc_zeroed(&mut self, size: usize) -> Option<*mut ArcHeader> {
+        let total = std::mem::size_of::<ArcBytes>().checked_add(size)?;
+        self.try_reserve_bytes(total)?;
+        let layout = Layout::from_size_align(total, 16).ok()?;
         // SAFETY: `total >= 48` and alignment is 16.
         let raw = unsafe { alloc_zeroed(layout) };
         if raw.is_null() {
-            handle_alloc_error(layout);
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(total);
+            return None;
         }
         let obj = raw.cast::<ArcBytes>();
         // SAFETY: `obj` is freshly allocated and zeroed.
@@ -239,7 +260,12 @@ impl ArcHeap {
             (*obj).byte_len = size;
             self.link(&raw mut (*obj).header);
         }
-        raw.cast::<ArcHeader>()
+        Some(raw.cast::<ArcHeader>())
+    }
+
+    /// Allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
+    pub fn alloc_zeroed(&mut self, size: usize) -> *mut ArcHeader {
+        self.try_alloc_zeroed(size).expect("ARC heap OOM")
     }
 
     /// Allocates an ARC object copying `payload` bytes with `rc = 1`.

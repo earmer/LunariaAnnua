@@ -12,6 +12,13 @@ impl<'a> TypeChecker<'a> {
         let node = m.arena.get(expr_id).clone();
         let span = m.arena.span(expr_id);
 
+        self.depth += 1;
+        if self.depth > super::MAX_RECURSION_DEPTH {
+            self.err(mod_id, "E3010", "maximum nesting depth (512) exceeded", span);
+            self.depth -= 1;
+            return Type::Unknown;
+        }
+
         let ty = match node {
             AstNode::IntLit(_) => expected.filter(|e| e.is_int()).cloned().unwrap_or(Type::I64),
             AstNode::FloatLit(_) => expected.filter(|e| e.is_float()).cloned().unwrap_or(Type::F64),
@@ -28,7 +35,8 @@ impl<'a> TypeChecker<'a> {
             } => expected.cloned().unwrap_or(Type::Unknown),
             AstNode::Ident(sym) => {
                 let name = self.sym(mod_id, sym);
-                self.lookup_var(&name)
+                if let Some(ty) = self
+                    .lookup_var(&name)
                     .or_else(|| m.imports.get(&name).map(|&id| Type::Module(id)))
                     .or_else(|| {
                         self.program
@@ -36,8 +44,13 @@ impl<'a> TypeChecker<'a> {
                             .get(&(mod_id, name.clone()))
                             .map(|&fid| self.fn_signature_type(fid))
                     })
-                    .or_else(|| self.program.module_types.get(&(mod_id, name)).cloned())
-                    .unwrap_or(Type::Unknown)
+                    .or_else(|| self.program.module_types.get(&(mod_id, name.clone())).cloned())
+                {
+                    ty
+                } else {
+                    self.err(mod_id, "E3011", format!("unresolved identifier `{name}`"), span);
+                    Type::Unknown
+                }
             }
             AstNode::Unary {
                 op,
@@ -71,9 +84,29 @@ impl<'a> TypeChecker<'a> {
                         Type::Optional(inner) => *inner,
                         _ => rty,
                     },
-                    _ if lty == Type::F32 || rty == Type::F32 => Type::F32,
-                    _ if lty.is_float() || rty.is_float() => Type::F64,
-                    _ => lty,
+                    _ => {
+                        if lty != Type::Unknown
+                            && rty != Type::Unknown
+                            && !((lty.is_int() && rty.is_int())
+                                || (lty.is_float() && rty.is_float()))
+                        {
+                            self.err(
+                                mod_id,
+                                "E3013",
+                                format!(
+                                    "incompatible operand types `{lty}` and `{rty}` for operator `{op:?}`"
+                                ),
+                                span,
+                            );
+                            Type::Unknown
+                        } else if lty == Type::F32 || rty == Type::F32 {
+                            Type::F32
+                        } else if lty.is_float() || rty.is_float() {
+                            Type::F64
+                        } else {
+                            lty
+                        }
+                    }
                 }
             }
             AstNode::StructLit {
@@ -156,19 +189,76 @@ impl<'a> TypeChecker<'a> {
                             let fn_ty = self.fn_signature_type(fid);
                             self.check_fn_visibility(mod_id, target_mod, is_pub, &field_name, span);
                             fn_ty
+                        } else if let Some(ty) = self
+                            .program
+                            .module_types
+                            .get(&(target_mod, field_name.clone()))
+                            .cloned()
+                        {
+                            ty
                         } else {
-                            self.program
-                                .module_types
-                                .get(&(target_mod, field_name))
-                                .cloned()
-                                .unwrap_or(Type::Unknown)
+                            self.err(
+                                mod_id,
+                                "E3012",
+                                format!("unresolved member `{field_name}` in module"),
+                                span,
+                            );
+                            Type::Unknown
                         }
                     }
                     Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _) if field_name == "len" => {
                         Type::I64
                     }
+                    Type::Enum(eid) => {
+                        if self
+                            .program
+                            .get_enum(eid)
+                            .is_some_and(|e| e.variants.iter().any(|v| v.name == field_name))
+                        {
+                            Type::Enum(eid)
+                        } else {
+                            self.err(
+                                mod_id,
+                                "E3012",
+                                format!("no variant `{field_name}` on enum"),
+                                span,
+                            );
+                            Type::Unknown
+                        }
+                    }
+                    Type::Optional(inner) => {
+                        if let Some(ft) = self.lookup_struct_field_type(&inner, &field_name) {
+                            Type::Optional(Box::new(ft))
+                        } else {
+                            self.err(
+                                mod_id,
+                                "E3012",
+                                format!("no field `{field_name}` on type `?{inner}`"),
+                                span,
+                            );
+                            Type::Unknown
+                        }
+                    }
+                    Type::BuiltinNamed(ref n) if n == "Error" && field_name == "message" => {
+                        Type::Str
+                    }
+                    Type::Unknown => Type::Unknown,
                     other => {
-                        self.lookup_struct_field_type(&other, &field_name).unwrap_or(Type::Unknown)
+                        if let Some(ft) = self.lookup_struct_field_type(&other, &field_name) {
+                            ft
+                        } else if let Some(&fid) =
+                            self.program.methods.get(&(other.clone(), field_name.clone()))
+                        {
+                            self.fn_signature_type(fid)
+                        } else {
+                            self.err(
+                                mod_id,
+                                "E3012",
+                                format!("no field `{field_name}` on type `{other}`"),
+                                span,
+                            );
+                            Type::Unknown
+                        }
                     }
                 }
             }
@@ -312,6 +402,7 @@ impl<'a> TypeChecker<'a> {
             _ => Type::Unknown,
         };
 
+        self.depth -= 1;
         self.program.expr_types.insert((mod_id, expr_id), ty.clone());
         ty
     }
@@ -380,6 +471,8 @@ impl<'a> TypeChecker<'a> {
             let f = self.program.functions[fid.0].clone();
             self.check_fn_visibility(mod_id, f.module, f.is_pub, &f.name, span);
             (Some(f.params), f.ret)
+        } else if matches!(self.module(mod_id).arena.get(callee), AstNode::FieldAccess { .. }) {
+            (None, Type::Unknown)
         } else {
             let ret = match self.check_expr(callee, None) {
                 Type::Fn {

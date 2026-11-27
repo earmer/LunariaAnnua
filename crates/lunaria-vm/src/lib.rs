@@ -510,4 +510,29 @@ mod tests {
         assert_eq!(vm.reg(0), Some(10_000));
         assert_eq!(vm.arc_live_count(), 0);
     }
+
+    #[test]
+    fn bytecode_crc32_corruption_rejected() {
+        let module = Module::new(vec![], vec![42], vec![imm(0, 7), halt()]);
+        let mut bytes = module.encode();
+        assert_eq!(Module::decode(&bytes), Ok(module));
+        // Flip a bit in the payload (not the header magic/version).
+        let mid = bytes.len() - 6;
+        bytes[mid] ^= 0x01;
+        assert!(matches!(Module::decode(&bytes), Err(DecodeError::ChecksumMismatch { .. })));
+    }
+
+    #[test]
+    fn arc_max_heap_bytes_traps_oom() {
+        let module = Module::new(vec![], vec![], vec![imm(1, 256), abc(ArcAlloc, 0, 1, 0), halt()]);
+        let mut vm = Vm::with_config(
+            &module,
+            VmConfig {
+                max_heap_bytes: 128,
+                ..VmConfig::default()
+            },
+        );
+        assert_eq!(vm.run(0), VmStatus::TrapOom);
+        assert_eq!(vm.arc_live_count(), 0);
+    }
 }

@@ -25,6 +25,12 @@ pub fn lower_function(
     checked: &CheckedProgram,
     fn_id: FnId,
 ) -> Result<Option<IrFunc>, String> {
+    for s in &checked.structs {
+        let total = struct_total_slots(checked, s.id, 0);
+        if total > 255 {
+            return Err(format!("struct `{}` exceeds the 255-slot limit ({total} slots)", s.name));
+        }
+    }
     let f = &checked.functions[fn_id.0];
     let module = graph.get(f.module);
     let AstNode::FnDecl {
@@ -91,6 +97,34 @@ pub fn lower_function(
     Ok(Some(lowerer.func))
 }
 
+fn struct_total_slots(
+    checked: &CheckedProgram,
+    id: crate::types::TypeDefId,
+    depth: usize,
+) -> usize {
+    if depth > 64 {
+        return usize::MAX;
+    }
+    let Some(s) = checked.get_struct(id) else {
+        return 1;
+    };
+    let mut total: usize = 0;
+    for f in &s.fields {
+        let w = match &f.ty {
+            Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1),
+            Type::Slice(_) | Type::Str => 2,
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1).saturating_add(1),
+                Type::Slice(_) | Type::Str => 3,
+                _ => 2,
+            },
+            _ => 1,
+        };
+        total = total.saturating_add(w.max(1));
+    }
+    total
+}
+
 fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
     match ty {
         Type::Unit => Some(IrType::Unit),
@@ -129,13 +163,16 @@ fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
         }),
         Type::Struct(id) => {
             let s = checked.get_struct(*id)?;
-            let slots = s.fields.len() as u8;
-            if slots == 0 {
+            let mut total: usize = 0;
+            for f in &s.fields {
+                total += usize::from(lower_type(checked, &f.ty)?.slots().max(1));
+            }
+            if total == 0 || total > 255 {
                 return None;
             }
             Some(IrType::Struct {
                 def: *id,
-                slots,
+                slots: total as u8,
             })
         }
         _ => None,

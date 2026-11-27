@@ -11,6 +11,13 @@ impl<'a> Parser<'a> {
 
     /// Odin-style single-pass binary expression parser with `allow_trailing_do` disambiguation.
     pub fn parse_binary_expr(&mut self, allow_trailing_do: bool, min_prec: u8) -> AstId {
+        self.depth += 1;
+        if self.depth > super::MAX_RECURSION_DEPTH {
+            let start = self.curr.span;
+            self.error_code("E1063");
+            self.depth -= 1;
+            return self.alloc_from(start, AstNode::Error);
+        }
         let mut lhs = self.parse_unary_expr(allow_trailing_do);
         while let Some((op, prec)) = self.curr.kind.binary_op() {
             if prec < min_prec
@@ -33,6 +40,7 @@ impl<'a> Parser<'a> {
         if min_prec == 0 && self.curr.kind == TokenKind::KwCatch {
             lhs = self.parse_catch_tail(lhs);
         }
+        self.depth -= 1;
         lhs
     }
 

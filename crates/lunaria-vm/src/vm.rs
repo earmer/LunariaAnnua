@@ -28,6 +28,7 @@ pub struct VmConfig {
     pub ctx_cap: usize,
     pub arena_capacity: usize,
     pub arena_max_bytes: usize,
+    pub max_heap_bytes: usize,
     pub initial_fuel: i32,
 }
 
@@ -39,6 +40,7 @@ impl Default for VmConfig {
             ctx_cap: DEFAULT_CTX_CAP,
             arena_capacity: 64 * 1024,
             arena_max_bytes: 64 * 1024 * 1024,
+            max_heap_bytes: 64 * 1024 * 1024,
             initial_fuel: DEFAULT_FUEL,
         }
     }
@@ -96,7 +98,7 @@ impl Vm {
             frames: vec![CallFrame::default(); frames_cap],
             ctx_stack: vec![0_u64; config.ctx_cap],
             host_fns: Vec::new(),
-            arc_heap: Box::new(ArcHeap::new()),
+            arc_heap: Box::new(ArcHeap::with_max_bytes(config.max_heap_bytes)),
             frame_arena,
             pc_idx: 0,
             base_offset: 0,

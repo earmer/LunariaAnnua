@@ -11,13 +11,13 @@ pub enum Capability {
     NoAlloc,
     ReadonlyAppend,
     Transactional,
-    Sandbox,
 }
 
-/// Capability and fuel budget supplied to [`HotReloadRuntime::compile_module`].
+/// Resource limits and static guards supplied to [`HotReloadRuntime::compile_module`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub max_fuel: i32,
+    pub max_heap_bytes: usize,
     pub guards: Vec<Capability>,
 }
 
@@ -25,7 +25,8 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             max_fuel: lunaria_vm::DEFAULT_FUEL,
-            guards: vec![Capability::Sandbox],
+            max_heap_bytes: 64 * 1024 * 1024,
+            guards: Vec::new(),
         }
     }
 }

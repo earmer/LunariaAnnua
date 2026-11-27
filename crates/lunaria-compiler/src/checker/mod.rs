@@ -152,6 +152,8 @@ pub fn check_program(graph: &ModuleGraph, diags: &mut CompilerDiagnostics) -> Ch
     checker.program
 }
 
+pub(super) const MAX_RECURSION_DEPTH: usize = 512;
+
 pub(super) struct TypeChecker<'a> {
     pub(super) graph: &'a ModuleGraph,
     pub(super) diags: &'a mut CompilerDiagnostics,
@@ -161,6 +163,7 @@ pub(super) struct TypeChecker<'a> {
     pub(super) current_module: ModuleId,
     pub(super) current_fn: Option<FnId>,
     pub(super) current_ret: Type,
+    pub(super) depth: usize,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -173,6 +176,7 @@ impl<'a> TypeChecker<'a> {
             current_module: graph.entry,
             current_fn: None,
             current_ret: Type::Unit,
+            depth: 0,
         }
     }
 

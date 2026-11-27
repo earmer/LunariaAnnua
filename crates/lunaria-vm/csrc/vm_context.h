@@ -198,6 +198,7 @@ typedef struct FrameArena {
     size_t     initial_cap;
     size_t     total_bytes;
     size_t     max_total_bytes;
+    uint64_t   generation;
 } FrameArena;
 
 typedef uint32_t (*HostFn)(VmContext *ctx, uint32_t base_offset);
@@ -247,7 +248,7 @@ _Static_assert(sizeof(ArcHeader) == 32, "ArcHeader size must be 32 bytes");
 _Static_assert(sizeof(ArcBytes) == 48, "ArcBytes size must be 48 bytes");
 _Static_assert(sizeof(ArcArray) == 64, "ArcArray size must be 64 bytes");
 _Static_assert(sizeof(ArcMap) == 64, "ArcMap size must be 64 bytes");
-_Static_assert(sizeof(FrameArena) == 64, "FrameArena size must be 64 bytes");
+_Static_assert(sizeof(FrameArena) == 72, "FrameArena size must be 72 bytes");
 
 _Static_assert(sizeof(CallFrame) == 16, "CallFrame size must be 16 bytes");
 _Static_assert(offsetof(CallFrame, func_id) == 0, "CallFrame.func_id offset");

@@ -163,7 +163,8 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
             // SAFETY: `c.arc_heap` is uniquely accessed while the VM is running.
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
             let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
-            Ok(heap.alloc_zeroed(byte_len) as usize as u64)
+            let ptr = heap.try_alloc_zeroed(byte_len).ok_or(STATUS_TRAP_OOM)?;
+            Ok(ptr as usize as u64)
         })
     }
 }

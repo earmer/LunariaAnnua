@@ -232,6 +232,10 @@ pub enum DecodeError {
     InvalidMagic(u32),
     UnsupportedVersion(u16),
     TrailingBytes,
+    ChecksumMismatch {
+        expected: u32,
+        actual: u32,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -241,8 +245,27 @@ impl fmt::Display for DecodeError {
             Self::InvalidMagic(m) => write!(f, "invalid .lbc magic: 0x{m:08X}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported .lbc version: {v}"),
             Self::TrailingBytes => write!(f, "trailing bytes after .lbc payload"),
+            Self::ChecksumMismatch {
+                expected,
+                actual,
+            } => {
+                write!(f, ".lbc CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")
+            }
         }
     }
+}
+
+/// Standard IEEE 802.3 CRC32 for `.lbc` integrity verification.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 impl std::error::Error for DecodeError {}
@@ -277,7 +300,8 @@ impl Module {
     /// - Constants: `count * u64 LE`
     /// - Code: `count * u32 LE`
     pub fn encode(&self) -> Vec<u8> {
-        let total = 20 + self.functions.len() * 8 + self.constants.len() * 8 + self.code.len() * 4;
+        let total =
+            20 + self.functions.len() * 8 + self.constants.len() * 8 + self.code.len() * 4 + 4;
         let mut out = Vec::with_capacity(total);
 
         out.extend_from_slice(&LBC_MAGIC.to_be_bytes());
@@ -302,12 +326,37 @@ impl Module {
             out.extend_from_slice(&insn.raw().to_le_bytes());
         }
 
+        let checksum = crc32(&out);
+        out.extend_from_slice(&checksum.to_le_bytes());
+
         out
     }
 
-    /// Decodes a `.lbc` binary payload into a [`Module`].
+    /// Decodes a `.lbc` binary payload into a [`Module`], verifying its trailing CRC32 checksum.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader(bytes);
+        if bytes.len() < 24 {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let (payload, crc_bytes) = bytes.split_at(bytes.len() - 4);
+        let expected = u32::from_le_bytes(crc_bytes.try_into().expect("4 bytes"));
+        let actual = crc32(payload);
+        if expected != actual {
+            // Still surface InvalidMagic/UnsupportedVersion for header-level corruption tests.
+            let magic = u32::from_be_bytes(payload[0..4].try_into().expect("4 bytes"));
+            if magic != LBC_MAGIC {
+                return Err(DecodeError::InvalidMagic(magic));
+            }
+            let version = u16::from_le_bytes(payload[4..6].try_into().expect("2 bytes"));
+            if version != LBC_VERSION {
+                return Err(DecodeError::UnsupportedVersion(version));
+            }
+            return Err(DecodeError::ChecksumMismatch {
+                expected,
+                actual,
+            });
+        }
+
+        let mut r = Reader(payload);
 
         let magic = u32::from_be_bytes(r.take()?);
         if magic != LBC_MAGIC {

@@ -221,7 +221,8 @@ fn runtime_hot_reload_and_diagnostics() {
     let mut rt = HotReloadRuntime::new(MockModuleCompiler);
     let caps = Capabilities {
         max_fuel: 1000,
-        guards: vec![Capability::Sandbox, Capability::NoAlloc],
+        max_heap_bytes: 16 * 1024 * 1024,
+        guards: vec![Capability::NoAlloc],
     };
     let info1 = rt.compile_module("lens_a", "return 42", caps.clone()).expect("v1 compile");
     let res1 = rt.execute("lens_a", 0).expect("v1 execute");

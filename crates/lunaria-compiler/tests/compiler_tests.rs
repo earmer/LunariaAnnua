@@ -819,3 +819,60 @@ end
 "#;
     assert_eq!(run_source(src), 224133);
 }
+
+#[test]
+fn p0_hardening_strict_diagnostics_and_limits() {
+    // 1. Unresolved identifier error
+    let err = compile_source("unresolved_ident", "pub fn main() -> i64\n    return nope\nend\n")
+        .expect_err("unresolved identifier must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E3011" && d.message.contains("nope")),
+        "expected E3011 for unresolved ident, got {:?}",
+        err.diagnostics.items
+    );
+
+    // 2. Unresolved field error
+    let err = compile_source(
+        "unresolved_field",
+        "struct Pt\n    x: i64\nend\npub fn main() -> i64\n    let p = Pt{ x = 1 }\n    return p.missing\nend\n",
+    )
+    .expect_err("unresolved field must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E3012" && d.message.contains("missing")),
+        "expected E3012 for unresolved field, got {:?}",
+        err.diagnostics.items
+    );
+
+    // 3. Incompatible binary operand types (1 + "a")
+    let err = compile_source("bad_binop", "pub fn main() -> i64\n    return 1 + \"a\"\nend\n")
+        .expect_err("1 + \"a\" must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E3013"),
+        "expected E3013 for 1 + \"a\", got {:?}",
+        err.diagnostics.items
+    );
+
+    // 4. Struct exceeding 255 slots rejected with E4001
+    let mut big_fields = String::new();
+    for i in 0..260 {
+        big_fields.push_str(&format!("    f{i}: i64\n"));
+    }
+    let big_src =
+        format!("struct Huge\n{big_fields}end\npub fn main() -> i64\n    return 0\nend\n");
+    let err = compile_source("huge_struct", &big_src).expect_err(">255-slot struct must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E4001" && d.message.contains("255")),
+        "expected E4001 for >255-slot struct, got {:?}",
+        err.diagnostics.items
+    );
+
+    // 5. >512 expression nesting depth rejected with E1063
+    let nested = format!("{}1{}", "(".repeat(520), ")".repeat(520));
+    let nest_src = format!("pub fn main() -> i64\n    return {nested}\nend\n");
+    let err = compile_source("deep_nesting", &nest_src).expect_err(">512 nesting must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E1063"),
+        "expected E1063 for >512 nesting, got {:?}",
+        err.diagnostics.items
+    );
+}

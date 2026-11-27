@@ -72,7 +72,10 @@ const DIAG_MSGS: &[(&str, &str)] = &[
     ("E1060", "expected `end` to close interface declaration"),
     ("E1061", "expected `do` after `catch` (not `{}`)"),
     ("E1062", "expected enum variant name after `.`"),
+    ("E1063", "maximum nesting depth (512) exceeded"),
 ];
+
+pub const MAX_RECURSION_DEPTH: usize = 512;
 
 fn diag_msg(code: &str) -> &'static str {
     DIAG_MSGS.iter().find(|&&(c, _)| c == code).map_or("syntax error", |&(_, m)| m)
@@ -95,6 +98,7 @@ pub struct Parser<'a> {
     prev_span: Span,
     arena: AstArena,
     diagnostics: Diagnostics,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -111,6 +115,7 @@ impl<'a> Parser<'a> {
             prev_span: Span::default(),
             arena: AstArena::with_capacity(n, n),
             diagnostics,
+            depth: 0,
         }
     }
 
