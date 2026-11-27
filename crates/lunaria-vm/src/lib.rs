@@ -483,4 +483,31 @@ mod tests {
         assert_ne!(vm.reg(10), Some(u64::MAX));
         assert_eq!(vm.arc_heap().live_count(), 0);
     }
+
+    #[test]
+    fn bounded_memory_arc_loop_ten_thousand_iters() {
+        // Allocate and release an array, map, and 32-byte ARC struct 10,000 times in a loop.
+        let vm = run_code(
+            vec![
+                imm(0, 0),     // i = 0
+                imm(1, 10000), // limit = 10_000
+                imm(2, 32),    // struct byte size
+                // loop body (pc = 3):
+                abc(ArrayNew, 3, 1, 0),
+                abc(ArrayPush, 3, 0, 1),
+                abc(Release, 3, 0, 0),
+                abc(MapNew, 4, 1, 0),
+                abc(MapInsert, 4, 0, 0),
+                abc(Release, 4, 0, 0),
+                abc(ArcAlloc, 5, 2, 0),
+                abc(Release, 5, 0, 0),
+                abc(AddI64Imm, 0, 0, 1),
+                abc(LoopIfLtI64, 0, 1, 9),
+                halt(),
+            ],
+            VmStatus::Ok,
+        );
+        assert_eq!(vm.reg(0), Some(10_000));
+        assert_eq!(vm.arc_live_count(), 0);
+    }
 }

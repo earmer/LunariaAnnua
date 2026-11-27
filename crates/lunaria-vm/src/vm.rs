@@ -159,6 +159,11 @@ impl Vm {
         &self.arc_heap
     }
 
+    /// Number of currently live ARC objects in this VM's heap.
+    pub fn arc_live_count(&self) -> usize {
+        self.arc_heap.live_count()
+    }
+
     pub fn arc_heap_mut(&mut self) -> &mut ArcHeap {
         &mut self.arc_heap
     }

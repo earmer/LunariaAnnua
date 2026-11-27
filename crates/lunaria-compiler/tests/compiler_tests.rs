@@ -437,27 +437,33 @@ fn regalloc_scopes_and_max_stack_size() {
 }
 
 #[test]
-fn arc_lowering_emits_cursor_and_sink_ops() {
+fn vm_e2e_bounded_memory_arc_loop() {
     let src = r#"
 ref struct Boxed
-    v: i64
-end
-
-fn consume(b: Boxed) -> i64
-    return b.v
+    x: i64
+    y: i64
 end
 
 pub fn main() -> i64
-    let a = Boxed{ v = 42 }
-    let c = a
-    let _ = c.v
-    return consume(a)
+    var i: i64 = 0
+    var sum: i64 = 0
+    while i < 2000 do
+        let a = [i, i + 1, i + 2]
+        var m: [i64]i64 = { 1 = i, 2 = i + 1 }
+        let b = Boxed{ x = i, y = i + 3 }
+        sum += a[0] + b.x
+        i += 1
+    end
+    return sum
 end
 "#;
-    let out = compile_source("arc_test", src).expect("should compile");
-    let main_arc = out.arc_results.iter().find(|r| r.cfg.name == "main").expect("main arc result");
-    assert!(main_arc.plan.stats.cursor_borrows >= 1);
-    assert!(main_arc.plan.stats.sinks >= 1);
+    let out = compile_source("arc_bounded_loop", src).expect("should compile");
+    let mut vm = Vm::new(&out.module);
+    let res = vm.run(0);
+    // sum_{i=0}^{1999} 2*i = 2 * (1999 * 2000 / 2) = 3_998_000
+    assert_eq!(res, VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(3_998_000));
+    assert_eq!(vm.arc_live_count(), 0, "all temporary ARC objects must be released");
 }
 
 #[test]

@@ -339,6 +339,7 @@ impl ArcHeap {
     ///
     /// # Safety
     /// `arr` must point to a live `ArcArray` and `slots` must be valid for `width` `u64`s.
+    #[allow(clippy::result_unit_err)]
     pub unsafe fn array_push(
         &mut self,
         arr: *mut ArcArray,
@@ -435,6 +436,7 @@ impl ArcHeap {
     ///
     /// # Safety
     /// `map` must be a live `ArcMap` with `key_kind == 0`, and `val` valid for `val_width` slots.
+    #[allow(clippy::result_unit_err)]
     pub unsafe fn map_insert_u64(
         &mut self,
         map: *mut ArcMap,
@@ -545,6 +547,7 @@ impl ArcHeap {
     }
 
     /// Borrows the payload of a live `ARC_KIND_BYTES`/`ARC_KIND_STRUCT`/`ARC_KIND_STRING` object.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn payload(&self, ptr: *const ArcHeader) -> Option<&[u8]> {
         if ptr.is_null() {
             return None;
@@ -562,6 +565,7 @@ impl ArcHeap {
     }
 
     /// Returns the current reference count of a live object.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn ref_count(&self, ptr: *const ArcHeader) -> Option<u32> {
         if ptr.is_null() {
             return None;
@@ -572,6 +576,7 @@ impl ArcHeap {
 
     /// Increments the non-atomic `u32` reference count. No-op for null or immortal pointers.
     #[inline]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn rc_inc(&mut self, ptr: *mut ArcHeader) {
         if ptr.is_null() {
             return;
@@ -587,6 +592,7 @@ impl ArcHeap {
     /// Decrements the reference count and immediately frees the object when `rc == 0`,
     /// invalidating any associated `SlotMap` weak handle.
     #[inline]
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn rc_dec(&mut self, ptr: *mut ArcHeader) {
         if ptr.is_null() {
             return;
@@ -605,6 +611,9 @@ impl ArcHeap {
 
     /// Cold drop path called when `rc` reaches 0 (from Rust or C `OP_RELEASE`).
     /// Uses an explicit iterative worklist to release child ARC handles without stack overflow.
+    ///
+    /// # Safety
+    /// `ptr` must point to a live `ArcHeader` in this heap whose `rc` has reached `0`.
     #[cold]
     #[inline(never)]
     pub unsafe fn drop_object(&mut self, ptr: *mut ArcHeader) {
@@ -708,6 +717,7 @@ impl ArcHeap {
     }
 
     /// Creates or retrieves the [`HandleKey`] weak reference for a live object.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn make_weak(&mut self, ptr: *mut ArcHeader) -> Option<HandleKey> {
         if ptr.is_null() {
             return None;

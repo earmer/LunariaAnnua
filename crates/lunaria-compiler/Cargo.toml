@@ -10,7 +10,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-lunaria-arc = { path = "../lunaria-arc" }
 lunaria-handles = { path = "../lunaria-handles" }
 lunaria-syntax = { path = "../lunaria-syntax" }
 lunaria-vm = { path = "../lunaria-vm" }

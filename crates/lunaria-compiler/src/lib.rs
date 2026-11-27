@@ -2,7 +2,6 @@
 //! transitive call-graph capability guards, ARC pass integration, Luau-style register allocator,
 //! and `.lbc` bytecode code generator.
 
-pub mod arc_lower;
 pub mod checker;
 pub mod diagnostic;
 pub mod ir;
@@ -14,7 +13,6 @@ use std::path::Path;
 
 use lunaria_vm::Module;
 
-pub use arc_lower::{FunctionArcResult, run_arc_for_program};
 pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo, check_program};
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
 pub use ir::generate_module;
@@ -27,7 +25,6 @@ pub use types::{ModuleId, StructKind, Type, TypeDefId};
 pub struct CompileOutput {
     pub graph: ModuleGraph,
     pub checked: CheckedProgram,
-    pub arc_results: Vec<FunctionArcResult>,
     pub module: Module,
     pub bytecode: Vec<u8>,
     pub diagnostics: CompilerDiagnostics,
@@ -88,9 +85,6 @@ fn compile_graph(
         });
     }
 
-    // shortcut: source allocations live until VM drop, emit ARC plans when bytecode tracks ownership.
-    let arc_results = run_arc_for_program(&graph, &checked);
-
     let module = generate_module(&graph, &checked).map_err(|msg| {
         diags.error(
             &graph.get(graph.entry).path,
@@ -108,7 +102,6 @@ fn compile_graph(
     Ok(CompileOutput {
         graph,
         checked,
-        arc_results,
         module,
         bytecode,
         diagnostics: diags,

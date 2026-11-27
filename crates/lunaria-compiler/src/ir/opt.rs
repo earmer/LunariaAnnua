@@ -749,6 +749,10 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                 | InstOp::StoreOff {
                     val,
                     ..
+                }
+                | InstOp::MapInsert {
+                    val,
+                    ..
                 } if func.val_types[val.0 as usize].is_arc() => {
                     let r = InstId(func.insts.len() as u32);
                     func.insts.push(super::Inst {
@@ -756,6 +760,21 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                         op: InstOp::Retain(*val),
                     });
                     new_insts.push(r);
+                }
+                InstOp::ArrayStore {
+                    vals,
+                    ..
+                } => {
+                    for &v in vals {
+                        if func.val_types[v.0 as usize].is_arc() {
+                            let r = InstId(func.insts.len() as u32);
+                            func.insts.push(super::Inst {
+                                result: None,
+                                op: InstOp::Retain(v),
+                            });
+                            new_insts.push(r);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -780,8 +799,84 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
         return;
     }
 
+    // 1b. Release block-local owned ARC temporaries (including loop-body temporaries) at the end
+    //     of their defining block so allocating/discarding arrays, maps, or `ref struct`s inside
+    //     a loop keeps live ARC memory O(1) bounded.
+    let mut use_blocks: HashMap<ValId, HashSet<BlockId>> = HashMap::new();
+    let mut used_in_term: HashSet<ValId> = HashSet::new();
+    let mut copied_vals: HashSet<ValId> = HashSet::new();
+    for b in 0..num_blocks {
+        let bb = BlockId(b as u32);
+        for &iid in &func.blocks[b].insts {
+            let op = &func.insts[iid.0 as usize].op;
+            match *op {
+                InstOp::Copy(src) => {
+                    copied_vals.insert(src);
+                }
+                InstOp::ArraySlice {
+                    arr,
+                    ..
+                } => {
+                    copied_vals.insert(arr);
+                }
+                _ => {}
+            }
+            super::regalloc::for_each_use(op, |v| {
+                use_blocks.entry(v).or_default().insert(bb);
+            });
+        }
+        let mut mark_term_val = |v: ValId| {
+            use_blocks.entry(v).or_default().insert(bb);
+            used_in_term.insert(v);
+        };
+        match &func.blocks[b].term {
+            Terminator::Jump {
+                args,
+                ..
+            } => {
+                for &v in args {
+                    mark_term_val(v);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                mark_term_val(*cond);
+                for &v in then_args {
+                    mark_term_val(v);
+                }
+                for &v in else_args {
+                    mark_term_val(v);
+                }
+            }
+            Terminator::Return {
+                vals,
+            } => {
+                for &v in vals {
+                    mark_term_val(v);
+                }
+            }
+            Terminator::Unreachable => {}
+        }
+    }
+
+    let mut released_locally: HashSet<ValId> = HashSet::new();
+    for &(ov, def_bb) in &owned_vals {
+        if copied_vals.contains(&ov) || used_in_term.contains(&ov) {
+            continue;
+        }
+        let only_in_def_bb = use_blocks.get(&ov).is_none_or(|bbs| bbs.iter().all(|&b| b == def_bb));
+        if only_in_def_bb {
+            func.push_inst(def_bb, None, InstOp::Release(ov));
+            released_locally.insert(ov);
+        }
+    }
+
     // 2. Insert Retain (for returned borrowed params) and Release (for non-returned owned vals
-    //    whose defining block dominates this Return block).
+    //    whose defining block dominates this Return block and that were not released locally).
     for b in 0..num_blocks {
         let Terminator::Return {
             ref vals,
@@ -797,7 +892,10 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
             }
         }
         for &(ov, def_bb) in &owned_vals {
-            if !returned.contains(&ov) && dom.dominates(def_bb, bb) {
+            if !released_locally.contains(&ov)
+                && !returned.contains(&ov)
+                && dom.dominates(def_bb, bb)
+            {
                 func.push_inst(bb, None, InstOp::Release(ov));
             }
         }
