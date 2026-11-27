@@ -39,6 +39,9 @@ macro_rules! impl_accessors {
 pub mod bytes;
 pub mod data;
 pub mod gfx;
+pub mod host;
 pub mod math;
 pub mod runtime;
 pub mod ui;
+
+pub use host::{register_stdlib, register_stdlib_with_writer};

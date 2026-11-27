@@ -1,0 +1,100 @@
+//! Standard library `OP_CALL_HOST` bindings (`std.math` and `std.io`).
+
+use std::{
+    io::Write,
+    sync::{Arc, Mutex},
+};
+
+use lunaria_vm::HostRegistry;
+
+/// Registers `std.math.*` and `std.io.*` (writing to stdout) into `reg`.
+pub fn register_stdlib(reg: &mut HostRegistry) {
+    register_math(reg);
+    register_io(reg, None);
+}
+
+/// Registers `std.math.*` and `std.io.*` writing to a custom shared `writer` (for testing).
+pub fn register_stdlib_with_writer(reg: &mut HostRegistry, writer: Arc<Mutex<dyn Write + Send>>) {
+    register_math(reg);
+    register_io(reg, Some(writer));
+}
+
+fn register_math(reg: &mut HostRegistry) {
+    macro_rules! unary_f64 {
+        ($name:literal, $op:expr) => {
+            reg.register($name, |call| {
+                let x = call.arg_f64(0)?;
+                call.ret_f64($op(x))
+            });
+        };
+    }
+    macro_rules! binary_f64 {
+        ($name:literal, $op:expr) => {
+            reg.register($name, |call| {
+                let a = call.arg_f64(0)?;
+                let b = call.arg_f64(1)?;
+                call.ret_f64($op(a, b))
+            });
+        };
+    }
+
+    unary_f64!("std.math.sqrt", f64::sqrt);
+    unary_f64!("std.math.sin", f64::sin);
+    unary_f64!("std.math.cos", f64::cos);
+    unary_f64!("std.math.tan", f64::tan);
+    unary_f64!("std.math.abs", f64::abs);
+    unary_f64!("std.math.floor", f64::floor);
+    unary_f64!("std.math.ceil", f64::ceil);
+    binary_f64!("std.math.pow", f64::powf);
+    binary_f64!("std.math.min", f64::min);
+    binary_f64!("std.math.max", f64::max);
+}
+
+fn write_out(writer: &Option<Arc<Mutex<dyn Write + Send>>>, s: &str) {
+    if let Some(w) = writer {
+        if let Ok(mut guard) = w.lock() {
+            let _ = guard.write_all(s.as_bytes());
+        }
+    } else {
+        print!("{s}");
+    }
+}
+
+fn register_io(reg: &mut HostRegistry, writer: Option<Arc<Mutex<dyn Write + Send>>>) {
+    let w = writer.clone();
+    reg.register("std.io.print_i64", move |call| {
+        let v = call.arg_i64(0)?;
+        write_out(&w, &v.to_string());
+        Ok(())
+    });
+    let w = writer.clone();
+    reg.register("std.io.println_i64", move |call| {
+        let v = call.arg_i64(0)?;
+        write_out(&w, &format!("{v}\n"));
+        Ok(())
+    });
+    let w = writer.clone();
+    reg.register("std.io.print_f64", move |call| {
+        let v = call.arg_f64(0)?;
+        write_out(&w, &v.to_string());
+        Ok(())
+    });
+    let w = writer.clone();
+    reg.register("std.io.println_f64", move |call| {
+        let v = call.arg_f64(0)?;
+        write_out(&w, &format!("{v}\n"));
+        Ok(())
+    });
+    let w = writer.clone();
+    reg.register("std.io.print_str", move |call| {
+        let s = call.arg_str(0)?;
+        write_out(&w, &s);
+        Ok(())
+    });
+    let w = writer;
+    reg.register("std.io.println_str", move |call| {
+        let s = call.arg_str(0)?;
+        write_out(&w, &format!("{s}\n"));
+        Ok(())
+    });
+}

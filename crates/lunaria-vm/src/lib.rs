@@ -5,17 +5,19 @@
 pub mod arc;
 pub mod bytecode;
 pub mod context;
+pub mod host;
 pub mod vm;
 
 pub use arc::{ArcHeap, ArcObject, LunaStr, SSO_MAX_LEN};
 pub use bytecode::{
-    DecodeError, FunctionMeta, I24_MAX, I24_MIN, Instruction, LBC_MAGIC, LBC_VERSION, Module,
-    Opcode,
+    DecodeError, FunctionMeta, I24_MAX, I24_MIN, Instruction, LBC_FLAG_HAS_HOST_IMPORTS, LBC_MAGIC,
+    LBC_VERSION, Module, Opcode,
 };
 pub use context::{
     CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_FUEL, STATUS_TRAP_OOB,
     STATUS_TRAP_OOM, STATUS_YIELDED, VmContext, VmStatus,
 };
+pub use host::{HostCall, HostClosure, HostEntry, HostRegistry};
 pub use vm::{
     DEFAULT_CTX_CAP, DEFAULT_FUEL, DEFAULT_REGS_CAP, Vm, VmConfig, host_read_reg, host_write_reg,
 };
@@ -534,5 +536,33 @@ mod tests {
         );
         assert_eq!(vm.run(0), VmStatus::TrapOom);
         assert_eq!(vm.arc_live_count(), 0);
+    }
+
+    #[test]
+    fn host_registry_bind_roundtrip_and_panic_safety() {
+        let module =
+            Module::new(vec![], vec![], vec![imm(0, 10), imm(1, 32), ad(CallHost, 0, 0), halt()])
+                .with_host_imports(vec!["add_pair".to_owned()]);
+        // Verify `.lbc` roundtrip preserves `host_imports`.
+        let decoded = Module::decode(&module.encode()).expect("valid .lbc with host_imports");
+        assert_eq!(decoded, module);
+
+        let mut reg = HostRegistry::new();
+        reg.register("add_pair", |call| {
+            let a = call.arg_i64(0)?;
+            let b = call.arg_i64(1)?;
+            call.ret_i64(a + b)
+        });
+        let mut vm = Vm::new(&decoded);
+        vm.bind_hosts(&reg).expect("bind_hosts");
+        assert_eq!(vm.run(0), VmStatus::Ok);
+        assert_eq!(vm.reg(0), Some(42));
+
+        // Panicking host closure must be caught and converted to TrapOob (no unwind across C ABI).
+        let mut panic_reg = HostRegistry::new();
+        panic_reg.register("add_pair", |_| panic!("boom"));
+        let mut vm2 = Vm::new(&decoded);
+        vm2.bind_hosts(&panic_reg).expect("bind_hosts");
+        assert_eq!(vm2.run(0), VmStatus::TrapOob);
     }
 }

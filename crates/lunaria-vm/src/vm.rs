@@ -9,6 +9,9 @@ use crate::{
         CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_OOB, VmContext,
         VmStatus, lunaria_vm_run,
     },
+    host::{
+        ActiveClosuresGuard, HostClosure, HostEntry, HostRegistry, lunaria_host_closure_trampoline,
+    },
 };
 
 /// Default register stack capacity (4096 64-bit slots = 32 KiB).
@@ -55,6 +58,8 @@ pub struct Vm {
     frames: Vec<CallFrame>,
     ctx_stack: Vec<u64>,
     host_fns: Vec<HostFn>,
+    host_closures: Vec<Option<HostClosure>>,
+    host_imports: Vec<String>,
     arc_heap: Box<ArcHeap>,
     frame_arena: Box<FrameArena>,
     pc_idx: u32,
@@ -98,6 +103,8 @@ impl Vm {
             frames: vec![CallFrame::default(); frames_cap],
             ctx_stack: vec![0_u64; config.ctx_cap],
             host_fns: Vec::new(),
+            host_closures: Vec::new(),
+            host_imports: module.host_imports.clone(),
             arc_heap: Box::new(ArcHeap::with_max_bytes(config.max_heap_bytes)),
             frame_arena,
             pc_idx: 0,
@@ -115,7 +122,28 @@ impl Vm {
     pub fn register_host_fn(&mut self, func: HostFn) -> u16 {
         let id = u16::try_from(self.host_fns.len()).expect("host function table full");
         self.host_fns.push(func);
+        self.host_closures.push(None);
         id
+    }
+
+    /// Binds every import declared in `Module::host_imports` from `reg`.
+    pub fn bind_hosts(&mut self, reg: &HostRegistry) -> Result<(), String> {
+        self.host_fns.clear();
+        self.host_closures.clear();
+        for name in &self.host_imports {
+            match reg.get(name) {
+                Some(HostEntry::Raw(func)) => {
+                    self.host_fns.push(*func);
+                    self.host_closures.push(None);
+                }
+                Some(HostEntry::Closure(closure)) => {
+                    self.host_fns.push(lunaria_host_closure_trampoline);
+                    self.host_closures.push(Some(closure.clone()));
+                }
+                None => return Err(format!("unresolved host import: {name}")),
+            }
+        }
+        Ok(())
     }
 
     /// Sets the remaining fuel budget.
@@ -235,6 +263,7 @@ impl Vm {
             ctx_len: self.ctx_len,
         };
 
+        let _closures_guard = ActiveClosuresGuard::enter(&self.host_closures);
         // SAFETY: all pointers in `ctx` point to valid buffers owned by `self`
         // for the entire duration of `lunaria_vm_run`, and lengths match their capacities.
         let raw_status = unsafe { lunaria_vm_run(&mut ctx) };

@@ -237,3 +237,47 @@ fn runtime_hot_reload_and_diagnostics() {
     }
     assert!(rt.unload("lens_a") && rt.generation("lens_a").is_none());
 }
+
+#[test]
+fn stdlib_host_math_io_and_hot_reload_execution() {
+    use lunaria_stdlib::register_stdlib_with_writer;
+    use lunaria_vm::{HostRegistry, Instruction, Module, Opcode, Vm};
+    use std::sync::{Arc, Mutex};
+
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut reg = HostRegistry::new();
+    register_stdlib_with_writer(&mut reg, buf.clone());
+
+    let module = Module::new(
+        vec![],
+        vec![9.0_f64.to_bits(), 2.0_f64.to_bits(), 3.0_f64.to_bits()],
+        vec![
+            Instruction::ad(Opcode::LoadConst, 0, 0),
+            Instruction::ad(Opcode::CallHost, 0, 0), // r0 = sqrt(9.0) = 3.0
+            Instruction::ad(Opcode::LoadConst, 1, 1),
+            Instruction::ad(Opcode::LoadConst, 2, 2),
+            Instruction::ad(Opcode::CallHost, 1, 1), // r1 = pow(2.0, 3.0) = 8.0
+            Instruction::abc(Opcode::AddF64, 0, 0, 1),
+            Instruction::ad_signed(Opcode::LoadImm, 3, 42),
+            Instruction::ad(Opcode::CallHost, 3, 2), // println_i64(42)
+            Instruction::abc(Opcode::Halt, 0, 0, 0),
+        ],
+    )
+    .with_host_imports(vec![
+        "std.math.sqrt".to_owned(),
+        "std.math.pow".to_owned(),
+        "std.io.println_i64".to_owned(),
+    ]);
+
+    let mut vm = Vm::new(&module);
+    vm.bind_hosts(&reg).expect("bind stdlib");
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert!((f64::from_bits(vm.reg(0).unwrap()) - 11.0).abs() < 1e-12);
+    assert_eq!(String::from_utf8(buf.lock().unwrap().clone()).unwrap(), "42\n");
+
+    let mut rt = HotReloadRuntime::with_stdlib(MockModuleCompiler);
+    rt.register_host_fn("custom.ping", |call| call.ret_i64(7));
+    rt.compile_module("m", "return 9", Capabilities::default()).expect("compile");
+    let res = rt.execute("m", 0).expect("execute");
+    assert_eq!((res.status, res.r0), (VmStatus::Ok, Some(9)));
+}

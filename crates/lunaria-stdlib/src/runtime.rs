@@ -1,7 +1,9 @@
 //! `std.runtime` — `ModuleCompiler` trait, `HotReloadRuntime` (`compile_module` loop
 //! loading `.lbc` into `lunaria-vm::Vm`), and a pluggable `MockModuleCompiler`.
 
-use lunaria_vm::{DecodeError, Instruction, Module, Opcode, Vm, VmStatus};
+use lunaria_vm::{
+    DecodeError, HostCall, HostRegistry, Instruction, Module, Opcode, Vm, VmConfig, VmStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -127,12 +129,14 @@ pub enum RuntimeError {
     Compile(CompileError),
     Decode(DecodeError),
     ModuleNotFound(String),
+    UnresolvedHost(String),
 }
 
 impl_display_error!(RuntimeError, self =>
     Self::Compile(err) => |f: &mut std::fmt::Formatter<'_>| write!(f, "{err}"),
     Self::Decode(err) => |f: &mut std::fmt::Formatter<'_>| write!(f, "bytecode decode error: {err:?}"),
     Self::ModuleNotFound(name) => |f: &mut std::fmt::Formatter<'_>| write!(f, "module not loaded: {name}"),
+    Self::UnresolvedHost(msg) => |f: &mut std::fmt::Formatter<'_>| write!(f, "{msg}"),
 );
 
 /// Metadata returned when a module is compiled and loaded into [`HotReloadRuntime`].
@@ -161,6 +165,7 @@ struct LoadedModule {
 pub struct HotReloadRuntime<C: ModuleCompiler> {
     compiler: C,
     modules: HashMap<String, LoadedModule>,
+    hosts: HostRegistry,
 }
 
 impl<C: ModuleCompiler> HotReloadRuntime<C> {
@@ -168,7 +173,27 @@ impl<C: ModuleCompiler> HotReloadRuntime<C> {
         Self {
             compiler,
             modules: HashMap::new(),
+            hosts: HostRegistry::new(),
         }
+    }
+
+    /// Creates a runtime pre-populated with `std.math` and `std.io` host bindings.
+    pub fn with_stdlib(compiler: C) -> Self {
+        let mut rt = Self::new(compiler);
+        crate::register_stdlib(&mut rt.hosts);
+        rt
+    }
+
+    /// Registers a safe Rust host callback under `name`.
+    pub fn register_host_fn<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(&mut HostCall<'_>) -> Result<(), u32> + Send + Sync + 'static,
+    {
+        self.hosts.register(name, f);
+    }
+
+    pub fn hosts_mut(&mut self) -> &mut HostRegistry {
+        &mut self.hosts
     }
 
     pub fn compiler(&self) -> &C {
@@ -203,12 +228,20 @@ impl<C: ModuleCompiler> HotReloadRuntime<C> {
         })
     }
 
-    /// Executes a loaded module from `entry_pc` on a fresh `lunaria-vm::Vm` using its fuel budget.
+    /// Executes a loaded module from `entry_pc` on a fresh `lunaria-vm::Vm` using its resource caps
+    /// and registered host functions.
     pub fn execute(&self, name: &str, entry_pc: u32) -> Result<ExecutionResult, RuntimeError> {
         let loaded =
             self.modules.get(name).ok_or_else(|| RuntimeError::ModuleNotFound(name.to_owned()))?;
-        let mut vm = Vm::new(&loaded.module);
-        vm.set_fuel(loaded.caps.max_fuel);
+        let mut vm = Vm::with_config(
+            &loaded.module,
+            VmConfig {
+                initial_fuel: loaded.caps.max_fuel,
+                max_heap_bytes: loaded.caps.max_heap_bytes,
+                ..VmConfig::default()
+            },
+        );
+        vm.bind_hosts(&self.hosts).map_err(RuntimeError::UnresolvedHost)?;
         let status = vm.run(entry_pc);
         Ok(ExecutionResult {
             status,

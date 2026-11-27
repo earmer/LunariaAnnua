@@ -8,6 +8,9 @@ pub const LBC_MAGIC: u32 = 0x4C55_4E41;
 /// Current `.lbc` bytecode format version.
 pub const LBC_VERSION: u16 = 1;
 
+/// `.lbc` header flag indicating a trailing `host_imports` section before the CRC32.
+pub const LBC_FLAG_HAS_HOST_IMPORTS: u16 = 1 << 0;
+
 /// Minimum signed 24-bit jump offset (`-2^23`).
 pub const I24_MIN: i32 = -(1 << 23);
 
@@ -276,6 +279,7 @@ pub struct Module {
     pub functions: Vec<FunctionMeta>,
     pub constants: Vec<u64>,
     pub code: Vec<Instruction>,
+    pub host_imports: Vec<String>,
 }
 
 impl Module {
@@ -284,7 +288,13 @@ impl Module {
             functions,
             constants,
             code,
+            host_imports: Vec::new(),
         }
+    }
+
+    pub fn with_host_imports(mut self, host_imports: Vec<String>) -> Self {
+        self.host_imports = host_imports;
+        self
     }
 
     /// Encodes the module into the `.lbc` binary format.
@@ -300,13 +310,18 @@ impl Module {
     /// - Constants: `count * u64 LE`
     /// - Code: `count * u32 LE`
     pub fn encode(&self) -> Vec<u8> {
+        let flags = if self.host_imports.is_empty() {
+            0_u16
+        } else {
+            LBC_FLAG_HAS_HOST_IMPORTS
+        };
         let total =
             20 + self.functions.len() * 8 + self.constants.len() * 8 + self.code.len() * 4 + 4;
         let mut out = Vec::with_capacity(total);
 
         out.extend_from_slice(&LBC_MAGIC.to_be_bytes());
         out.extend_from_slice(&LBC_VERSION.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.constants.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
@@ -324,6 +339,15 @@ impl Module {
 
         for &insn in &self.code {
             out.extend_from_slice(&insn.raw().to_le_bytes());
+        }
+
+        if !self.host_imports.is_empty() {
+            out.extend_from_slice(&(self.host_imports.len() as u32).to_le_bytes());
+            for name in &self.host_imports {
+                let bytes = name.as_bytes();
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
         }
 
         let checksum = crc32(&out);
@@ -367,7 +391,7 @@ impl Module {
         if version != LBC_VERSION {
             return Err(DecodeError::UnsupportedVersion(version));
         }
-        let _flags = r.take::<2>()?;
+        let flags = u16::from_le_bytes(r.take::<2>()?);
 
         let func_count = r.u32_le()? as usize;
         let const_count = r.u32_le()? as usize;
@@ -392,6 +416,19 @@ impl Module {
         let code =
             (0..code_count).map(|_| Ok(Instruction(r.u32_le()?))).collect::<Result<Vec<_>, _>>()?;
 
+        let mut host_imports = Vec::new();
+        if (flags & LBC_FLAG_HAS_HOST_IMPORTS) != 0 {
+            let count = r.u32_le()? as usize;
+            host_imports.reserve(count);
+            for _ in 0..count {
+                let len = r.u32_le()? as usize;
+                let (head, tail) = r.0.split_at_checked(len).ok_or(DecodeError::UnexpectedEof)?;
+                r.0 = tail;
+                let s = std::str::from_utf8(head).map_err(|_| DecodeError::UnexpectedEof)?;
+                host_imports.push(s.to_owned());
+            }
+        }
+
         if !r.0.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
@@ -400,6 +437,7 @@ impl Module {
             functions,
             constants,
             code,
+            host_imports,
         })
     }
 }
