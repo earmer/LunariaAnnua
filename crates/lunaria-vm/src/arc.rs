@@ -2,7 +2,7 @@
 //! `SlotMap` weak references, and 14-byte SSO strings.
 
 use std::{
-    alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
+    alloc::{Layout, alloc, alloc_zeroed, dealloc},
     ptr, str,
 };
 
@@ -110,6 +110,18 @@ const _: () = {
 };
 
 impl ArcHeader {
+    const fn new(kind: u8) -> Self {
+        Self {
+            rc: 1,
+            kind,
+            flags: 0,
+            drop_desc_idx: 0,
+            weak_key: 0,
+            prev: ptr::null_mut(),
+            next: ptr::null_mut(),
+        }
+    }
+
     pub fn ref_count(&self) -> u32 {
         self.rc
     }
@@ -241,26 +253,41 @@ impl ArcHeap {
         self.live_count -= 1;
     }
 
-    /// Fallibly allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
-    pub fn try_alloc_zeroed(&mut self, size: usize) -> Option<*mut ArcHeader> {
+    fn try_alloc_bytes_raw(&mut self, size: usize, zeroed: bool) -> Option<*mut ArcHeader> {
         let total = std::mem::size_of::<ArcBytes>().checked_add(size)?;
         self.try_reserve_bytes(total)?;
         let layout = Layout::from_size_align(total, 16).ok()?;
         // SAFETY: `total >= 48` and alignment is 16.
-        let raw = unsafe { alloc_zeroed(layout) };
+        let raw = unsafe {
+            if zeroed {
+                alloc_zeroed(layout)
+            } else {
+                alloc(layout)
+            }
+        };
         if raw.is_null() {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(total);
             return None;
         }
         let obj = raw.cast::<ArcBytes>();
-        // SAFETY: `obj` is freshly allocated and zeroed.
+        // SAFETY: `obj` is freshly allocated with space for `ArcBytes + size`.
         unsafe {
-            (*obj).header.rc = 1;
-            (*obj).header.kind = ARC_KIND_BYTES;
-            (*obj).byte_len = size;
+            ptr::write(
+                obj,
+                ArcBytes {
+                    header: ArcHeader::new(ARC_KIND_BYTES),
+                    byte_len: size,
+                    _pad: 0,
+                },
+            );
             self.link(&raw mut (*obj).header);
         }
         Some(raw.cast::<ArcHeader>())
+    }
+
+    /// Fallibly allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
+    pub fn try_alloc_zeroed(&mut self, size: usize) -> Option<*mut ArcHeader> {
+        self.try_alloc_bytes_raw(size, true)
     }
 
     /// Allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
@@ -271,86 +298,39 @@ impl ArcHeap {
     /// Allocates an ARC object copying `payload` bytes with `rc = 1`.
     pub fn alloc_bytes(&mut self, payload: Vec<u8>) -> *mut ArcHeader {
         let size = payload.len();
-        let total = std::mem::size_of::<ArcBytes>().checked_add(size).expect("ARC alloc overflow");
-        let layout = Layout::from_size_align(total, 16).expect("invalid ARC layout");
-        // SAFETY: `total >= 48` and alignment is 16.
-        let raw = unsafe { alloc(layout) };
-        if raw.is_null() {
-            handle_alloc_error(layout);
-        }
-        let obj = raw.cast::<ArcBytes>();
-        // SAFETY: `obj` is freshly allocated with space for `ArcBytes + size`.
-        unsafe {
-            ptr::write(
-                obj,
-                ArcBytes {
-                    header: ArcHeader {
-                        rc: 1,
-                        kind: ARC_KIND_BYTES,
-                        flags: 0,
-                        drop_desc_idx: 0,
-                        weak_key: 0,
-                        prev: ptr::null_mut(),
-                        next: ptr::null_mut(),
-                    },
-                    byte_len: size,
-                    _pad: 0,
-                },
-            );
-            if size > 0 {
+        let hdr = self.try_alloc_bytes_raw(size, false).expect("ARC heap OOM");
+        if size > 0 {
+            // SAFETY: `hdr` has `size` writable payload bytes after `ArcBytes`.
+            unsafe {
                 ptr::copy_nonoverlapping(
                     payload.as_ptr(),
-                    raw.add(std::mem::size_of::<ArcBytes>()),
+                    hdr.cast::<u8>().add(std::mem::size_of::<ArcBytes>()),
                     size,
                 );
             }
-            self.link(&raw mut (*obj).header);
         }
-        raw.cast::<ArcHeader>()
+        hdr
     }
 
-    /// Allocates an empty `ArcArray` with the given element slot width.
-    pub fn alloc_array(&mut self, width: u8) -> *mut ArcHeader {
-        self.alloc_array_with_capacity(width, 0)
-    }
-
-    /// Allocates an `ArcArray` with pre-reserved element capacity.
-    pub fn alloc_array_with_capacity(&mut self, width: u8, cap: u32) -> *mut ArcHeader {
-        let layout = Layout::new::<ArcArray>();
-        // SAFETY: `ArcArray` is 64 bytes, 8-byte aligned.
-        let raw = unsafe { alloc(layout) };
+    /// Fallibly allocates an empty `ArcArray` with the given element slot width.
+    pub fn try_alloc_array(&mut self, width: u8) -> Option<*mut ArcHeader> {
+        let total = std::mem::size_of::<ArcArray>();
+        self.try_reserve_bytes(total)?;
+        let raw = unsafe { alloc(Layout::new::<ArcArray>()) };
         if raw.is_null() {
-            handle_alloc_error(layout);
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(total);
+            return None;
         }
-        let data = if cap == 0 {
-            ptr::null_mut()
-        } else {
-            let slots = (cap as usize) * usize::from(width);
-            let data_layout = Layout::array::<u64>(slots).expect("array cap overflow");
-            let d = unsafe { alloc_zeroed(data_layout) }.cast::<u64>();
-            if d.is_null() {
-                handle_alloc_error(data_layout);
-            }
-            d
-        };
         let arr = raw.cast::<ArcArray>();
         // SAFETY: `arr` is freshly allocated.
         unsafe {
             ptr::write(
                 arr,
                 ArcArray {
-                    header: ArcHeader {
-                        rc: 1,
-                        kind: ARC_KIND_ARRAY,
-                        flags: 0,
-                        drop_desc_idx: 0,
-                        weak_key: 0,
-                        prev: ptr::null_mut(),
-                        next: ptr::null_mut(),
-                    },
-                    data,
+                    header: ArcHeader::new(ARC_KIND_ARRAY),
+                    data: ptr::null_mut(),
                     len: 0,
-                    cap,
+                    cap: 0,
                     elem_width: u32::from(width),
                     arr_flags: 0,
                     _pad: 0,
@@ -358,7 +338,12 @@ impl ArcHeap {
             );
             self.link(&raw mut (*arr).header);
         }
-        raw.cast::<ArcHeader>()
+        Some(raw.cast::<ArcHeader>())
+    }
+
+    /// Allocates an empty `ArcArray` with the given element slot width.
+    pub fn alloc_array(&mut self, width: u8) -> *mut ArcHeader {
+        self.try_alloc_array(width).expect("ARC heap OOM")
     }
 
     /// Appends one element of `width` slots to `arr`, growing its backing buffer if needed.
@@ -415,33 +400,27 @@ impl ArcHeap {
         Ok(())
     }
 
-    /// Allocates an empty O(1) open-addressing `ArcMap`.
-    pub fn alloc_map(&mut self, key_kind: u8, val_width: u8) -> *mut ArcHeader {
+    /// Fallibly allocates an empty O(1) open-addressing `ArcMap`.
+    pub fn try_alloc_map(&mut self, key_kind: u8, val_width: u8) -> Option<*mut ArcHeader> {
         let key_width = if key_kind == 0 {
             1
         } else {
             2
         };
         let entry_stride = key_width + val_width;
-        let layout = Layout::new::<ArcMap>();
-        let raw = unsafe { alloc(layout) };
+        let total = std::mem::size_of::<ArcMap>();
+        self.try_reserve_bytes(total)?;
+        let raw = unsafe { alloc(Layout::new::<ArcMap>()) };
         if raw.is_null() {
-            handle_alloc_error(layout);
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(total);
+            return None;
         }
         let map = raw.cast::<ArcMap>();
         unsafe {
             ptr::write(
                 map,
                 ArcMap {
-                    header: ArcHeader {
-                        rc: 1,
-                        kind: ARC_KIND_MAP,
-                        flags: 0,
-                        drop_desc_idx: 0,
-                        weak_key: 0,
-                        prev: ptr::null_mut(),
-                        next: ptr::null_mut(),
-                    },
+                    header: ArcHeader::new(ARC_KIND_MAP),
                     ctrl: ptr::null_mut(),
                     entries: ptr::null_mut(),
                     len: 0,
@@ -455,7 +434,12 @@ impl ArcHeap {
             );
             self.link(&raw mut (*map).header);
         }
-        raw.cast::<ArcHeader>()
+        Some(raw.cast::<ArcHeader>())
+    }
+
+    /// Allocates an empty O(1) open-addressing `ArcMap`.
+    pub fn alloc_map(&mut self, key_kind: u8, val_width: u8) -> *mut ArcHeader {
+        self.try_alloc_map(key_kind, val_width).expect("ARC heap OOM")
     }
 
     /// Inserts or updates a scalar `u64` key in an `ArcMap`.

@@ -201,7 +201,8 @@ pub unsafe extern "C" fn lunaria_rt_array_new(
     unsafe {
         with_ctx_out(ctx, out, |c| {
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
-            Ok(heap.alloc_array(width) as usize as u64)
+            let ptr = heap.try_alloc_array(width).ok_or(STATUS_TRAP_OOM)?;
+            Ok(ptr as usize as u64)
         })
     }
 }
@@ -253,7 +254,8 @@ pub unsafe extern "C" fn lunaria_rt_map_new(
     unsafe {
         with_ctx_out(ctx, out, |c| {
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
-            Ok(heap.alloc_map(key_kind, val_width) as usize as u64)
+            let ptr = heap.try_alloc_map(key_kind, val_width).ok_or(STATUS_TRAP_OOM)?;
+            Ok(ptr as usize as u64)
         })
     }
 }
