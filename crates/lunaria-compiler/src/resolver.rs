@@ -211,7 +211,10 @@ impl ModuleResolver {
             return None;
         };
 
-        let target_path = self.search_dirs.iter().find_map(|dir| {
+        let importer_dir = (!importer_path.starts_with('<'))
+            .then(|| Path::new(importer_path).parent().map(Path::to_path_buf))
+            .flatten();
+        let target_path = importer_dir.iter().chain(self.search_dirs.iter()).find_map(|dir| {
             let candidate = dir.join(&rel_path);
             candidate.is_file().then(|| candidate.canonicalize().unwrap_or(candidate))
         });

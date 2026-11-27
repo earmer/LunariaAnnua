@@ -876,3 +876,72 @@ fn p0_hardening_strict_diagnostics_and_limits() {
         err.diagnostics.items
     );
 }
+
+#[test]
+fn multi_file_imports_transitive_isolation_missing_and_cycles() {
+    let base = std::env::temp_dir().join(format!("lunaria_p1_m1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("sub")).unwrap();
+
+    // 1. Transitive relative imports (main -> sub/mid -> sub/leaf) + duplicate-name isolation (mod_a & mod_b)
+    std::fs::write(base.join("sub/leaf.luna"), "pub fn bonus() -> i64\n    return 7\nend\n")
+        .unwrap();
+    std::fs::write(
+        base.join("sub/mid.luna"),
+        "import leaf\npub fn compute(x: i64) -> i64\n    return x * 2 + leaf.bonus()\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("mod_a.luna"),
+        "pub struct Item\n    v: i64\nend\npub fn calc(x: i64) -> i64\n    let it = Item{ v = x + 10 }\n    return it.v\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("mod_b.luna"),
+        "pub struct Item\n    v: i64\nend\npub fn calc(x: i64) -> i64\n    let it = Item{ v = x * 100 }\n    return it.v\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("main.luna"),
+        "import sub.mid\nimport mod_a\nimport mod_b\npub fn main() -> i64\n    return mid.compute(5) + mod_a.calc(3) + mod_b.calc(4)\nend\n",
+    )
+    .unwrap();
+
+    let out = lunaria_compiler::compile_file(&base.join("main.luna")).expect("compile multi-file");
+    let mut vm = Vm::new(&out.module);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    // mid.compute(5) = 17, mod_a.calc(3) = 13, mod_b.calc(4) = 400 -> 430
+    assert_eq!(vm.reg(0), Some(430));
+
+    // 2. Missing module error (E2001)
+    std::fs::write(
+        base.join("missing.luna"),
+        "import does_not_exist\npub fn main() -> i64\n    return 0\nend\n",
+    )
+    .unwrap();
+    let err = lunaria_compiler::compile_file(&base.join("missing.luna"))
+        .expect_err("missing import must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E2001"),
+        "expected E2001, got {:?}",
+        err.diagnostics.items
+    );
+
+    // 3. Cyclic import detection (E2002)
+    std::fs::write(
+        base.join("cyc_a.luna"),
+        "import cyc_b\npub fn main() -> i64\n    return cyc_b.f()\nend\n",
+    )
+    .unwrap();
+    std::fs::write(base.join("cyc_b.luna"), "import cyc_a\npub fn f() -> i64\n    return 1\nend\n")
+        .unwrap();
+    let err = lunaria_compiler::compile_file(&base.join("cyc_a.luna"))
+        .expect_err("cyclic import must fail");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E2002"),
+        "expected E2002, got {:?}",
+        err.diagnostics.items
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

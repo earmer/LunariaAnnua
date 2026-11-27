@@ -998,7 +998,7 @@ impl<'a> Lowerer<'a> {
                 let Some(ir_ty) = lower_type(self.checked, &ty) else {
                     return Ok(false);
                 };
-                if ir_ty.slots() > 1 {
+                if ir_ty.slots() > 1 || matches!(ty, Type::Struct(_)) {
                     let Some(iid) = init else {
                         return Ok(false);
                     };
