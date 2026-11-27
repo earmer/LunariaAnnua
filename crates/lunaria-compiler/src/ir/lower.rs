@@ -262,6 +262,62 @@ impl<'a> Lowerer<'a> {
         self.func.push_inst(self.cur_bb, Some(IrType::I64), InstOp::ConstI64(v)).1.unwrap()
     }
 
+    fn emit_assign_binop(
+        &mut self,
+        op: AssignOp,
+        lhs: ValId,
+        rhs: ValId,
+        ty: &Type,
+        ir_ty: IrType,
+    ) -> ValId {
+        self.func
+            .push_inst(
+                self.cur_bb,
+                Some(ir_ty),
+                InstOp::BinOp {
+                    op: assign_to_bin(op),
+                    lhs,
+                    rhs,
+                    is_float: ty.is_float(),
+                    is_unsigned: ty.is_unsigned_int(),
+                },
+            )
+            .1
+            .unwrap()
+    }
+
+    fn emit_mem_load(&mut self, obj: ValId, slot_off: u8, is_arena: bool, ir_ty: IrType) -> ValId {
+        let op = if is_arena {
+            InstOp::LoadArenaField {
+                ptr: obj,
+                slot_off,
+            }
+        } else {
+            InstOp::LoadField {
+                obj,
+                slot_off,
+            }
+        };
+        self.func.push_inst(self.cur_bb, Some(ir_ty), op).1.unwrap()
+    }
+
+    fn emit_mem_store(&mut self, obj: ValId, slot_off: u8, is_arena: bool, val: ValId) {
+        let op = if is_arena {
+            InstOp::StoreArenaField {
+                ptr: obj,
+                slot_off,
+                val,
+            }
+        } else {
+            InstOp::StoreField {
+                obj,
+                slot_off,
+                val,
+            }
+        };
+        self.func.push_inst(self.cur_bb, None, op);
+    }
+
     fn is_pure_bool_expr(&self, id: AstId) -> bool {
         match *self.module.arena.get(id) {
             AstNode::IntLit(_) | AstNode::BoolLit(_) | AstNode::Ident(_) => true,
@@ -1010,31 +1066,10 @@ impl<'a> Lowerer<'a> {
                             return Ok(false);
                         };
                         let ty = self.expr_type(target);
-                        let bin = match op {
-                            AssignOp::AddAssign => BinOp::Add,
-                            AssignOp::SubAssign => BinOp::Sub,
-                            AssignOp::MulAssign => BinOp::Mul,
-                            AssignOp::DivAssign => BinOp::Div,
-                            AssignOp::RemAssign => BinOp::Rem,
-                            AssignOp::Assign => unreachable!(),
-                        };
                         let Some(ir_ty) = lower_type(self.checked, &ty) else {
                             return Ok(false);
                         };
-                        self.func
-                            .push_inst(
-                                self.cur_bb,
-                                Some(ir_ty),
-                                InstOp::BinOp {
-                                    op: bin,
-                                    lhs,
-                                    rhs,
-                                    is_float: ty.is_float(),
-                                    is_unsigned: ty.is_unsigned_int(),
-                                },
-                            )
-                            .1
-                            .unwrap()
+                        self.emit_assign_binop(op, lhs, rhs, &ty, ir_ty)
                     };
                     self.env.insert(name, EnvVal::Scalar(new_val));
                     Ok(true)
@@ -1057,49 +1092,10 @@ impl<'a> Lowerer<'a> {
                             let Some(ir_ty) = lower_type(self.checked, &ty) else {
                                 return Ok(false);
                             };
-                            let load_op = if is_arena {
-                                InstOp::LoadArenaField {
-                                    ptr: obj,
-                                    slot_off: off,
-                                }
-                            } else {
-                                InstOp::LoadField {
-                                    obj,
-                                    slot_off: off,
-                                }
-                            };
-                            let lhs =
-                                self.func.push_inst(self.cur_bb, Some(ir_ty), load_op).1.unwrap();
-                            let bin = assign_to_bin(op);
-                            self.func
-                                .push_inst(
-                                    self.cur_bb,
-                                    Some(ir_ty),
-                                    InstOp::BinOp {
-                                        op: bin,
-                                        lhs,
-                                        rhs: rhs_raw,
-                                        is_float: ty.is_float(),
-                                        is_unsigned: ty.is_unsigned_int(),
-                                    },
-                                )
-                                .1
-                                .unwrap()
+                            let lhs = self.emit_mem_load(obj, off, is_arena, ir_ty);
+                            self.emit_assign_binop(op, lhs, rhs_raw, &ty, ir_ty)
                         };
-                        let store_op = if is_arena {
-                            InstOp::StoreArenaField {
-                                ptr: obj,
-                                slot_off: off,
-                                val: rhs,
-                            }
-                        } else {
-                            InstOp::StoreField {
-                                obj,
-                                slot_off: off,
-                                val: rhs,
-                            }
-                        };
-                        self.func.push_inst(self.cur_bb, None, store_op);
+                        self.emit_mem_store(obj, off, is_arena, rhs);
                         return Ok(true);
                     }
                     // Field of array/slice element (`a[i].field = x` or `a[i].field += x`)

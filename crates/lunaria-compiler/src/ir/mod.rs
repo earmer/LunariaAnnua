@@ -515,3 +515,314 @@ impl IrFunc {
         post
     }
 }
+
+macro_rules! visit_inst_uses {
+    ($op:expr, $f:expr) => {
+        match $op {
+            InstOp::ConstI64(_)
+            | InstOp::ConstF64(_)
+            | InstOp::ConstBool(_)
+            | InstOp::ArrayNew {
+                ..
+            }
+            | InstOp::MapNew {
+                ..
+            }
+            | InstOp::LoadStr {
+                ..
+            }
+            | InstOp::CtxPop
+            | InstOp::ArenaAlloc {
+                ..
+            }
+            | InstOp::ArcAlloc {
+                ..
+            }
+            | InstOp::Nop => {}
+            InstOp::Copy(v)
+            | InstOp::AddI64Imm {
+                lhs: v,
+                ..
+            }
+            | InstOp::Neg {
+                val: v,
+                ..
+            }
+            | InstOp::BitNot(v)
+            | InstOp::Not(v)
+            | InstOp::FieldGet {
+                base: v,
+                ..
+            }
+            | InstOp::ArrHdr {
+                arr: v,
+                ..
+            }
+            | InstOp::LoadOff {
+                ptr: v,
+                ..
+            }
+            | InstOp::LoadArenaField {
+                ptr: v,
+                ..
+            }
+            | InstOp::LoadField {
+                obj: v,
+                ..
+            }
+            | InstOp::CtxPush(v)
+            | InstOp::Retain(v)
+            | InstOp::Release(v) => ($f)(v),
+            InstOp::ArrayLen {
+                arr,
+                slice_meta,
+            } => {
+                ($f)(arr);
+                if let Some(m) = slice_meta {
+                    ($f)(m);
+                }
+            }
+            InstOp::ArrayLoad {
+                arr,
+                slice_meta,
+                idx,
+                ..
+            } => {
+                ($f)(arr);
+                if let Some(m) = slice_meta {
+                    ($f)(m);
+                }
+                ($f)(idx);
+            }
+            InstOp::ArrayStore {
+                arr,
+                slice_meta,
+                idx,
+                vals,
+                ..
+            } => {
+                ($f)(arr);
+                if let Some(m) = slice_meta {
+                    ($f)(m);
+                }
+                ($f)(idx);
+                for v in vals {
+                    ($f)(v);
+                }
+            }
+            InstOp::ArraySlice {
+                arr,
+                slice_meta,
+                lo,
+                hi,
+                ..
+            } => {
+                ($f)(arr);
+                if let Some(m) = slice_meta {
+                    ($f)(m);
+                }
+                if let Some(l) = lo {
+                    ($f)(l);
+                }
+                if let Some(h) = hi {
+                    ($f)(h);
+                }
+            }
+            InstOp::MapInsert {
+                map,
+                key,
+                val,
+            } => {
+                ($f)(map);
+                ($f)(key);
+                ($f)(val);
+            }
+            InstOp::MapGet {
+                map,
+                key,
+                ..
+            } => {
+                ($f)(map);
+                ($f)(key);
+            }
+            InstOp::MapFind {
+                map,
+                key_vals,
+                ..
+            } => {
+                ($f)(map);
+                for v in key_vals {
+                    ($f)(v);
+                }
+            }
+            InstOp::CmpEqStr {
+                lhs,
+                rhs,
+            } => {
+                for v in lhs {
+                    ($f)(v);
+                }
+                for v in rhs {
+                    ($f)(v);
+                }
+            }
+            InstOp::BinOp {
+                lhs,
+                rhs,
+                ..
+            }
+            | InstOp::Cmp {
+                lhs,
+                rhs,
+                ..
+            }
+            | InstOp::BoundsCheck {
+                idx: lhs,
+                len: rhs,
+            }
+            | InstOp::ArrGet1 {
+                arr: lhs,
+                idx: rhs,
+            }
+            | InstOp::ArrGet1Raw {
+                data_ptr: lhs,
+                idx: rhs,
+            }
+            | InstOp::ElemAddr {
+                arr: lhs,
+                idx: rhs,
+                ..
+            }
+            | InstOp::ElemAddrRaw {
+                data_ptr: lhs,
+                idx: rhs,
+                ..
+            }
+            | InstOp::CopySlots {
+                dst_ptr: lhs,
+                src_ptr: rhs,
+                ..
+            }
+            | InstOp::StoreOff {
+                ptr: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::StoreArenaField {
+                ptr: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::StoreField {
+                obj: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::FieldSet {
+                base: lhs,
+                val: rhs,
+                ..
+            } => {
+                ($f)(lhs);
+                ($f)(rhs);
+            }
+            InstOp::ArrSet1 {
+                arr,
+                idx,
+                val,
+            }
+            | InstOp::ArrSet1Raw {
+                data_ptr: arr,
+                idx,
+                val,
+            } => {
+                ($f)(arr);
+                ($f)(idx);
+                ($f)(val);
+            }
+            InstOp::StructInit {
+                fields,
+                ..
+            }
+            | InstOp::Call {
+                args: fields,
+                ..
+            } => {
+                for v in fields {
+                    ($f)(v);
+                }
+            }
+            InstOp::ArrayPush {
+                arr,
+                vals,
+            } => {
+                ($f)(arr);
+                for v in vals {
+                    ($f)(v);
+                }
+            }
+        }
+    };
+}
+
+impl InstOp {
+    /// Visits every `ValId` read by this instruction.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValId)) {
+        visit_inst_uses!(self, |v: &ValId| f(*v));
+    }
+
+    /// Visits every `ValId` read by this instruction mutably.
+    pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValId)) {
+        visit_inst_uses!(self, f);
+    }
+}
+
+impl Terminator {
+    /// Visits every `ValId` read by this terminator.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValId)) {
+        match self {
+            Self::Jump {
+                args,
+                ..
+            } => args.iter().copied().for_each(f),
+            Self::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(*cond);
+                then_args.iter().copied().for_each(&mut f);
+                else_args.iter().copied().for_each(f);
+            }
+            Self::Return {
+                vals,
+            } => vals.iter().copied().for_each(f),
+            Self::Unreachable => {}
+        }
+    }
+
+    /// Visits every `ValId` read by this terminator mutably.
+    pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValId)) {
+        match self {
+            Self::Jump {
+                args,
+                ..
+            } => args.iter_mut().for_each(f),
+            Self::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(cond);
+                then_args.iter_mut().for_each(&mut f);
+                else_args.iter_mut().for_each(f);
+            }
+            Self::Return {
+                vals,
+            } => vals.iter_mut().for_each(f),
+            Self::Unreachable => {}
+        }
+    }
+}

@@ -47,6 +47,10 @@ impl<'a> EmitContext<'a> {
         pc
     }
 
+    fn abc(&mut self, op: Opcode, a: u8, b: u8, c: u8) -> usize {
+        self.emit(Instruction::abc(op, a, b, c))
+    }
+
     fn emit_int(&mut self, dst: u8, v: i64) -> Result<(), String> {
         if let Ok(imm) = i16::try_from(v) {
             self.emit(Instruction::ad_signed(Opcode::LoadImm, dst, imm));
@@ -143,7 +147,7 @@ pub fn emit_function(
                 InstOp::Copy(v) => {
                     let s = reg(*v);
                     if dst != s {
-                        ctx.emit(Instruction::abc(Opcode::Mov, dst, s, 0));
+                        ctx.abc(Opcode::Mov, dst, s, 0);
                     }
                 }
                 InstOp::AddI64Imm {
@@ -170,10 +174,10 @@ pub fn emit_function(
                     max_stack = max_stack.saturating_add(1);
                     if *is_float {
                         ctx.emit_int(tmp, i64::MIN)?;
-                        ctx.emit(Instruction::abc(Opcode::BitXor, dst, tmp, reg(*val)));
+                        ctx.abc(Opcode::BitXor, dst, tmp, reg(*val));
                     } else {
                         ctx.emit(Instruction::ad_signed(Opcode::LoadImm, tmp, 0));
-                        ctx.emit(Instruction::abc(Opcode::SubI64, dst, tmp, reg(*val)));
+                        ctx.abc(Opcode::SubI64, dst, tmp, reg(*val));
                     }
                 }
                 InstOp::BitNot(v) => {
@@ -198,7 +202,7 @@ pub fn emit_function(
                 InstOp::ArrayNew {
                     elem_slots,
                 } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrayNew, dst, *elem_slots, 0));
+                    ctx.abc(Opcode::ArrayNew, dst, *elem_slots, 0);
                 }
                 InstOp::ArrayLen {
                     arr,
@@ -209,7 +213,7 @@ pub fn emit_function(
                         max_stack = max_stack.max(tmp.saturating_add(2));
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
-                        ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, tmp, 1));
+                        ctx.abc(Opcode::ArrayLen, dst, tmp, 1);
                     } else {
                         ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, reg(*arr), 0));
                     }
@@ -238,14 +242,9 @@ pub fn emit_function(
                             0
                         };
                     max_stack = max_stack.max(out_base.saturating_add(width));
-                    ctx.emit(Instruction::abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx)));
-                    ctx.emit(Instruction::abc(
-                        Opcode::Nop,
-                        width,
-                        *offset,
-                        u8::from(slice_meta.is_some()),
-                    ));
-                    ctx.emit(Instruction::abc(Opcode::Mov, dst, out_base, 0));
+                    ctx.abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx));
+                    ctx.abc(Opcode::Nop, width, *offset, u8::from(slice_meta.is_some()));
+                    ctx.abc(Opcode::Mov, dst, out_base, 0);
                     for (i, &ed) in extra_dsts.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, reg(ed), out_base + 1 + i as u8, 0));
                     }
@@ -277,13 +276,8 @@ pub fn emit_function(
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, val_base + i as u8, reg(v), 0));
                     }
-                    ctx.emit(Instruction::abc(Opcode::ArrayStore, val_base, obj_reg, reg(*idx)));
-                    ctx.emit(Instruction::abc(
-                        Opcode::Nop,
-                        width,
-                        *offset,
-                        u8::from(slice_meta.is_some()),
-                    ));
+                    ctx.abc(Opcode::ArrayStore, val_base, obj_reg, reg(*idx));
+                    ctx.abc(Opcode::Nop, width, *offset, u8::from(slice_meta.is_some()));
                 }
                 InstOp::ArraySlice {
                     arr,
@@ -321,16 +315,16 @@ pub fn emit_function(
                             0
                         };
                     max_stack = max_stack.max(out_base.saturating_add(2));
-                    ctx.emit(Instruction::abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg));
-                    ctx.emit(Instruction::abc(Opcode::Nop, *flags, 0, 0));
-                    ctx.emit(Instruction::abc(Opcode::Mov, dst, out_base, 0));
+                    ctx.abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg);
+                    ctx.abc(Opcode::Nop, *flags, 0, 0);
+                    ctx.abc(Opcode::Mov, dst, out_base, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*out_meta), out_base + 1, 0));
                 }
                 InstOp::MapNew {
                     val_slots,
                     key_kind,
                 } => {
-                    ctx.emit(Instruction::abc(Opcode::MapNew, dst, *val_slots, *key_kind));
+                    ctx.abc(Opcode::MapNew, dst, *val_slots, *key_kind);
                 }
                 InstOp::MapInsert {
                     map,
@@ -347,7 +341,7 @@ pub fn emit_function(
                     let pair = ra.max_stack_size;
                     max_stack = max_stack.max(pair.saturating_add(2));
                     ctx.emit(Instruction::abc(Opcode::MapGet, pair, reg(*map), reg(*key)));
-                    ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
+                    ctx.abc(Opcode::Mov, dst, pair, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*found_val), pair + 1, 0));
                 }
                 InstOp::MapFind {
@@ -371,7 +365,7 @@ pub fn emit_function(
                     let pair = ra.max_stack_size;
                     max_stack = max_stack.max(pair.saturating_add(2));
                     ctx.emit(Instruction::ad(Opcode::LoadStr, pair, c));
-                    ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
+                    ctx.abc(Opcode::Mov, dst, pair, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*len_val), pair + 1, 0));
                 }
                 InstOp::CmpEqStr {
@@ -384,13 +378,13 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(lhs[1]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(rhs[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 3, reg(rhs[1]), 0));
-                    ctx.emit(Instruction::abc(Opcode::CmpEqStr, dst, tmp, tmp + 2));
+                    ctx.abc(Opcode::CmpEqStr, dst, tmp, tmp + 2);
                 }
                 InstOp::CtxPush(v) => {
                     ctx.emit(Instruction::abc(Opcode::CtxPush, reg(*v), 0, 0));
                 }
                 InstOp::CtxPop => {
-                    ctx.emit(Instruction::abc(Opcode::CtxPop, dst, 0, 0));
+                    ctx.abc(Opcode::CtxPop, dst, 0, 0);
                 }
                 InstOp::ArrHdr {
                     arr,
@@ -465,7 +459,7 @@ pub fn emit_function(
                             reg(*data_ptr),
                             reg(*idx),
                         ));
-                        ctx.emit(Instruction::abc(Opcode::Nop, n, 0, 0));
+                        ctx.abc(Opcode::Nop, n, 0, 0);
                     }
                 },
                 InstOp::LoadOff {
@@ -500,7 +494,7 @@ pub fn emit_function(
                     let s_reg = ra.max_stack_size;
                     max_stack = max_stack.max(s_reg.saturating_add(1));
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.emit(Instruction::abc(Opcode::ArenaAlloc, dst, s_reg, *align_shift));
+                    ctx.abc(Opcode::ArenaAlloc, dst, s_reg, *align_shift);
                 }
                 InstOp::LoadArenaField {
                     ptr,
@@ -526,7 +520,7 @@ pub fn emit_function(
                     let s_reg = max_stack;
                     max_stack = max_stack.saturating_add(1);
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.emit(Instruction::abc(Opcode::ArcAlloc, dst, s_reg, 0));
+                    ctx.abc(Opcode::ArcAlloc, dst, s_reg, 0);
                 }
                 InstOp::LoadField {
                     obj,
@@ -557,11 +551,11 @@ pub fn emit_function(
                         let d = arg_base + i as u8;
                         let s = reg(a);
                         if d != s {
-                            ctx.emit(Instruction::abc(Opcode::Mov, d, s, 0));
+                            ctx.abc(Opcode::Mov, d, s, 0);
                         }
                     }
                     let vm_idx = ctx.fn_vm_index[callee] as u8;
-                    ctx.emit(Instruction::abc(Opcode::Call, arg_base, vm_idx, dst));
+                    ctx.abc(Opcode::Call, arg_base, vm_idx, dst);
                     for &er in extra_rets {
                         ctx.emit(Instruction::abc(Opcode::CtxPop, reg(er), 0, 0));
                     }
@@ -730,7 +724,7 @@ pub fn emit_function(
                 };
 
                 if let Some((op, a, imm)) = imm_branch {
-                    let pc = ctx.emit(Instruction::abc(op, a, imm, 0));
+                    let pc = ctx.abc(op, a, imm, 0);
                     patches.push(PatchKind::JmpUnlessImm {
                         pc,
                         op,
@@ -739,7 +733,7 @@ pub fn emit_function(
                         target: *else_bb,
                     });
                 } else if let Some((op, a, b)) = fused {
-                    ctx.emit(Instruction::abc(op, a, b, 0));
+                    ctx.abc(op, a, b, 0);
                     let aux_pc = ctx.emit(Instruction::ad_signed(Opcode::Nop, 0, 0));
                     if has_else_moves {
                         else_trampoline_patch = Some((aux_pc, true, 0));
@@ -813,7 +807,7 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::CtxPush, reg(v), 0, 0));
                 }
                 let r = vals.first().copied().map(reg).unwrap_or(0);
-                ctx.emit(Instruction::abc(Opcode::Ret, r, 0, 0));
+                ctx.abc(Opcode::Ret, r, 0, 0);
             }
             Terminator::Unreachable => {}
         }
@@ -892,13 +886,13 @@ fn emit_block_arg_moves(
         if let Some(idx) = pending.iter().position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
         {
             let (d, s) = pending.swap_remove(idx);
-            ctx.emit(Instruction::abc(Opcode::Mov, d, s, 0));
+            ctx.abc(Opcode::Mov, d, s, 0);
         } else {
             // Cycle: break it with a scratch register.
             let scratch = *max_stack;
             *max_stack = max_stack.saturating_add(1);
             let (d, s) = pending[0];
-            ctx.emit(Instruction::abc(Opcode::Mov, scratch, s, 0));
+            ctx.abc(Opcode::Mov, scratch, s, 0);
             pending[0] = (d, scratch);
         }
     }
@@ -907,41 +901,41 @@ fn emit_block_arg_moves(
 fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max_stack: &mut u8) {
     match op {
         CmpOp::Eq => {
-            ctx.emit(Instruction::abc(Opcode::CmpEq, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpEq, dst, lhs, rhs);
         }
         CmpOp::Ne => {
             let z = *max_stack;
             *max_stack = max_stack.saturating_add(1);
-            ctx.emit(Instruction::abc(Opcode::CmpEq, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpEq, dst, lhs, rhs);
             ctx.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
-            ctx.emit(Instruction::abc(Opcode::CmpEq, dst, dst, z));
+            ctx.abc(Opcode::CmpEq, dst, dst, z);
         }
         CmpOp::LtI64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLtI64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLtI64, dst, lhs, rhs);
         }
         CmpOp::LeI64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLeI64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLeI64, dst, lhs, rhs);
         }
         CmpOp::GtI64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLtI64, dst, rhs, lhs));
+            ctx.abc(Opcode::CmpLtI64, dst, rhs, lhs);
         }
         CmpOp::GeI64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLeI64, dst, rhs, lhs));
+            ctx.abc(Opcode::CmpLeI64, dst, rhs, lhs);
         }
         CmpOp::LtU64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLtU64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLtU64, dst, lhs, rhs);
         }
         CmpOp::LeU64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLeU64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLeU64, dst, lhs, rhs);
         }
         CmpOp::EqF64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpEqF64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
         }
         CmpOp::LtF64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLtF64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLtF64, dst, lhs, rhs);
         }
         CmpOp::LeF64 => {
-            ctx.emit(Instruction::abc(Opcode::CmpLeF64, dst, lhs, rhs));
+            ctx.abc(Opcode::CmpLeF64, dst, lhs, rhs);
         }
     }
 }
