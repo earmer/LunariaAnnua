@@ -41,17 +41,18 @@ impl DomTree {
             idom[rpo[0].0 as usize] = rpo[0].0 as usize;
         }
 
-        let intersect = |mut b1: usize, mut b2: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
-            while b1 != b2 {
-                while rpo_idx[b1] > rpo_idx[b2] {
-                    b1 = idom[b1];
+        let intersect =
+            |mut b1: usize, mut b2: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
+                while b1 != b2 {
+                    while rpo_idx[b1] > rpo_idx[b2] {
+                        b1 = idom[b1];
+                    }
+                    while rpo_idx[b2] > rpo_idx[b1] {
+                        b2 = idom[b2];
+                    }
                 }
-                while rpo_idx[b2] > rpo_idx[b1] {
-                    b2 = idom[b2];
-                }
-            }
-            b1
-        };
+                b1
+            };
 
         let mut changed = true;
         while changed {
@@ -76,7 +77,10 @@ impl DomTree {
             }
         }
 
-        Self { rpo, idom }
+        Self {
+            rpo,
+            idom,
+        }
     }
 
     fn dominates(&self, a: BlockId, b: BlockId) -> bool {
@@ -123,12 +127,22 @@ fn find_natural_loops(func: &IrFunc, dom: &DomTree) -> Vec<NaturalLoop> {
             }
         };
         match &func.blocks[bb.0 as usize].term {
-            Terminator::Jump { target, .. } => check_edge(*target),
-            Terminator::Branch { then_bb, else_bb, .. } => {
+            Terminator::Jump {
+                target,
+                ..
+            } => check_edge(*target),
+            Terminator::Branch {
+                then_bb,
+                else_bb,
+                ..
+            } => {
                 check_edge(*then_bb);
                 check_edge(*else_bb);
             }
-            Terminator::Return { .. } | Terminator::Unreachable => {}
+            Terminator::Return {
+                ..
+            }
+            | Terminator::Unreachable => {}
         }
     }
 
@@ -172,12 +186,13 @@ pub fn pass_sroa(func: &mut IrFunc) {
         for iid in insts {
             let inst = func.insts[iid.0 as usize].clone();
             match inst.op {
-                InstOp::StructInit { ref fields, .. } => {
+                InstOp::StructInit {
+                    ref fields,
+                    ..
+                } => {
                     if let Some(res) = inst.result {
-                        let resolved: Vec<ValId> = fields
-                            .iter()
-                            .map(|&v| resolve_val(v, &replacements))
-                            .collect();
+                        let resolved: Vec<ValId> =
+                            fields.iter().map(|&v| resolve_val(v, &replacements)).collect();
                         struct_fields.insert(res, resolved);
                     }
                 }
@@ -197,7 +212,10 @@ pub fn pass_sroa(func: &mut IrFunc) {
                         }
                     }
                 }
-                InstOp::FieldGet { base, slot_off } => {
+                InstOp::FieldGet {
+                    base,
+                    slot_off,
+                } => {
                     let base = resolve_val(base, &replacements);
                     if let Some(fields) = struct_fields.get(&base)
                         && (slot_off as usize) < fields.len()
@@ -235,7 +253,10 @@ pub fn pass_sroa(func: &mut IrFunc) {
             });
         }
         match &b.term {
-            Terminator::Jump { args, .. } => {
+            Terminator::Jump {
+                args,
+                ..
+            } => {
                 for &a in args {
                     used[a.0 as usize] = true;
                 }
@@ -251,7 +272,9 @@ pub fn pass_sroa(func: &mut IrFunc) {
                     used[a.0 as usize] = true;
                 }
             }
-            Terminator::Return { vals } => {
+            Terminator::Return {
+                vals,
+            } => {
                 for &v in vals {
                     used[v.0 as usize] = true;
                 }
@@ -330,15 +353,27 @@ pub fn pass_array_licm(func: &mut IrFunc) {
             let insts = func.blocks[bb.0 as usize].insts.clone();
             for iid in insts {
                 match &func.insts[iid.0 as usize].op {
-                    InstOp::ArrayPush { .. } | InstOp::Call { .. } => {
+                    InstOp::ArrayPush {
+                        ..
+                    }
+                    | InstOp::Call {
+                        ..
+                    } => {
                         has_reallocating_op = true;
                     }
-                    InstOp::ArrGet1 { arr, .. }
-                    | InstOp::ArrSet1 { arr, .. }
-                    | InstOp::ElemAddr { arr, .. } => {
-                        if seen_cand.insert(*arr) {
-                            candidate_arrays.push(*arr);
-                        }
+                    InstOp::ArrGet1 {
+                        arr,
+                        ..
+                    }
+                    | InstOp::ArrSet1 {
+                        arr,
+                        ..
+                    }
+                    | InstOp::ElemAddr {
+                        arr,
+                        ..
+                    } if seen_cand.insert(*arr) => {
+                        candidate_arrays.push(*arr);
                     }
                     _ => {}
                 }
@@ -366,7 +401,10 @@ pub fn pass_array_licm(func: &mut IrFunc) {
             let (hdr_iid, Some(data_ptr)) = func.push_inst(
                 preheader,
                 Some(IrType::Ptr),
-                InstOp::ArrHdr { arr, len_val },
+                InstOp::ArrHdr {
+                    arr,
+                    len_val,
+                },
             ) else {
                 continue;
             };
@@ -385,26 +423,46 @@ pub fn pass_array_licm(func: &mut IrFunc) {
             for iid in old_insts {
                 let op = func.insts[iid.0 as usize].op.clone();
                 match op {
-                    InstOp::ArrGet1 { arr, idx } if hoisted.contains_key(&arr) => {
+                    InstOp::ArrGet1 {
+                        arr,
+                        idx,
+                    } if hoisted.contains_key(&arr) => {
                         let (data_ptr, len) = hoisted[&arr];
                         let bc = InstId(func.insts.len() as u32);
                         func.insts.push(super::Inst {
                             result: None,
-                            op: InstOp::BoundsCheck { idx, len },
+                            op: InstOp::BoundsCheck {
+                                idx,
+                                len,
+                            },
                         });
                         new_insts.push(bc);
-                        func.insts[iid.0 as usize].op = InstOp::ArrGet1Raw { data_ptr, idx };
+                        func.insts[iid.0 as usize].op = InstOp::ArrGet1Raw {
+                            data_ptr,
+                            idx,
+                        };
                         new_insts.push(iid);
                     }
-                    InstOp::ArrSet1 { arr, idx, val } if hoisted.contains_key(&arr) => {
+                    InstOp::ArrSet1 {
+                        arr,
+                        idx,
+                        val,
+                    } if hoisted.contains_key(&arr) => {
                         let (data_ptr, len) = hoisted[&arr];
                         let bc = InstId(func.insts.len() as u32);
                         func.insts.push(super::Inst {
                             result: None,
-                            op: InstOp::BoundsCheck { idx, len },
+                            op: InstOp::BoundsCheck {
+                                idx,
+                                len,
+                            },
                         });
                         new_insts.push(bc);
-                        func.insts[iid.0 as usize].op = InstOp::ArrSet1Raw { data_ptr, idx, val };
+                        func.insts[iid.0 as usize].op = InstOp::ArrSet1Raw {
+                            data_ptr,
+                            idx,
+                            val,
+                        };
                         new_insts.push(iid);
                     }
                     InstOp::ElemAddr {
@@ -416,7 +474,10 @@ pub fn pass_array_licm(func: &mut IrFunc) {
                         let bc = InstId(func.insts.len() as u32);
                         func.insts.push(super::Inst {
                             result: None,
-                            op: InstOp::BoundsCheck { idx, len },
+                            op: InstOp::BoundsCheck {
+                                idx,
+                                len,
+                            },
                         });
                         new_insts.push(bc);
                         func.insts[iid.0 as usize].op = InstOp::ElemAddrRaw {
@@ -459,11 +520,15 @@ pub fn pass_bce(func: &mut IrFunc) {
         for &bb in &lp.body {
             let insts = func.blocks[bb.0 as usize].insts.clone();
             for iid in insts {
-                let InstOp::BoundsCheck { idx, len } = func.insts[iid.0 as usize].op else {
+                let InstOp::BoundsCheck {
+                    idx,
+                    len,
+                } = func.insts[iid.0 as usize].op
+                else {
                     continue;
                 };
                 let len_dominates_pre = val_def_block[len.0 as usize]
-                    .map_or(true, |def_bb| dom.dominates(def_bb, preheader));
+                    .is_none_or(|def_bb| dom.dominates(def_bb, preheader));
                 if !len_dominates_pre {
                     continue;
                 }
@@ -474,7 +539,14 @@ pub fn pass_bce(func: &mut IrFunc) {
                         else {
                             continue;
                         };
-                        func.push_inst(preheader, None, InstOp::BoundsCheck { idx: k_val, len });
+                        func.push_inst(
+                            preheader,
+                            None,
+                            InstOp::BoundsCheck {
+                                idx: k_val,
+                                len,
+                            },
+                        );
                     }
                     func.insts[iid.0 as usize].op = InstOp::Nop;
                 }
@@ -502,7 +574,11 @@ pub fn pass_bce(func: &mut IrFunc) {
             }
         }
         for &iid in &func.blocks[b].insts {
-            if let InstOp::BoundsCheck { idx, len } = func.insts[iid.0 as usize].op {
+            if let InstOp::BoundsCheck {
+                idx,
+                len,
+            } = func.insts[iid.0 as usize].op
+            {
                 if !known.insert((idx, len)) {
                     func.insts[iid.0 as usize].op = InstOp::Nop;
                 } else {
@@ -550,7 +626,11 @@ fn compute_val_def_blocks(func: &IrFunc) -> Vec<Option<BlockId>> {
             if let Some(res) = func.insts[iid.0 as usize].result {
                 def_block[res.0 as usize] = Some(bb);
             }
-            if let InstOp::ArrHdr { len_val, .. } = func.insts[iid.0 as usize].op {
+            if let InstOp::ArrHdr {
+                len_val,
+                ..
+            } = func.insts[iid.0 as usize].op
+            {
                 def_block[len_val.0 as usize] = Some(bb);
             }
         }
@@ -567,14 +647,25 @@ fn loop_executes_at_least_once(func: &IrFunc, lp: &NaturalLoop, preheader: Block
         return true;
     }
     // Pre-tested loop: check `Cmp(LtI64|LeI64, param0, ConstI64(limit))` where `preheader` passes `ConstI64(init)`.
-    if let Terminator::Branch { cond, .. } = hdr.term
+    if let Terminator::Branch {
+        cond,
+        ..
+    } = hdr.term
         && let def = func.val_defs[cond.0 as usize]
         && def != DEF_PARAM
-        && let InstOp::Cmp { op, lhs, rhs } = func.insts[def.0 as usize].op
+        && let InstOp::Cmp {
+            op,
+            lhs,
+            rhs,
+        } = func.insts[def.0 as usize].op
         && let Some(param_idx) = hdr.params.iter().position(|&p| p == lhs)
-        && let Terminator::Jump { ref args, .. } = func.blocks[preheader.0 as usize].term
+        && let Terminator::Jump {
+            ref args,
+            ..
+        } = func.blocks[preheader.0 as usize].term
         && let Some(&init_val) = args.get(param_idx)
-        && let (Some(init_k), Some(limit_k)) = (const_i64_of(func, init_val), const_i64_of(func, rhs))
+        && let (Some(init_k), Some(limit_k)) =
+            (const_i64_of(func, init_val), const_i64_of(func, rhs))
     {
         return match op {
             super::CmpOp::LtI64 => init_k < limit_k,
@@ -628,7 +719,10 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
             let inst = func.insts[iid.0 as usize].clone();
             // Emit Retain when storing an ARC handle into a container/field.
             match &inst.op {
-                InstOp::ArrayPush { vals, .. } => {
+                InstOp::ArrayPush {
+                    vals,
+                    ..
+                } => {
                     for &v in vals {
                         if func.val_types[v.0 as usize].is_arc() {
                             let r = InstId(func.insts.len() as u32);
@@ -640,18 +734,28 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                         }
                     }
                 }
-                InstOp::ArrSet1 { val, .. }
-                | InstOp::ArrSet1Raw { val, .. }
-                | InstOp::StoreField { val, .. }
-                | InstOp::StoreOff { val, .. } => {
-                    if func.val_types[val.0 as usize].is_arc() {
-                        let r = InstId(func.insts.len() as u32);
-                        func.insts.push(super::Inst {
-                            result: None,
-                            op: InstOp::Retain(*val),
-                        });
-                        new_insts.push(r);
-                    }
+                InstOp::ArrSet1 {
+                    val,
+                    ..
+                }
+                | InstOp::ArrSet1Raw {
+                    val,
+                    ..
+                }
+                | InstOp::StoreField {
+                    val,
+                    ..
+                }
+                | InstOp::StoreOff {
+                    val,
+                    ..
+                } if func.val_types[val.0 as usize].is_arc() => {
+                    let r = InstId(func.insts.len() as u32);
+                    func.insts.push(super::Inst {
+                        result: None,
+                        op: InstOp::Retain(*val),
+                    });
+                    new_insts.push(r);
                 }
                 _ => {}
             }
@@ -679,7 +783,10 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
     // 2. Insert Retain (for returned borrowed params) and Release (for non-returned owned vals
     //    whose defining block dominates this Return block).
     for b in 0..num_blocks {
-        let Terminator::Return { ref vals } = func.blocks[b].term else {
+        let Terminator::Return {
+            ref vals,
+        } = func.blocks[b].term
+        else {
             continue;
         };
         let returned: HashSet<ValId> = vals.iter().copied().collect();
@@ -708,27 +815,61 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
             InstOp::ConstI64(_)
             | InstOp::ConstF64(_)
             | InstOp::ConstBool(_)
-            | InstOp::ArrayNew { .. }
-            | InstOp::MapNew { .. }
-            | InstOp::LoadStr { .. }
+            | InstOp::ArrayNew {
+                ..
+            }
+            | InstOp::MapNew {
+                ..
+            }
+            | InstOp::LoadStr {
+                ..
+            }
             | InstOp::CtxPop
-            | InstOp::ArenaAlloc { .. }
-            | InstOp::ArcAlloc { .. }
+            | InstOp::ArenaAlloc {
+                ..
+            }
+            | InstOp::ArcAlloc {
+                ..
+            }
             | InstOp::Nop => {}
             InstOp::Copy(v)
-            | InstOp::AddI64Imm { lhs: v, .. }
-            | InstOp::Neg { val: v, .. }
+            | InstOp::AddI64Imm {
+                lhs: v,
+                ..
+            }
+            | InstOp::Neg {
+                val: v,
+                ..
+            }
             | InstOp::BitNot(v)
             | InstOp::Not(v)
-            | InstOp::FieldGet { base: v, .. }
-            | InstOp::ArrHdr { arr: v, .. }
-            | InstOp::LoadOff { ptr: v, .. }
-            | InstOp::LoadArenaField { ptr: v, .. }
-            | InstOp::LoadField { obj: v, .. }
+            | InstOp::FieldGet {
+                base: v,
+                ..
+            }
+            | InstOp::ArrHdr {
+                arr: v,
+                ..
+            }
+            | InstOp::LoadOff {
+                ptr: v,
+                ..
+            }
+            | InstOp::LoadArenaField {
+                ptr: v,
+                ..
+            }
+            | InstOp::LoadField {
+                obj: v,
+                ..
+            }
             | InstOp::CtxPush(v)
             | InstOp::Retain(v)
             | InstOp::Release(v) => r(v),
-            InstOp::ArrayLen { arr, slice_meta } => {
+            InstOp::ArrayLen {
+                arr,
+                slice_meta,
+            } => {
                 r(arr);
                 if let Some(m) = slice_meta {
                     r(m);
@@ -780,64 +921,141 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
                     r(h);
                 }
             }
-            InstOp::MapInsert { map, key, val } => {
+            InstOp::MapInsert {
+                map,
+                key,
+                val,
+            } => {
                 r(map);
                 r(key);
                 r(val);
             }
-            InstOp::MapGet { map, key, .. } => {
+            InstOp::MapGet {
+                map,
+                key,
+                ..
+            } => {
                 r(map);
                 r(key);
             }
-            InstOp::MapFind { map, key_vals, .. } => {
+            InstOp::MapFind {
+                map,
+                key_vals,
+                ..
+            } => {
                 r(map);
                 for v in key_vals {
                     r(v);
                 }
             }
-            InstOp::CmpEqStr { lhs, rhs } => {
+            InstOp::CmpEqStr {
+                lhs,
+                rhs,
+            } => {
                 r(&mut lhs[0]);
                 r(&mut lhs[1]);
                 r(&mut rhs[0]);
                 r(&mut rhs[1]);
             }
-            InstOp::BinOp { lhs, rhs, .. }
-            | InstOp::Cmp { lhs, rhs, .. }
-            | InstOp::BoundsCheck { idx: lhs, len: rhs }
-            | InstOp::ArrGet1 { arr: lhs, idx: rhs }
-            | InstOp::ArrGet1Raw { data_ptr: lhs, idx: rhs }
-            | InstOp::ElemAddr { arr: lhs, idx: rhs, .. }
-            | InstOp::ElemAddrRaw { data_ptr: lhs, idx: rhs, .. }
-            | InstOp::StoreOff { ptr: lhs, val: rhs, .. }
-            | InstOp::CopySlots { dst_ptr: lhs, src_ptr: rhs, .. }
-            | InstOp::StoreArenaField { ptr: lhs, val: rhs, .. }
-            | InstOp::StoreField { obj: lhs, val: rhs, .. }
-            | InstOp::FieldSet { base: lhs, val: rhs, .. } => {
+            InstOp::BinOp {
+                lhs,
+                rhs,
+                ..
+            }
+            | InstOp::Cmp {
+                lhs,
+                rhs,
+                ..
+            }
+            | InstOp::BoundsCheck {
+                idx: lhs,
+                len: rhs,
+            }
+            | InstOp::ArrGet1 {
+                arr: lhs,
+                idx: rhs,
+            }
+            | InstOp::ArrGet1Raw {
+                data_ptr: lhs,
+                idx: rhs,
+            }
+            | InstOp::ElemAddr {
+                arr: lhs,
+                idx: rhs,
+                ..
+            }
+            | InstOp::ElemAddrRaw {
+                data_ptr: lhs,
+                idx: rhs,
+                ..
+            }
+            | InstOp::StoreOff {
+                ptr: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::CopySlots {
+                dst_ptr: lhs,
+                src_ptr: rhs,
+                ..
+            }
+            | InstOp::StoreArenaField {
+                ptr: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::StoreField {
+                obj: lhs,
+                val: rhs,
+                ..
+            }
+            | InstOp::FieldSet {
+                base: lhs,
+                val: rhs,
+                ..
+            } => {
                 r(lhs);
                 r(rhs);
             }
-            InstOp::ArrSet1 { arr, idx, val } => {
+            InstOp::ArrSet1 {
+                arr,
+                idx,
+                val,
+            } => {
                 r(arr);
                 r(idx);
                 r(val);
             }
-            InstOp::ArrSet1Raw { data_ptr, idx, val } => {
+            InstOp::ArrSet1Raw {
+                data_ptr,
+                idx,
+                val,
+            } => {
                 r(data_ptr);
                 r(idx);
                 r(val);
             }
-            InstOp::StructInit { fields, .. } => {
+            InstOp::StructInit {
+                fields,
+                ..
+            } => {
                 for v in fields {
                     r(v);
                 }
             }
-            InstOp::ArrayPush { arr, vals } => {
+            InstOp::ArrayPush {
+                arr,
+                vals,
+            } => {
                 r(arr);
                 for v in vals {
                     r(v);
                 }
             }
-            InstOp::Call { args, .. } => {
+            InstOp::Call {
+                args,
+                ..
+            } => {
                 for v in args {
                     r(v);
                 }
@@ -846,7 +1064,10 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
     }
     for b in &mut func.blocks {
         match &mut b.term {
-            Terminator::Jump { args, .. } => {
+            Terminator::Jump {
+                args,
+                ..
+            } => {
                 for v in args {
                     r(v);
                 }
@@ -865,7 +1086,9 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
                     r(v);
                 }
             }
-            Terminator::Return { vals } => {
+            Terminator::Return {
+                vals,
+            } => {
                 for v in vals {
                     r(v);
                 }
@@ -888,21 +1111,44 @@ mod tests {
         let bb = f.new_block();
         let x = f.push_inst(bb, Some(IrType::I64), InstOp::ConstI64(3)).1.unwrap();
         let y = f.push_inst(bb, Some(IrType::I64), InstOp::ConstI64(4)).1.unwrap();
-        let def = TypeDefId { module: ModuleId(0), index: 0 };
+        let def = TypeDefId {
+            module: ModuleId(0),
+            index: 0,
+        };
         let s = f
             .push_inst(
                 bb,
-                Some(IrType::Struct { def, slots: 2 }),
-                InstOp::StructInit { def, fields: vec![x, y] },
+                Some(IrType::Struct {
+                    def,
+                    slots: 2,
+                }),
+                InstOp::StructInit {
+                    def,
+                    fields: vec![x, y],
+                },
             )
             .1
             .unwrap();
         let fx = f
-            .push_inst(bb, Some(IrType::I64), InstOp::FieldGet { base: s, slot_off: 0 })
+            .push_inst(
+                bb,
+                Some(IrType::I64),
+                InstOp::FieldGet {
+                    base: s,
+                    slot_off: 0,
+                },
+            )
             .1
             .unwrap();
         let fy = f
-            .push_inst(bb, Some(IrType::I64), InstOp::FieldGet { base: s, slot_off: 1 })
+            .push_inst(
+                bb,
+                Some(IrType::I64),
+                InstOp::FieldGet {
+                    base: s,
+                    slot_off: 1,
+                },
+            )
             .1
             .unwrap();
         let sum = f
@@ -919,11 +1165,18 @@ mod tests {
             )
             .1
             .unwrap();
-        f.set_term(bb, Terminator::Return { vals: vec![sum] });
+        f.set_term(
+            bb,
+            Terminator::Return {
+                vals: vec![sum],
+            },
+        );
 
         pass_sroa(&mut f);
         assert!(
-            !f.insts.iter().any(|i| matches!(i.op, InstOp::StructInit { .. } | InstOp::FieldGet { .. })),
+            !f.insts
+                .iter()
+                .any(|i| matches!(i.op, InstOp::StructInit { .. } | InstOp::FieldGet { .. })),
             "SROA should eliminate StructInit and FieldGet"
         );
     }
@@ -940,7 +1193,13 @@ mod tests {
 
         let zero = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
         let mask = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(1023)).1.unwrap();
-        f.set_term(pre, Terminator::Jump { target: hdr, args: vec![zero] });
+        f.set_term(
+            pre,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![zero],
+            },
+        );
 
         let iv = f.add_block_param(hdr, IrType::I64);
         let idx = f
@@ -957,14 +1216,46 @@ mod tests {
             )
             .1
             .unwrap();
-        let v = f.push_inst(hdr, Some(IrType::I64), InstOp::ArrGet1 { arr, idx }).1.unwrap();
-        f.push_inst(hdr, None, InstOp::ArrSet1 { arr, idx, val: v });
-        let next = f.push_inst(hdr, Some(IrType::I64), InstOp::AddI64Imm { lhs: iv, imm: 1 }).1.unwrap();
+        let v = f
+            .push_inst(
+                hdr,
+                Some(IrType::I64),
+                InstOp::ArrGet1 {
+                    arr,
+                    idx,
+                },
+            )
+            .1
+            .unwrap();
+        f.push_inst(
+            hdr,
+            None,
+            InstOp::ArrSet1 {
+                arr,
+                idx,
+                val: v,
+            },
+        );
+        let next = f
+            .push_inst(
+                hdr,
+                Some(IrType::I64),
+                InstOp::AddI64Imm {
+                    lhs: iv,
+                    imm: 1,
+                },
+            )
+            .1
+            .unwrap();
         let cond = f
             .push_inst(
                 hdr,
                 Some(IrType::Bool),
-                InstOp::Cmp { op: CmpOp::LtI64, lhs: next, rhs: mask },
+                InstOp::Cmp {
+                    op: CmpOp::LtI64,
+                    lhs: next,
+                    rhs: mask,
+                },
             )
             .1
             .unwrap();
@@ -978,31 +1269,39 @@ mod tests {
                 else_args: vec![],
             },
         );
-        f.set_term(exit, Terminator::Return { vals: vec![v] });
+        f.set_term(
+            exit,
+            Terminator::Return {
+                vals: vec![v],
+            },
+        );
 
         optimize(&mut f);
 
         // Preheader must contain ArrHdr and a hoisted BoundsCheck.
-        assert!(f.blocks[pre.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrHdr { .. })));
-        assert!(f.blocks[pre.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. })));
+        assert!(
+            f.blocks[pre.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrHdr { .. }))
+        );
+        assert!(
+            f.blocks[pre.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. }))
+        );
         // Loop body must have 0 BoundsCheck and 0 Retain/Release, using ArrGet1Raw/ArrSet1Raw.
-        assert!(!f.blocks[hdr.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(
-                f.insts[id.0 as usize].op,
-                InstOp::BoundsCheck { .. } | InstOp::Retain(_) | InstOp::Release(_)
-            )));
-        assert!(f.blocks[hdr.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrGet1Raw { .. })));
+        assert!(!f.blocks[hdr.0 as usize].insts.iter().any(|&id| matches!(
+            f.insts[id.0 as usize].op,
+            InstOp::BoundsCheck { .. } | InstOp::Retain(_) | InstOp::Release(_)
+        )));
+        assert!(
+            f.blocks[hdr.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrGet1Raw { .. }))
+        );
     }
 
     #[test]
@@ -1018,14 +1317,55 @@ mod tests {
         let exit = f.new_block();
         let zero = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
         let ten = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(10)).1.unwrap();
-        f.set_term(pre, Terminator::Jump { target: hdr, args: vec![zero] });
+        f.set_term(
+            pre,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![zero],
+            },
+        );
 
         let iv = f.add_block_param(hdr, IrType::I64);
-        f.push_inst(hdr, None, InstOp::ArrayPush { arr: b, vals: vec![iv] });
-        let v = f.push_inst(hdr, Some(IrType::I64), InstOp::ArrGet1 { arr: a, idx: iv }).1.unwrap();
-        let next = f.push_inst(hdr, Some(IrType::I64), InstOp::AddI64Imm { lhs: iv, imm: 1 }).1.unwrap();
+        f.push_inst(
+            hdr,
+            None,
+            InstOp::ArrayPush {
+                arr: b,
+                vals: vec![iv],
+            },
+        );
+        let v = f
+            .push_inst(
+                hdr,
+                Some(IrType::I64),
+                InstOp::ArrGet1 {
+                    arr: a,
+                    idx: iv,
+                },
+            )
+            .1
+            .unwrap();
+        let next = f
+            .push_inst(
+                hdr,
+                Some(IrType::I64),
+                InstOp::AddI64Imm {
+                    lhs: iv,
+                    imm: 1,
+                },
+            )
+            .1
+            .unwrap();
         let cond = f
-            .push_inst(hdr, Some(IrType::Bool), InstOp::Cmp { op: CmpOp::LtI64, lhs: next, rhs: ten })
+            .push_inst(
+                hdr,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::LtI64,
+                    lhs: next,
+                    rhs: ten,
+                },
+            )
             .1
             .unwrap();
         f.set_term(
@@ -1038,7 +1378,12 @@ mod tests {
                 else_args: vec![],
             },
         );
-        f.set_term(exit, Terminator::Return { vals: vec![v] });
+        f.set_term(
+            exit,
+            Terminator::Return {
+                vals: vec![v],
+            },
+        );
 
         optimize(&mut f);
         assert!(
@@ -1074,28 +1419,57 @@ mod tests {
         );
         // Only then_bb allocates `inner` and stores it into `outer`.
         let inner = f
-            .push_inst(then_bb, Some(IrType::ArcHandle), InstOp::ArrayNew { elem_slots: 1 })
+            .push_inst(
+                then_bb,
+                Some(IrType::ArcHandle),
+                InstOp::ArrayNew {
+                    elem_slots: 1,
+                },
+            )
             .1
             .unwrap();
-        f.push_inst(then_bb, None, InstOp::ArrayPush { arr: outer, vals: vec![inner] });
-        f.set_term(then_bb, Terminator::Return { vals: vec![zero] });
-        f.set_term(else_bb, Terminator::Return { vals: vec![zero] });
+        f.push_inst(
+            then_bb,
+            None,
+            InstOp::ArrayPush {
+                arr: outer,
+                vals: vec![inner],
+            },
+        );
+        f.set_term(
+            then_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+        f.set_term(
+            else_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
 
         optimize(&mut f);
         // then_bb must Retain(inner) before ArrayPush AND Release(inner) before Return.
-        assert!(f.blocks[then_bb.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Retain(v) if v == inner)));
-        assert!(f.blocks[then_bb.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == inner)));
+        assert!(
+            f.blocks[then_bb.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Retain(v) if v == inner))
+        );
+        assert!(
+            f.blocks[then_bb.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == inner))
+        );
         // else_bb must NOT Release(inner) because then_bb does not dominate else_bb!
-        assert!(!f.blocks[else_bb.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(_))));
+        assert!(
+            !f.blocks[else_bb.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(_)))
+        );
     }
 
     #[test]
@@ -1113,11 +1487,25 @@ mod tests {
 
         let zero = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
         let mask = f.push_inst(pre, Some(IrType::I64), InstOp::ConstI64(1023)).1.unwrap();
-        f.set_term(pre, Terminator::Jump { target: hdr, args: vec![zero] });
+        f.set_term(
+            pre,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![zero],
+            },
+        );
 
         let iv = f.add_block_param(hdr, IrType::I64);
         let cond = f
-            .push_inst(hdr, Some(IrType::Bool), InstOp::Cmp { op: CmpOp::LtI64, lhs: iv, rhs: n })
+            .push_inst(
+                hdr,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::LtI64,
+                    lhs: iv,
+                    rhs: n,
+                },
+            )
             .1
             .unwrap();
         f.set_term(
@@ -1144,16 +1532,49 @@ mod tests {
             )
             .1
             .unwrap();
-        let _v = f.push_inst(body, Some(IrType::I64), InstOp::ArrGet1 { arr, idx }).1.unwrap();
-        let next = f.push_inst(body, Some(IrType::I64), InstOp::AddI64Imm { lhs: iv, imm: 1 }).1.unwrap();
-        f.set_term(body, Terminator::Jump { target: hdr, args: vec![next] });
-        f.set_term(exit, Terminator::Return { vals: vec![zero] });
+        let _v = f
+            .push_inst(
+                body,
+                Some(IrType::I64),
+                InstOp::ArrGet1 {
+                    arr,
+                    idx,
+                },
+            )
+            .1
+            .unwrap();
+        let next = f
+            .push_inst(
+                body,
+                Some(IrType::I64),
+                InstOp::AddI64Imm {
+                    lhs: iv,
+                    imm: 1,
+                },
+            )
+            .1
+            .unwrap();
+        f.set_term(
+            body,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![next],
+            },
+        );
+        f.set_term(
+            exit,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
 
         optimize(&mut f);
         // Must NOT hoist BoundsCheck(1023, len) into preheader because n could be 0!
-        assert!(!f.blocks[pre.0 as usize]
-            .insts
-            .iter()
-            .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. })));
+        assert!(
+            !f.blocks[pre.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. }))
+        );
     }
 }

@@ -354,7 +354,11 @@ impl ArcHeap {
             return Err(());
         }
         if a.len == a.cap {
-            let new_cap = if a.cap == 0 { 8 } else { a.cap.saturating_mul(2) };
+            let new_cap = if a.cap == 0 {
+                8
+            } else {
+                a.cap.saturating_mul(2)
+            };
             let w = a.elem_width as usize;
             let new_slots = (new_cap as usize).checked_mul(w).ok_or(())?;
             let new_layout = Layout::array::<u64>(new_slots).map_err(|_| ())?;
@@ -386,7 +390,11 @@ impl ArcHeap {
 
     /// Allocates an empty O(1) open-addressing `ArcMap`.
     pub fn alloc_map(&mut self, key_kind: u8, val_width: u8) -> *mut ArcHeader {
-        let key_width = if key_kind == 0 { 1 } else { 2 };
+        let key_width = if key_kind == 0 {
+            1
+        } else {
+            2
+        };
         let entry_stride = key_width + val_width;
         let layout = Layout::new::<ArcMap>();
         let raw = unsafe { alloc(layout) };
@@ -435,9 +443,17 @@ impl ArcHeap {
     ) -> Result<(), ()> {
         let m = unsafe { &mut *map };
         // Grow at 7/8 load factor.
-        let cap = if m.ctrl.is_null() { 0 } else { m.cap_mask + 1 };
+        let cap = if m.ctrl.is_null() {
+            0
+        } else {
+            m.cap_mask + 1
+        };
         if cap == 0 || (m.len + m.tombstones + 1) * 8 >= cap * 7 {
-            let new_cap = if cap == 0 { 16 } else { cap * 2 };
+            let new_cap = if cap == 0 {
+                16
+            } else {
+                cap * 2
+            };
             unsafe { self.map_rehash_u64(m, new_cap)? };
         }
         let h = hash_u64(key);
@@ -604,8 +620,11 @@ impl ArcHeap {
                     let _ = self.weak_slots.remove(key);
                 }
                 if ((*cur).flags & ARC_FLAG_HAS_RC_FIELDS) != 0 {
-                    let mask =
-                        self.drop_masks.get(usize::from((*cur).drop_desc_idx)).copied().unwrap_or(0);
+                    let mask = self
+                        .drop_masks
+                        .get(usize::from((*cur).drop_desc_idx))
+                        .copied()
+                        .unwrap_or(0);
                     if mask != 0 {
                         self.release_children(cur, mask);
                     }
@@ -736,7 +755,10 @@ unsafe fn free_arc_object(ptr: *mut ArcHeader) {
                     let cap = ((*map).cap_mask + 1) as usize;
                     let stride = (*map).entry_stride as usize;
                     dealloc((*map).ctrl, Layout::array::<u8>(cap).unwrap());
-                    dealloc((*map).entries.cast::<u8>(), Layout::array::<u64>(cap * stride).unwrap());
+                    dealloc(
+                        (*map).entries.cast::<u8>(),
+                        Layout::array::<u64>(cap * stride).unwrap(),
+                    );
                 }
                 dealloc(ptr.cast::<u8>(), Layout::new::<ArcMap>());
             }

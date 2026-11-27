@@ -97,7 +97,13 @@ fn alloc_slab(capacity: usize, zeroed: bool) -> *mut ArenaSlab {
         let layout =
             Layout::from_size_align(capacity, CHUNK_ALIGNMENT).expect("invalid arena capacity");
         // SAFETY: `capacity > 0` and `CHUNK_ALIGNMENT` is a power of two.
-        let raw = unsafe { if zeroed { alloc_zeroed(layout) } else { alloc(layout) } };
+        let raw = unsafe {
+            if zeroed {
+                alloc_zeroed(layout)
+            } else {
+                alloc(layout)
+            }
+        };
         let start = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout)).as_ptr();
         // SAFETY: `start` points to an allocation of `capacity` bytes.
         (start, unsafe { start.add(capacity) })
@@ -136,9 +142,8 @@ impl FrameArena {
     fn new_inner(initial_cap: usize, max_total_bytes: usize, zeroed: bool) -> Self {
         let slab = alloc_slab(initial_cap, zeroed);
         // SAFETY: `slab` was just allocated.
-        let (start, end) = unsafe {
-            (NonNull::new_unchecked((*slab).start), NonNull::new_unchecked((*slab).end))
-        };
+        let (start, end) =
+            unsafe { (NonNull::new_unchecked((*slab).start), NonNull::new_unchecked((*slab).end)) };
         Self {
             ptr: Cell::new(end),
             start: Cell::new(start),
@@ -300,9 +305,8 @@ impl FrameArena {
         }
         assert!(!scan.is_null(), "checkpoint from another FrameArena");
         // SAFETY: `scan == cp.slab` is a valid slab.
-        let (start, end) = unsafe {
-            (NonNull::new_unchecked((*scan).start), NonNull::new_unchecked((*scan).end))
-        };
+        let (start, end) =
+            unsafe { (NonNull::new_unchecked((*scan).start), NonNull::new_unchecked((*scan).end)) };
         assert_eq!(cp.owner, start, "checkpoint from another FrameArena");
         assert!(cp.ptr >= start && cp.ptr <= end, "checkpoint outside FrameArena");
 

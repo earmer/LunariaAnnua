@@ -59,10 +59,26 @@ impl<'a> EmitContext<'a> {
 }
 
 enum PatchKind {
-    JmpE { pc: usize, target: BlockId },
-    JmpIfNotAd { pc: usize, cond: u8, target: BlockId },
-    JmpUnlessAux { aux_pc: usize, target: BlockId },
-    JmpUnlessImm { pc: usize, op: Opcode, a: u8, imm: u8, target: BlockId },
+    JmpE {
+        pc: usize,
+        target: BlockId,
+    },
+    JmpIfNotAd {
+        pc: usize,
+        cond: u8,
+        target: BlockId,
+    },
+    JmpUnlessAux {
+        aux_pc: usize,
+        target: BlockId,
+    },
+    JmpUnlessImm {
+        pc: usize,
+        op: Opcode,
+        a: u8,
+        imm: u8,
+        target: BlockId,
+    },
 }
 
 /// Emits 32-bit bytecode for `func` using `ra`, returning `max_stack_size`.
@@ -82,21 +98,28 @@ pub fn emit_function(
         let block = &func.blocks[bb.0 as usize];
 
         // Track if the last instruction was a Cmp that can fuse into Branch.
-        let fused_cmp: Option<(ValId, CmpOp, ValId, ValId)> =
-            if let Terminator::Branch { cond, .. } = block.term {
-                block.insts.last().and_then(|&last_iid| {
-                    let inst = &func.insts[last_iid.0 as usize];
-                    if inst.result == Some(cond)
-                        && let InstOp::Cmp { op, lhs, rhs } = inst.op
-                    {
-                        Some((cond, op, lhs, rhs))
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
+        let fused_cmp: Option<(ValId, CmpOp, ValId, ValId)> = if let Terminator::Branch {
+            cond,
+            ..
+        } = block.term
+        {
+            block.insts.last().and_then(|&last_iid| {
+                let inst = &func.insts[last_iid.0 as usize];
+                if inst.result == Some(cond)
+                    && let InstOp::Cmp {
+                        op,
+                        lhs,
+                        rhs,
+                    } = inst.op
+                {
+                    Some((cond, op, lhs, rhs))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         let emit_len = if fused_cmp.is_some() {
             block.insts.len().saturating_sub(1)
@@ -123,7 +146,10 @@ pub fn emit_function(
                         ctx.emit(Instruction::abc(Opcode::Mov, dst, s, 0));
                     }
                 }
-                InstOp::AddI64Imm { lhs, imm } => {
+                InstOp::AddI64Imm {
+                    lhs,
+                    imm,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::AddI64Imm, dst, reg(*lhs), *imm as u8));
                 }
                 InstOp::BinOp {
@@ -136,7 +162,10 @@ pub fn emit_function(
                     let opc = bin_opcode(*op, *is_float, *is_unsigned)?;
                     ctx.emit(Instruction::abc(opc, dst, reg(*lhs), reg(*rhs)));
                 }
-                InstOp::Neg { val, is_float } => {
+                InstOp::Neg {
+                    val,
+                    is_float,
+                } => {
                     let tmp = max_stack;
                     max_stack = max_stack.saturating_add(1);
                     if *is_float {
@@ -159,13 +188,22 @@ pub fn emit_function(
                     ctx.emit(Instruction::ad_signed(Opcode::LoadImm, tmp, 0));
                     ctx.emit(Instruction::abc(Opcode::CmpEq, dst, reg(*v), tmp));
                 }
-                InstOp::Cmp { op, lhs, rhs } => {
+                InstOp::Cmp {
+                    op,
+                    lhs,
+                    rhs,
+                } => {
                     emit_cmp(ctx, dst, *op, reg(*lhs), reg(*rhs), &mut max_stack);
                 }
-                InstOp::ArrayNew { elem_slots } => {
+                InstOp::ArrayNew {
+                    elem_slots,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ArrayNew, dst, *elem_slots, 0));
                 }
-                InstOp::ArrayLen { arr, slice_meta } => {
+                InstOp::ArrayLen {
+                    arr,
+                    slice_meta,
+                } => {
                     if let Some(meta) = slice_meta {
                         let tmp = ra.max_stack_size;
                         max_stack = max_stack.max(tmp.saturating_add(2));
@@ -193,7 +231,12 @@ pub fn emit_function(
                     } else {
                         reg(*arr)
                     };
-                    let out_base = tmp_base + if slice_meta.is_some() { 2 } else { 0 };
+                    let out_base = tmp_base
+                        + if slice_meta.is_some() {
+                            2
+                        } else {
+                            0
+                        };
                     max_stack = max_stack.max(out_base.saturating_add(width));
                     ctx.emit(Instruction::abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx)));
                     ctx.emit(Instruction::abc(
@@ -224,7 +267,12 @@ pub fn emit_function(
                     } else {
                         reg(*arr)
                     };
-                    let val_base = tmp_base + if slice_meta.is_some() { 2 } else { 0 };
+                    let val_base = tmp_base
+                        + if slice_meta.is_some() {
+                            2
+                        } else {
+                            0
+                        };
                     max_stack = max_stack.max(val_base.saturating_add(width));
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, val_base + i as u8, reg(v), 0));
@@ -253,7 +301,12 @@ pub fn emit_function(
                     } else {
                         reg(*arr)
                     };
-                    let b_base = tmp + if slice_meta.is_some() { 2 } else { 0 };
+                    let b_base = tmp
+                        + if slice_meta.is_some() {
+                            2
+                        } else {
+                            0
+                        };
                     let bounds_reg = if let (Some(l), Some(h)) = (lo, hi) {
                         ctx.emit(Instruction::abc(Opcode::Mov, b_base, reg(*l), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, b_base + 1, reg(*h), 0));
@@ -261,27 +314,47 @@ pub fn emit_function(
                     } else {
                         0
                     };
-                    let out_base = b_base + if lo.is_some() { 2 } else { 0 };
+                    let out_base = b_base
+                        + if lo.is_some() {
+                            2
+                        } else {
+                            0
+                        };
                     max_stack = max_stack.max(out_base.saturating_add(2));
                     ctx.emit(Instruction::abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg));
                     ctx.emit(Instruction::abc(Opcode::Nop, *flags, 0, 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, dst, out_base, 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*out_meta), out_base + 1, 0));
                 }
-                InstOp::MapNew { val_slots, key_kind } => {
+                InstOp::MapNew {
+                    val_slots,
+                    key_kind,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::MapNew, dst, *val_slots, *key_kind));
                 }
-                InstOp::MapInsert { map, key, val } => {
+                InstOp::MapInsert {
+                    map,
+                    key,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::MapInsert, reg(*map), reg(*key), reg(*val)));
                 }
-                InstOp::MapGet { map, key, found_val } => {
+                InstOp::MapGet {
+                    map,
+                    key,
+                    found_val,
+                } => {
                     let pair = ra.max_stack_size;
                     max_stack = max_stack.max(pair.saturating_add(2));
                     ctx.emit(Instruction::abc(Opcode::MapGet, pair, reg(*map), reg(*key)));
                     ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*found_val), pair + 1, 0));
                 }
-                InstOp::MapFind { map, key_vals, is_str } => {
+                InstOp::MapFind {
+                    map,
+                    key_vals,
+                    is_str,
+                } => {
                     let k_base = ra.max_stack_size;
                     max_stack = max_stack.max(k_base.saturating_add(key_vals.len() as u8));
                     for (i, &kv) in key_vals.iter().enumerate() {
@@ -290,7 +363,10 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::MapFind, dst, reg(*map), k_base));
                     ctx.emit(Instruction::abc(Opcode::Nop, u8::from(*is_str), 0, 0));
                 }
-                InstOp::LoadStr { text, len_val } => {
+                InstOp::LoadStr {
+                    text,
+                    len_val,
+                } => {
                     let c = ctx.intern_string(text)?;
                     let pair = ra.max_stack_size;
                     max_stack = max_stack.max(pair.saturating_add(2));
@@ -298,7 +374,10 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*len_val), pair + 1, 0));
                 }
-                InstOp::CmpEqStr { lhs, rhs } => {
+                InstOp::CmpEqStr {
+                    lhs,
+                    rhs,
+                } => {
                     let tmp = ra.max_stack_size;
                     max_stack = max_stack.max(tmp.saturating_add(4));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(lhs[0]), 0));
@@ -313,22 +392,42 @@ pub fn emit_function(
                 InstOp::CtxPop => {
                     ctx.emit(Instruction::abc(Opcode::CtxPop, dst, 0, 0));
                 }
-                InstOp::ArrHdr { arr, len_val } => {
+                InstOp::ArrHdr {
+                    arr,
+                    len_val,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ArrHdr, dst, reg(*arr), reg(*len_val)));
                 }
-                InstOp::BoundsCheck { idx, len } => {
+                InstOp::BoundsCheck {
+                    idx,
+                    len,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::BoundsCheck, reg(*idx), reg(*len), 0));
                 }
-                InstOp::ArrGet1 { arr, idx } => {
+                InstOp::ArrGet1 {
+                    arr,
+                    idx,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ArrGet1, dst, reg(*arr), reg(*idx)));
                 }
-                InstOp::ArrSet1 { arr, idx, val } => {
+                InstOp::ArrSet1 {
+                    arr,
+                    idx,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ArrSet1, reg(*val), reg(*arr), reg(*idx)));
                 }
-                InstOp::ArrGet1Raw { data_ptr, idx } => {
+                InstOp::ArrGet1Raw {
+                    data_ptr,
+                    idx,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ArrGet1Raw, dst, reg(*data_ptr), reg(*idx)));
                 }
-                InstOp::ArrSet1Raw { data_ptr, idx, val } => {
+                InstOp::ArrSet1Raw {
+                    data_ptr,
+                    idx,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(
                         Opcode::ArrSet1Raw,
                         reg(*val),
@@ -336,7 +435,11 @@ pub fn emit_function(
                         reg(*idx),
                     ));
                 }
-                InstOp::ElemAddr { arr, idx, .. } => {
+                InstOp::ElemAddr {
+                    arr,
+                    idx,
+                    ..
+                } => {
                     ctx.emit(Instruction::abc(Opcode::ElemAddr, dst, reg(*arr), reg(*idx)));
                 }
                 InstOp::ElemAddrRaw {
@@ -348,7 +451,12 @@ pub fn emit_function(
                         ctx.emit(Instruction::abc(Opcode::PtrAdd8, dst, reg(*data_ptr), reg(*idx)));
                     }
                     2 => {
-                        ctx.emit(Instruction::abc(Opcode::PtrAdd16, dst, reg(*data_ptr), reg(*idx)));
+                        ctx.emit(Instruction::abc(
+                            Opcode::PtrAdd16,
+                            dst,
+                            reg(*data_ptr),
+                            reg(*idx),
+                        ));
                     }
                     n => {
                         ctx.emit(Instruction::abc(
@@ -360,10 +468,17 @@ pub fn emit_function(
                         ctx.emit(Instruction::abc(Opcode::Nop, n, 0, 0));
                     }
                 },
-                InstOp::LoadOff { ptr, slot_off } => {
+                InstOp::LoadOff {
+                    ptr,
+                    slot_off,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::LoadOff, dst, reg(*ptr), *slot_off));
                 }
-                InstOp::StoreOff { ptr, slot_off, val } => {
+                InstOp::StoreOff {
+                    ptr,
+                    slot_off,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::StoreOff, reg(*val), reg(*ptr), *slot_off));
                 }
                 InstOp::CopySlots {
@@ -387,10 +502,17 @@ pub fn emit_function(
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
                     ctx.emit(Instruction::abc(Opcode::ArenaAlloc, dst, s_reg, *align_shift));
                 }
-                InstOp::LoadArenaField { ptr, slot_off } => {
+                InstOp::LoadArenaField {
+                    ptr,
+                    slot_off,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::LoadArenaField, dst, reg(*ptr), *slot_off));
                 }
-                InstOp::StoreArenaField { ptr, slot_off, val } => {
+                InstOp::StoreArenaField {
+                    ptr,
+                    slot_off,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(
                         Opcode::StoreArenaField,
                         reg(*val),
@@ -398,19 +520,32 @@ pub fn emit_function(
                         *slot_off,
                     ));
                 }
-                InstOp::ArcAlloc { size_bytes } => {
+                InstOp::ArcAlloc {
+                    size_bytes,
+                } => {
                     let s_reg = max_stack;
                     max_stack = max_stack.saturating_add(1);
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
                     ctx.emit(Instruction::abc(Opcode::ArcAlloc, dst, s_reg, 0));
                 }
-                InstOp::LoadField { obj, slot_off } => {
+                InstOp::LoadField {
+                    obj,
+                    slot_off,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::LoadField, dst, reg(*obj), *slot_off));
                 }
-                InstOp::StoreField { obj, slot_off, val } => {
+                InstOp::StoreField {
+                    obj,
+                    slot_off,
+                    val,
+                } => {
                     ctx.emit(Instruction::abc(Opcode::StoreField, reg(*val), reg(*obj), *slot_off));
                 }
-                InstOp::Call { callee, args, extra_rets } => {
+                InstOp::Call {
+                    callee,
+                    args,
+                    extra_rets,
+                } => {
                     let arg_base = ra.max_stack_size;
                     let needed = arg_base
                         .checked_add(args.len() as u8)
@@ -437,7 +572,10 @@ pub fn emit_function(
                 InstOp::Release(v) => {
                     ctx.emit(Instruction::abc(Opcode::Release, reg(*v), 0, 0));
                 }
-                InstOp::ArrayPush { arr, vals } => {
+                InstOp::ArrayPush {
+                    arr,
+                    vals,
+                } => {
                     let base = max_stack;
                     let w = vals.len() as u8;
                     max_stack = max_stack.saturating_add(w);
@@ -446,7 +584,15 @@ pub fn emit_function(
                     }
                     ctx.emit(Instruction::abc(Opcode::ArrayPush, reg(*arr), base, w));
                 }
-                InstOp::StructInit { .. } | InstOp::FieldGet { .. } | InstOp::FieldSet { .. } => {
+                InstOp::StructInit {
+                    ..
+                }
+                | InstOp::FieldGet {
+                    ..
+                }
+                | InstOp::FieldSet {
+                    ..
+                } => {
                     return Err("un-scalarized struct op reached IR emitter".into());
                 }
             }
@@ -454,7 +600,10 @@ pub fn emit_function(
 
         // Emit terminator.
         match &block.term {
-            Terminator::Jump { target, args } => {
+            Terminator::Jump {
+                target,
+                args,
+            } => {
                 emit_block_arg_moves(
                     ctx,
                     &func.blocks[target.0 as usize].params,
@@ -477,7 +626,11 @@ pub fn emit_function(
                     && then_args.is_empty()
                     && let Some(inst) = func.insts.get(t_block.insts[0].0 as usize)
                     && inst.result == Some(*cond)
-                    && let InstOp::Cmp { op, lhs, rhs } = inst.op
+                    && let InstOp::Cmp {
+                        op,
+                        lhs,
+                        rhs,
+                    } = inst.op
                     && block_pcs[then_bb.0 as usize] > 0
                     && block_pcs[then_bb.0 as usize] <= ctx.code.len()
                 {
@@ -488,7 +641,8 @@ pub fn emit_function(
                         _ => None,
                     };
                     if let Some(lop) = loop_op
-                        && let Ok(dist) = u8::try_from(ctx.code.len() - block_pcs[then_bb.0 as usize])
+                        && let Ok(dist) =
+                            u8::try_from(ctx.code.len() - block_pcs[then_bb.0 as usize])
                     {
                         ctx.emit(Instruction::abc(lop, reg(lhs), reg(rhs), dist));
                         emit_block_arg_moves(
@@ -510,7 +664,10 @@ pub fn emit_function(
                 }
                 if !fused_loop && next_bb != Some(*target) {
                     let pc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
-                    patches.push(PatchKind::JmpE { pc, target: *target });
+                    patches.push(PatchKind::JmpE {
+                        pc,
+                        target: *target,
+                    });
                 }
             }
             Terminator::Branch {
@@ -538,11 +695,8 @@ pub fn emit_function(
                 // P0-4: Only emit 1-word `JmpUnlessLtI64Imm` / `JmpUnlessEqImm` when `else_bb`
                 // is guaranteed forward in RPO and the conservative upper bound on intermediate
                 // words fits in `u8` (<= 240); otherwise fall back to 2-word `JmpUnless*` (i16).
-                let else_in_u8_range = ra
-                    .rpo
-                    .iter()
-                    .position(|&b| b == *else_bb)
-                    .is_some_and(|else_rpo| {
+                let else_in_u8_range =
+                    ra.rpo.iter().position(|&b| b == *else_bb).is_some_and(|else_rpo| {
                         else_rpo > rpo_pos && {
                             let est: usize = ra.rpo[rpo_pos + 1..else_rpo]
                                 .iter()
@@ -559,9 +713,16 @@ pub fn emit_function(
                     && let InstOp::ConstI64(k) = func.insts[def_iid.0 as usize].op
                 {
                     match cmp_op {
-                        CmpOp::LtI64 => i8::try_from(k).ok().map(|im| (Opcode::JmpUnlessLtI64Imm, reg(lhs), im as u8)),
-                        CmpOp::LeI64 => k.checked_add(1).and_then(|k1| i8::try_from(k1).ok()).map(|im| (Opcode::JmpUnlessLtI64Imm, reg(lhs), im as u8)),
-                        CmpOp::Eq => i8::try_from(k).ok().map(|im| (Opcode::JmpUnlessEqImm, reg(lhs), im as u8)),
+                        CmpOp::LtI64 => i8::try_from(k)
+                            .ok()
+                            .map(|im| (Opcode::JmpUnlessLtI64Imm, reg(lhs), im as u8)),
+                        CmpOp::LeI64 => k
+                            .checked_add(1)
+                            .and_then(|k1| i8::try_from(k1).ok())
+                            .map(|im| (Opcode::JmpUnlessLtI64Imm, reg(lhs), im as u8)),
+                        CmpOp::Eq => i8::try_from(k)
+                            .ok()
+                            .map(|im| (Opcode::JmpUnlessEqImm, reg(lhs), im as u8)),
                         _ => None,
                     }
                 } else {
@@ -626,7 +787,8 @@ pub fn emit_function(
                     if is_aux {
                         ctx.code[patch_pc] = Instruction::ad_signed(Opcode::Nop, 0, off);
                     } else {
-                        ctx.code[patch_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, off);
+                        ctx.code[patch_pc] =
+                            Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, off);
                     }
                     emit_block_arg_moves(
                         ctx,
@@ -644,7 +806,9 @@ pub fn emit_function(
                     }
                 }
             }
-            Terminator::Return { vals } => {
+            Terminator::Return {
+                vals,
+            } => {
                 for &v in vals.iter().skip(1).rev() {
                     ctx.emit(Instruction::abc(Opcode::CtxPush, reg(v), 0, 0));
                 }
@@ -658,25 +822,45 @@ pub fn emit_function(
     // Patch jumps.
     for p in patches {
         match p {
-            PatchKind::JmpE { pc, target } => {
+            PatchKind::JmpE {
+                pc,
+                target,
+            } => {
                 let target_pc = block_pcs[target.0 as usize];
                 let off = (target_pc as isize - pc as isize) as i32;
-                let op = if off < 0 { Opcode::JmpBack } else { Opcode::Jmp };
+                let op = if off < 0 {
+                    Opcode::JmpBack
+                } else {
+                    Opcode::Jmp
+                };
                 ctx.code[pc] = Instruction::e(op, off);
             }
-            PatchKind::JmpIfNotAd { pc, cond, target } => {
+            PatchKind::JmpIfNotAd {
+                pc,
+                cond,
+                target,
+            } => {
                 let target_pc = block_pcs[target.0 as usize];
                 let off = i16::try_from(target_pc as isize - pc as isize)
                     .map_err(|_| "branch exceeds i16 range".to_string())?;
                 ctx.code[pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond, off);
             }
-            PatchKind::JmpUnlessAux { aux_pc, target } => {
+            PatchKind::JmpUnlessAux {
+                aux_pc,
+                target,
+            } => {
                 let target_pc = block_pcs[target.0 as usize];
                 let off = i16::try_from(target_pc as isize - aux_pc as isize)
                     .map_err(|_| "branch exceeds i16 range".to_string())?;
                 ctx.code[aux_pc] = Instruction::ad_signed(Opcode::Nop, 0, off);
             }
-            PatchKind::JmpUnlessImm { pc, op, a, imm, target } => {
+            PatchKind::JmpUnlessImm {
+                pc,
+                op,
+                a,
+                imm,
+                target,
+            } => {
                 let target_pc = block_pcs[target.0 as usize];
                 let off = u8::try_from(target_pc.saturating_sub(pc))
                     .map_err(|_| "short imm branch exceeds u8 range".to_string())?;
@@ -705,9 +889,7 @@ fn emit_block_arg_moves(
 
     while !pending.is_empty() {
         // Find a move whose dst is not needed as a src by any remaining move.
-        if let Some(idx) = pending
-            .iter()
-            .position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
+        if let Some(idx) = pending.iter().position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d))
         {
             let (d, s) = pending.swap_remove(idx);
             ctx.emit(Instruction::abc(Opcode::Mov, d, s, 0));
@@ -722,14 +904,7 @@ fn emit_block_arg_moves(
     }
 }
 
-fn emit_cmp(
-    ctx: &mut EmitContext<'_>,
-    dst: u8,
-    op: CmpOp,
-    lhs: u8,
-    rhs: u8,
-    max_stack: &mut u8,
-) {
+fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max_stack: &mut u8) {
     match op {
         CmpOp::Eq => {
             ctx.emit(Instruction::abc(Opcode::CmpEq, dst, lhs, rhs));

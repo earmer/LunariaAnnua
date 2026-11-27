@@ -12,8 +12,11 @@
 
 pub mod emit;
 pub mod lower;
+pub mod module;
 pub mod opt;
 pub mod regalloc;
+
+pub use module::generate_module;
 
 use lunaria_syntax::BinOp;
 
@@ -64,7 +67,10 @@ impl IrType {
     pub const fn slots(self) -> u8 {
         match self {
             Self::Unit => 0,
-            Self::Struct { slots, .. } => slots,
+            Self::Struct {
+                slots,
+                ..
+            } => slots,
             _ => 1,
         }
     }
@@ -410,10 +416,18 @@ impl IrFunc {
         v
     }
 
-    pub fn push_inst(&mut self, bb: BlockId, ty: Option<IrType>, op: InstOp) -> (InstId, Option<ValId>) {
+    pub fn push_inst(
+        &mut self,
+        bb: BlockId,
+        ty: Option<IrType>,
+        op: InstOp,
+    ) -> (InstId, Option<ValId>) {
         let iid = InstId(self.insts.len() as u32);
         let result = ty.map(|t| self.new_val(t, iid));
-        self.insts.push(Inst { result, op });
+        self.insts.push(Inst {
+            result,
+            op,
+        });
         self.blocks[bb.0 as usize].insts.push(iid);
         (iid, result)
     }
@@ -431,13 +445,20 @@ impl IrFunc {
         for i in 0..n {
             let bb = BlockId(i as u32);
             match &self.blocks[i].term {
-                Terminator::Jump { target, .. } => {
+                Terminator::Jump {
+                    target,
+                    ..
+                } => {
                     let t = target.0 as usize;
                     if !self.blocks[t].preds.contains(&bb) {
                         self.blocks[t].preds.push(bb);
                     }
                 }
-                Terminator::Branch { then_bb, else_bb, .. } => {
+                Terminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                } => {
                     let t1 = then_bb.0 as usize;
                     let t2 = else_bb.0 as usize;
                     if !self.blocks[t1].preds.contains(&bb) {
@@ -447,7 +468,10 @@ impl IrFunc {
                         self.blocks[t2].preds.push(bb);
                     }
                 }
-                Terminator::Return { .. } | Terminator::Unreachable => {}
+                Terminator::Return {
+                    ..
+                }
+                | Terminator::Unreachable => {}
             }
         }
     }
@@ -467,12 +491,22 @@ impl IrFunc {
             }
             visited[idx] = true;
             match &f.blocks[idx].term {
-                Terminator::Jump { target, .. } => dfs(f, *target, visited, post),
-                Terminator::Branch { then_bb, else_bb, .. } => {
+                Terminator::Jump {
+                    target,
+                    ..
+                } => dfs(f, *target, visited, post),
+                Terminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                } => {
                     dfs(f, *else_bb, visited, post);
                     dfs(f, *then_bb, visited, post);
                 }
-                Terminator::Return { .. } | Terminator::Unreachable => {}
+                Terminator::Return {
+                    ..
+                }
+                | Terminator::Unreachable => {}
             }
             post.push(bb);
         }

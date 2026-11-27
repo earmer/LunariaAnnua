@@ -54,7 +54,8 @@ fn in_process_embedding_latency() {
 
 #[test]
 fn arc_map_open_addressing_o1_lookup() {
-    let mut vm = Vm::new(&Module::new(vec![], vec![], vec![Instruction::abc(Opcode::Halt, 0, 0, 0)]));
+    let mut vm =
+        Vm::new(&Module::new(vec![], vec![], vec![Instruction::abc(Opcode::Halt, 0, 0, 0)]));
     let heap = vm.arc_heap_mut();
     let map_hdr = heap.alloc_map(0, 1);
     let map = map_hdr.cast::<ArcMap>();

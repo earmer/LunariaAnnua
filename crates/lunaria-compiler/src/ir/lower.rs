@@ -45,7 +45,10 @@ pub fn lower_function(
 
     let mut env: HashMap<String, EnvVal> = HashMap::new();
     if let Some(rid) = receiver
-        && let AstNode::Param { name, .. } = *module.arena.get(rid)
+        && let AstNode::Param {
+            name,
+            ..
+        } = *module.arena.get(rid)
         && let Some(rty) = &f.receiver_type
     {
         let Some(ev) = bind_param(&mut func, checked, rty) else {
@@ -77,7 +80,12 @@ pub fn lower_function(
 
     if !lowerer.terminated {
         let zero = lowerer.emit_const_i64(0);
-        lowerer.func.set_term(lowerer.cur_bb, Terminator::Return { vals: vec![zero] });
+        lowerer.func.set_term(
+            lowerer.cur_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
     }
 
     Ok(Some(lowerer.func))
@@ -87,7 +95,17 @@ fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
     match ty {
         Type::Unit => Some(IrType::Unit),
         Type::Bool => Some(IrType::Bool),
-        Type::I32 | Type::I64 | Type::Enum(_) | Type::Result(_) | Type::Fn { .. } | Type::Weak(_) | Type::Interface(_) | Type::BuiltinNamed(_) | Type::Unknown => Some(IrType::I64),
+        Type::I32
+        | Type::I64
+        | Type::Enum(_)
+        | Type::Result(_)
+        | Type::Fn {
+            ..
+        }
+        | Type::Weak(_)
+        | Type::Interface(_)
+        | Type::BuiltinNamed(_)
+        | Type::Unknown => Some(IrType::I64),
         Type::U8 | Type::U64 | Type::Rid => Some(IrType::U64),
         Type::F32 | Type::F64 => Some(IrType::F64),
         Type::DynArray(_) | Type::RefStruct(_) | Type::Map(_, _) => Some(IrType::ArcHandle),
@@ -115,7 +133,10 @@ fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
             if slots == 0 {
                 return None;
             }
-            Some(IrType::Struct { def: *id, slots })
+            Some(IrType::Struct {
+                def: *id,
+                slots,
+            })
         }
         _ => None,
     }
@@ -197,26 +218,29 @@ struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     fn expr_type(&self, id: AstId) -> Type {
-        self.checked
-            .expr_type(self.mod_id, id)
-            .cloned()
-            .unwrap_or(Type::I64)
+        self.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::I64)
     }
 
     fn emit_const_i64(&mut self, v: i64) -> ValId {
-        self.func
-            .push_inst(self.cur_bb, Some(IrType::I64), InstOp::ConstI64(v))
-            .1
-            .unwrap()
+        self.func.push_inst(self.cur_bb, Some(IrType::I64), InstOp::ConstI64(v)).1.unwrap()
     }
 
     fn is_pure_bool_expr(&self, id: AstId) -> bool {
         match *self.module.arena.get(id) {
             AstNode::IntLit(_) | AstNode::BoolLit(_) | AstNode::Ident(_) => true,
-            AstNode::Unary { operand, .. } | AstNode::FieldAccess { object: operand, .. } => {
-                self.is_pure_bool_expr(operand)
+            AstNode::Unary {
+                operand,
+                ..
             }
-            AstNode::Binary { op, lhs, rhs } => {
+            | AstNode::FieldAccess {
+                object: operand,
+                ..
+            } => self.is_pure_bool_expr(operand),
+            AstNode::Binary {
+                op,
+                lhs,
+                rhs,
+            } => {
                 !matches!(op, BinOp::Div | BinOp::Rem)
                     && self.is_pure_bool_expr(lhs)
                     && self.is_pure_bool_expr(rhs)
@@ -228,24 +252,30 @@ impl<'a> Lowerer<'a> {
     /// Collects names of outer variables assigned inside `ast_id`.
     fn collect_assigned_vars(&self, ast_id: AstId, out: &mut HashSet<String>) {
         match *self.module.arena.get(ast_id) {
-            AstNode::Block { stmts } => {
+            AstNode::Block {
+                stmts,
+            } => {
                 for &s in self.module.arena.slice(stmts) {
                     self.collect_assigned_vars(s, out);
                 }
             }
-            AstNode::Assign { target, .. } => {
-                match *self.module.arena.get(target) {
-            AstNode::Ident(sym) => {
+            AstNode::Assign {
+                target,
+                ..
+            } => match *self.module.arena.get(target) {
+                AstNode::Ident(sym) => {
+                    out.insert(self.module.interner.resolve(sym).to_string());
+                }
+                AstNode::FieldAccess {
+                    object,
+                    ..
+                } => {
+                    if let AstNode::Ident(sym) = *self.module.arena.get(object) {
                         out.insert(self.module.interner.resolve(sym).to_string());
                     }
-                    AstNode::FieldAccess { object, .. } => {
-                        if let AstNode::Ident(sym) = *self.module.arena.get(object) {
-                            out.insert(self.module.interner.resolve(sym).to_string());
-                        }
-                    }
-                    _ => {}
                 }
-            }
+                _ => {}
+            },
             AstNode::If {
                 then_branch,
                 else_branch,
@@ -256,10 +286,19 @@ impl<'a> Lowerer<'a> {
                     self.collect_assigned_vars(eb, out);
                 }
             }
-            AstNode::While { body, .. } | AstNode::For { body, .. } => {
+            AstNode::While {
+                body,
+                ..
+            }
+            | AstNode::For {
+                body,
+                ..
+            } => {
                 self.collect_assigned_vars(body, out);
             }
-            AstNode::ExprStmt { expr } => {
+            AstNode::ExprStmt {
+                expr,
+            } => {
                 self.collect_assigned_vars(expr, out);
             }
             _ => {}
@@ -304,7 +343,11 @@ impl<'a> Lowerer<'a> {
 
     /// Resolves a chain of `FieldAccess` on a local `EnvVal::Struct` into `(root_var_name, total_slot_off)`.
     fn resolve_local_struct_field(&self, expr_id: AstId) -> Option<(String, u8)> {
-        let AstNode::FieldAccess { object, field } = *self.module.arena.get(expr_id) else {
+        let AstNode::FieldAccess {
+            object,
+            field,
+        } = *self.module.arena.get(expr_id)
+        else {
             return None;
         };
         let fname = self.module.interner.resolve(field);
@@ -322,7 +365,9 @@ impl<'a> Lowerer<'a> {
                     None
                 }
             }
-            AstNode::FieldAccess { .. } => {
+            AstNode::FieldAccess {
+                ..
+            } => {
                 let (root, base_off) = self.resolve_local_struct_field(object)?;
                 Some((root, base_off + off))
             }
@@ -332,7 +377,11 @@ impl<'a> Lowerer<'a> {
 
     /// Resolves a chain of `FieldAccess` on a `RefStruct` or `ArenaStruct` into `(base_obj_ast, total_slot_off, is_arena)`.
     fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, u8, bool)> {
-        let AstNode::FieldAccess { object, field } = *self.module.arena.get(expr_id) else {
+        let AstNode::FieldAccess {
+            object,
+            field,
+        } = *self.module.arena.get(expr_id)
+        else {
             return None;
         };
         let fname = self.module.interner.resolve(field);
@@ -367,7 +416,10 @@ impl<'a> Lowerer<'a> {
                 let (iid, Some(ptr)) = self.func.push_inst(
                     self.cur_bb,
                     Some(IrType::I64),
-                    InstOp::LoadStr { text, len_val },
+                    InstOp::LoadStr {
+                        text,
+                        len_val,
+                    },
                 ) else {
                     return Ok(None);
                 };
@@ -378,10 +430,12 @@ impl<'a> Lowerer<'a> {
                 let name = self.module.interner.resolve(sym);
                 match self.env.get(name) {
                     Some(EnvVal::Struct(vs)) => Ok(Some(vs.clone())),
-            _ => Ok(None),
+                    _ => Ok(None),
                 }
             }
-            AstNode::FieldAccess { .. } => {
+            AstNode::FieldAccess {
+                ..
+            } => {
                 if let Some((oname, off)) = self.resolve_local_struct_field(expr_id)
                     && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
                 {
@@ -392,7 +446,10 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(None)
             }
-            AstNode::StructLit { fields, .. } => {
+            AstNode::StructLit {
+                fields,
+                ..
+            } => {
                 let id = match self.expr_type(expr_id) {
                     Type::Struct(id) | Type::ArenaStruct(id) => id,
                     _ => return Ok(None),
@@ -403,7 +460,10 @@ impl<'a> Lowerer<'a> {
                 let total_slots = self.type_slots(&Type::Struct(id)) as usize;
                 let mut vals: Vec<Option<ValId>> = vec![None; total_slots];
                 for &fid in self.module.arena.slice(fields) {
-                    let AstNode::StructLitField { name, value } = *self.module.arena.get(fid)
+                    let AstNode::StructLitField {
+                        name,
+                        value,
+                    } = *self.module.arena.get(fid)
                     else {
                         return Ok(None);
                     };
@@ -444,11 +504,17 @@ impl<'a> Lowerer<'a> {
                 trailing_block: None,
             } => {
                 // `m.get(k)` -> Optional<V> (`[tag, val_slots...]`)
-                if let AstNode::FieldAccess { object, field } = *self.module.arena.get(callee)
+                if let AstNode::FieldAccess {
+                    object,
+                    field,
+                } = *self.module.arena.get(callee)
                     && self.module.interner.resolve(field) == "get"
                     && let Type::Map(key_ty, val_ty) = self.expr_type(object)
                     && let [arg] = self.module.arena.slice(args)
-                    && let AstNode::CallArg { value: key_ast, .. } = *self.module.arena.get(*arg)
+                    && let AstNode::CallArg {
+                        value: key_ast,
+                        ..
+                    } = *self.module.arena.get(*arg)
                 {
                     let Some(map) = self.lower_expr(object)? else {
                         return Ok(None);
@@ -500,7 +566,12 @@ impl<'a> Lowerer<'a> {
                     );
                     let mut miss_args = Vec::with_capacity(1 + val_w);
                     for _ in 0..1 + val_w {
-                        miss_args.push(self.func.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
+                        miss_args.push(
+                            self.func
+                                .push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0))
+                                .1
+                                .unwrap(),
+                        );
                     }
                     self.func.set_term(
                         miss_bb,
@@ -509,7 +580,11 @@ impl<'a> Lowerer<'a> {
                             args: miss_args,
                         },
                     );
-                    let one = self.func.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
+                    let one = self
+                        .func
+                        .push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1))
+                        .1
+                        .unwrap();
                     let mut extra_dsts = Vec::with_capacity(val_w.saturating_sub(1));
                     for _ in 1..val_w {
                         extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
@@ -549,7 +624,8 @@ impl<'a> Lowerer<'a> {
                 if let Some(vs) = self.try_inline_leaf_call_struct(expr_id, callee, args)? {
                     return Ok(Some(vs));
                 }
-                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
+                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id))
+                else {
                     return Ok(None);
                 };
                 let finfo = self.checked.functions[target_fn.0].clone();
@@ -584,7 +660,9 @@ impl<'a> Lowerer<'a> {
                 out.extend(extra_rets);
                 Ok(Some(out))
             }
-            AstNode::ArrayLit { elems } => {
+            AstNode::ArrayLit {
+                elems,
+            } => {
                 let Type::Slice(elem) = self.expr_type(expr_id) else {
                     return Ok(None);
                 };
@@ -614,7 +692,14 @@ impl<'a> Lowerer<'a> {
                         };
                         vec![v]
                     };
-                    self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                    self.func.push_inst(
+                        self.cur_bb,
+                        None,
+                        InstOp::ArrayPush {
+                            arr,
+                            vals,
+                        },
+                    );
                 }
                 let out_meta = self.func.new_val(IrType::I64, DEF_PARAM);
                 let (iid, Some(out_arr)) = self.func.push_inst(
@@ -634,14 +719,23 @@ impl<'a> Lowerer<'a> {
                 self.func.val_defs[out_meta.0 as usize] = iid;
                 Ok(Some(vec![out_arr, out_meta]))
             }
-            AstNode::Index { object, index } => {
+            AstNode::Index {
+                object,
+                index,
+            } => {
                 // Slice creation (`a[lo..hi]`, `a[lo..=hi]`, `a[..]`)
                 let slice_flags = match *self.module.arena.get(index) {
                     AstNode::FullRange => Some((4u8, None)),
-                    AstNode::Binary { op: BinOp::Range, lhs, rhs } => Some((0u8, Some((lhs, rhs)))),
-                    AstNode::Binary { op: BinOp::RangeInclusive, lhs, rhs } => {
-                        Some((2u8, Some((lhs, rhs))))
-                    }
+                    AstNode::Binary {
+                        op: BinOp::Range,
+                        lhs,
+                        rhs,
+                    } => Some((0u8, Some((lhs, rhs)))),
+                    AstNode::Binary {
+                        op: BinOp::RangeInclusive,
+                        lhs,
+                        rhs,
+                    } => Some((2u8, Some((lhs, rhs)))),
                     _ => None,
                 };
                 if let Some((base_flags, bounds)) = slice_flags {
@@ -759,11 +853,18 @@ impl<'a> Lowerer<'a> {
                     .unwrap();
                 let mut vals = Vec::with_capacity(slots as usize);
                 for off in 0..slots {
-                    let ft = lower_type(self.checked, &s.fields[off as usize].ty)
-                        .unwrap_or(IrType::I64);
+                    let ft =
+                        lower_type(self.checked, &s.fields[off as usize].ty).unwrap_or(IrType::I64);
                     let v = self
                         .func
-                        .push_inst(self.cur_bb, Some(ft), InstOp::LoadOff { ptr, slot_off: off })
+                        .push_inst(
+                            self.cur_bb,
+                            Some(ft),
+                            InstOp::LoadOff {
+                                ptr,
+                                slot_off: off,
+                            },
+                        )
                         .1
                         .unwrap();
                     vals.push(v);
@@ -779,7 +880,9 @@ impl<'a> Lowerer<'a> {
             return Ok(true);
         }
         match *self.module.arena.get(stmt_id) {
-            AstNode::Block { stmts } => {
+            AstNode::Block {
+                stmts,
+            } => {
                 let outer_keys: HashSet<String> = self.env.keys().cloned().collect();
                 for &sid in self.module.arena.slice(stmts) {
                     if !self.lower_stmt(sid)? {
@@ -792,14 +895,20 @@ impl<'a> Lowerer<'a> {
                 self.env.retain(|k, _| outer_keys.contains(k));
                 Ok(true)
             }
-            AstNode::VarDecl { name, init, .. } => {
+            AstNode::VarDecl {
+                name,
+                init,
+                ..
+            } => {
                 let vname = self.module.interner.resolve(name).to_string();
                 let ty = self.expr_type(stmt_id);
                 let Some(ir_ty) = lower_type(self.checked, &ty) else {
                     return Ok(false);
                 };
                 if ir_ty.slots() > 1 {
-                    let Some(iid) = init else { return Ok(false) };
+                    let Some(iid) = init else {
+                        return Ok(false);
+                    };
                     let vs = if let Some(vs) = self.lower_struct_expr(iid)? {
                         vs
                     } else if let Type::Optional(_) = &ty
@@ -838,10 +947,16 @@ impl<'a> Lowerer<'a> {
                 self.env.insert(vname, EnvVal::Scalar(val));
                 Ok(true)
             }
-            AstNode::Assign { target, op, value } => match *self.module.arena.get(target) {
-            AstNode::Ident(sym) => {
+            AstNode::Assign {
+                target,
+                op,
+                value,
+            } => match *self.module.arena.get(target) {
+                AstNode::Ident(sym) => {
                     let name = self.module.interner.resolve(sym).to_string();
-                    if op == AssignOp::Assign && matches!(self.env.get(&name), Some(EnvVal::Struct(_))) {
+                    if op == AssignOp::Assign
+                        && matches!(self.env.get(&name), Some(EnvVal::Struct(_)))
+                    {
                         let Some(vs) = self.lower_struct_expr(value)? else {
                             return Ok(false);
                         };
@@ -887,7 +1002,10 @@ impl<'a> Lowerer<'a> {
                     self.env.insert(name, EnvVal::Scalar(new_val));
                     Ok(true)
                 }
-                AstNode::FieldAccess { object, field } => {
+                AstNode::FieldAccess {
+                    object,
+                    field,
+                } => {
                     if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(target) {
                         let Some(obj) = self.lower_expr(base_ast)? else {
                             return Ok(false);
@@ -903,11 +1021,18 @@ impl<'a> Lowerer<'a> {
                                 return Ok(false);
                             };
                             let load_op = if is_arena {
-                                InstOp::LoadArenaField { ptr: obj, slot_off: off }
+                                InstOp::LoadArenaField {
+                                    ptr: obj,
+                                    slot_off: off,
+                                }
                             } else {
-                                InstOp::LoadField { obj, slot_off: off }
+                                InstOp::LoadField {
+                                    obj,
+                                    slot_off: off,
+                                }
                             };
-                            let lhs = self.func.push_inst(self.cur_bb, Some(ir_ty), load_op).1.unwrap();
+                            let lhs =
+                                self.func.push_inst(self.cur_bb, Some(ir_ty), load_op).1.unwrap();
                             let bin = assign_to_bin(op);
                             self.func
                                 .push_inst(
@@ -925,9 +1050,17 @@ impl<'a> Lowerer<'a> {
                                 .unwrap()
                         };
                         let store_op = if is_arena {
-                            InstOp::StoreArenaField { ptr: obj, slot_off: off, val: rhs }
+                            InstOp::StoreArenaField {
+                                ptr: obj,
+                                slot_off: off,
+                                val: rhs,
+                            }
                         } else {
-                            InstOp::StoreField { obj, slot_off: off, val: rhs }
+                            InstOp::StoreField {
+                                obj,
+                                slot_off: off,
+                                val: rhs,
+                            }
                         };
                         self.func.push_inst(self.cur_bb, None, store_op);
                         return Ok(true);
@@ -979,7 +1112,10 @@ impl<'a> Lowerer<'a> {
                                         .push_inst(
                                             self.cur_bb,
                                             Some(ir_ty),
-                                            InstOp::LoadOff { ptr, slot_off: off },
+                                            InstOp::LoadOff {
+                                                ptr,
+                                                slot_off: off,
+                                            },
                                         )
                                         .1
                                         .unwrap();
@@ -1100,7 +1236,10 @@ impl<'a> Lowerer<'a> {
                     self.env.insert(oname, EnvVal::Struct(vs));
                     Ok(true)
                 }
-                AstNode::Index { object, index } if op == AssignOp::Assign => {
+                AstNode::Index {
+                    object,
+                    index,
+                } if op == AssignOp::Assign => {
                     if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
                         let Some(map) = self.lower_expr(object)? else {
                             return Ok(false);
@@ -1114,8 +1253,15 @@ impl<'a> Lowerer<'a> {
                             let Some(val) = self.lower_expr(value)? else {
                                 return Ok(false);
                             };
-                            self.func
-                                .push_inst(self.cur_bb, None, InstOp::MapInsert { map, key, val });
+                            self.func.push_inst(
+                                self.cur_bb,
+                                None,
+                                InstOp::MapInsert {
+                                    map,
+                                    key,
+                                    val,
+                                },
+                            );
                             return Ok(true);
                         }
                         let Some(kvals) = self.lower_any_vals(index, &key_ty)? else {
@@ -1194,7 +1340,11 @@ impl<'a> Lowerer<'a> {
                         self.func.push_inst(
                             self.cur_bb,
                             None,
-                            InstOp::ArrSet1 { arr, idx, val: rhs },
+                            InstOp::ArrSet1 {
+                                arr,
+                                idx,
+                                val: rhs,
+                            },
                         );
                         return Ok(true);
                     }
@@ -1278,7 +1428,10 @@ impl<'a> Lowerer<'a> {
                     }
                     Ok(true)
                 }
-                AstNode::Index { object, index } => {
+                AstNode::Index {
+                    object,
+                    index,
+                } => {
                     // Compound assignment on scalar array/slice element (`a[i] += x`)
                     let Some(rhs_raw) = self.lower_expr(value)? else {
                         return Ok(false);
@@ -1297,7 +1450,14 @@ impl<'a> Lowerer<'a> {
                             };
                             let lhs = self
                                 .func
-                                .push_inst(self.cur_bb, Some(ir_ty), InstOp::ArrGet1 { arr, idx })
+                                .push_inst(
+                                    self.cur_bb,
+                                    Some(ir_ty),
+                                    InstOp::ArrGet1 {
+                                        arr,
+                                        idx,
+                                    },
+                                )
                                 .1
                                 .unwrap();
                             let rhs = self
@@ -1315,8 +1475,15 @@ impl<'a> Lowerer<'a> {
                                 )
                                 .1
                                 .unwrap();
-                            self.func
-                                .push_inst(self.cur_bb, None, InstOp::ArrSet1 { arr, idx, val: rhs });
+                            self.func.push_inst(
+                                self.cur_bb,
+                                None,
+                                InstOp::ArrSet1 {
+                                    arr,
+                                    idx,
+                                    val: rhs,
+                                },
+                            );
                             Ok(true)
                         }
                         Type::Slice(_) => {
@@ -1369,14 +1536,14 @@ impl<'a> Lowerer<'a> {
                         _ => Ok(false),
                     }
                 }
-                _ => {
-                    return Err(format!(
-                        "unsupported assignment target {:?}",
-                        self.module.arena.get(target)
-                    ));
-                }
+                _ => Err(format!(
+                    "unsupported assignment target {:?}",
+                    self.module.arena.get(target)
+                )),
             },
-            AstNode::Return { value } => {
+            AstNode::Return {
+                value,
+            } => {
                 let vals = if let Some(vid) = value {
                     if let Some(vs) = self.lower_struct_expr(vid)? {
                         vs
@@ -1388,7 +1555,12 @@ impl<'a> Lowerer<'a> {
                 } else {
                     vec![self.emit_const_i64(0)]
                 };
-                self.func.set_term(self.cur_bb, Terminator::Return { vals });
+                self.func.set_term(
+                    self.cur_bb,
+                    Terminator::Return {
+                        vals,
+                    },
+                );
                 self.terminated = true;
                 Ok(true)
             }
@@ -1523,14 +1695,15 @@ impl<'a> Lowerer<'a> {
                 self.terminated = false;
                 Ok(true)
             }
-            AstNode::While { cond, body } => {
+            AstNode::While {
+                cond,
+                body,
+            } => {
                 // Find all outer variables mutated inside the loop body.
                 let mut mutated = HashSet::new();
                 self.collect_assigned_vars(body, &mut mutated);
-                let mut loop_vars: Vec<String> = mutated
-                    .into_iter()
-                    .filter(|k| self.env.contains_key(k))
-                    .collect();
+                let mut loop_vars: Vec<String> =
+                    mutated.into_iter().filter(|k| self.env.contains_key(k)).collect();
                 loop_vars.sort();
 
                 // Dedicated preheader block (enables LICM/BCE hoisting).
@@ -1718,24 +1891,23 @@ impl<'a> Lowerer<'a> {
                 } else {
                     idx_name.clone().unwrap_or_else(|| "__for_idx".to_string())
                 };
-                return self.lower_counted_for(
+                self.lower_counted_for(
                     iv_name,
                     start_val,
                     end_val,
                     CmpOp::LtI64,
                     body,
                     Some((bname, elem_ty, arr_val, slice_meta, map_key.zip(idx_name))),
-                );
+                )
             }
-            AstNode::Break { value: None } => {
+            AstNode::Break {
+                value: None,
+            } => {
                 let Some(lp) = self.loops.last() else {
                     return Ok(false);
                 };
-                let args: Vec<ValId> = lp
-                    .loop_vars
-                    .iter()
-                    .map(|k| self.env[k].as_scalar().unwrap())
-                    .collect();
+                let args: Vec<ValId> =
+                    lp.loop_vars.iter().map(|k| self.env[k].as_scalar().unwrap()).collect();
                 self.func.set_term(
                     self.cur_bb,
                     Terminator::Jump {
@@ -1750,11 +1922,8 @@ impl<'a> Lowerer<'a> {
                 let Some(lp) = self.loops.last() else {
                     return Ok(false);
                 };
-                let args: Vec<ValId> = lp
-                    .loop_vars
-                    .iter()
-                    .map(|k| self.env[k].as_scalar().unwrap())
-                    .collect();
+                let args: Vec<ValId> =
+                    lp.loop_vars.iter().map(|k| self.env[k].as_scalar().unwrap()).collect();
                 self.func.set_term(
                     self.cur_bb,
                     Terminator::Jump {
@@ -1765,7 +1934,10 @@ impl<'a> Lowerer<'a> {
                 self.terminated = true;
                 Ok(true)
             }
-            AstNode::Match { scrutinee, arms } => {
+            AstNode::Match {
+                scrutinee,
+                arms,
+            } => {
                 let scr_ty = self.expr_type(scrutinee);
                 if !scr_ty.is_int() && !matches!(scr_ty, Type::Enum(_)) {
                     return Err(format!("unsupported match scrutinee `{scr_ty}`"));
@@ -1789,7 +1961,9 @@ impl<'a> Lowerer<'a> {
                     };
                     let tag_opt = match *self.module.arena.get(pattern) {
                         AstNode::IntLit(v) => Some(v),
-                        AstNode::EnumShorthand { name } => {
+                        AstNode::EnumShorthand {
+                            name,
+                        } => {
                             let Type::Enum(eid) = scr_ty else {
                                 return Err("unsupported match pattern".into());
                             };
@@ -1891,15 +2065,26 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 for ((bb, _), args) in arm_ends.into_iter().zip(end_args) {
-                    self.func.set_term(bb, Terminator::Jump { target: merge_bb, args });
+                    self.func.set_term(
+                        bb,
+                        Terminator::Jump {
+                            target: merge_bb,
+                            args,
+                        },
+                    );
                 }
                 self.cur_bb = merge_bb;
                 self.env = merged_env;
                 self.terminated = false;
                 Ok(true)
             }
-            AstNode::ExprStmt { expr } => {
-                if matches!(*self.module.arena.get(expr), AstNode::If { .. } | AstNode::Match { .. }) {
+            AstNode::ExprStmt {
+                expr,
+            } => {
+                if matches!(
+                    *self.module.arena.get(expr),
+                    AstNode::If { .. } | AstNode::Match { .. }
+                ) {
                     return self.lower_stmt(expr);
                 }
                 Ok(self.lower_expr(expr)?.is_some())
@@ -1915,22 +2100,27 @@ impl<'a> Lowerer<'a> {
                 .func
                 .push_inst(self.cur_bb, Some(IrType::F64), InstOp::ConstF64(v.to_bits()))
                 .1),
-            AstNode::BoolLit(b) => Ok(self
-                .func
-                .push_inst(self.cur_bb, Some(IrType::Bool), InstOp::ConstBool(b))
-                .1),
+            AstNode::BoolLit(b) => {
+                Ok(self.func.push_inst(self.cur_bb, Some(IrType::Bool), InstOp::ConstBool(b)).1)
+            }
             AstNode::NilLit => {
                 let ty = self.expr_type(expr_id);
                 if matches!(
                     ty,
-                    Type::Rid | Type::RefStruct(_) | Type::ArenaStruct(_) | Type::DynArray(_) | Type::Unknown
+                    Type::Rid
+                        | Type::RefStruct(_)
+                        | Type::ArenaStruct(_)
+                        | Type::DynArray(_)
+                        | Type::Unknown
                 ) {
                     Ok(Some(self.emit_const_i64(0)))
                 } else {
                     Ok(None)
                 }
             }
-            AstNode::EnumShorthand { name } => {
+            AstNode::EnumShorthand {
+                name,
+            } => {
                 let Type::Enum(eid) = self.expr_type(expr_id) else {
                     return Ok(None);
                 };
@@ -1949,7 +2139,10 @@ impl<'a> Lowerer<'a> {
                 let name = self.module.interner.resolve(sym);
                 Ok(self.env.get(name).and_then(EnvVal::as_scalar))
             }
-            AstNode::FieldAccess { object, field } => {
+            AstNode::FieldAccess {
+                object,
+                field,
+            } => {
                 let fname = self.module.interner.resolve(field);
                 let obj_ty = self.expr_type(object);
                 if fname == "len" && matches!(obj_ty, Type::DynArray(_) | Type::Map(_, _)) {
@@ -1961,7 +2154,10 @@ impl<'a> Lowerer<'a> {
                         .push_inst(
                             self.cur_bb,
                             Some(IrType::I64),
-                            InstOp::ArrayLen { arr, slice_meta: None },
+                            InstOp::ArrayLen {
+                                arr,
+                                slice_meta: None,
+                            },
                         )
                         .1);
                 }
@@ -1988,12 +2184,18 @@ impl<'a> Lowerer<'a> {
                     let Some(obj) = self.lower_expr(base_ast)? else {
                         return Ok(None);
                     };
-                    let fty = lower_type(self.checked, &self.expr_type(expr_id))
-                        .unwrap_or(IrType::I64);
+                    let fty =
+                        lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
                     let inst_op = if is_arena {
-                        InstOp::LoadArenaField { ptr: obj, slot_off: off }
+                        InstOp::LoadArenaField {
+                            ptr: obj,
+                            slot_off: off,
+                        }
                     } else {
-                        InstOp::LoadField { obj, slot_off: off }
+                        InstOp::LoadField {
+                            obj,
+                            slot_off: off,
+                        }
                     };
                     return Ok(self.func.push_inst(self.cur_bb, Some(fty), inst_op).1);
                 }
@@ -2029,16 +2231,26 @@ impl<'a> Lowerer<'a> {
                         )
                         .1
                         .unwrap();
-                    let fty = lower_type(self.checked, &self.expr_type(expr_id))
-                        .unwrap_or(IrType::I64);
+                    let fty =
+                        lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
                     return Ok(self
                         .func
-                        .push_inst(self.cur_bb, Some(fty), InstOp::LoadOff { ptr, slot_off: off })
+                        .push_inst(
+                            self.cur_bb,
+                            Some(fty),
+                            InstOp::LoadOff {
+                                ptr,
+                                slot_off: off,
+                            },
+                        )
                         .1);
                 }
                 Ok(None)
             }
-            AstNode::Unary { op, operand } => {
+            AstNode::Unary {
+                op,
+                operand,
+            } => {
                 let Some(val) = self.lower_expr(operand)? else {
                     return Ok(None);
                 };
@@ -2056,7 +2268,11 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(self.func.push_inst(self.cur_bb, Some(ir_ty), inst_op).1)
             }
-            AstNode::Binary { op, lhs, rhs } => {
+            AstNode::Binary {
+                op,
+                lhs,
+                rhs,
+            } => {
                 if matches!(op, BinOp::Range | BinOp::RangeInclusive) {
                     return Ok(None);
                 }
@@ -2068,7 +2284,11 @@ impl<'a> Lowerer<'a> {
                         let Some(r) = self.lower_expr(rhs)? else {
                             return Ok(None);
                         };
-                        let bit = if op == BinOp::And { BinOp::BitAnd } else { BinOp::BitOr };
+                        let bit = if op == BinOp::And {
+                            BinOp::BitAnd
+                        } else {
+                            BinOp::BitOr
+                        };
                         return Ok(self
                             .func
                             .push_inst(
@@ -2143,7 +2363,10 @@ impl<'a> Lowerer<'a> {
                         .1
                         .unwrap();
                     return Ok(Some(if op == BinOp::Ne {
-                        self.func.push_inst(self.cur_bb, Some(IrType::Bool), InstOp::Not(eq)).1.unwrap()
+                        self.func
+                            .push_inst(self.cur_bb, Some(IrType::Bool), InstOp::Not(eq))
+                            .1
+                            .unwrap()
                     } else {
                         eq
                     }));
@@ -2166,7 +2389,10 @@ impl<'a> Lowerer<'a> {
                                 .push_inst(
                                     self.cur_bb,
                                     Some(IrType::I64),
-                                    InstOp::AddI64Imm { lhs: l, imm },
+                                    InstOp::AddI64Imm {
+                                        lhs: l,
+                                        imm,
+                                    },
                                 )
                                 .1);
                         }
@@ -2212,7 +2438,10 @@ impl<'a> Lowerer<'a> {
                     )
                     .1)
             }
-            AstNode::Index { object, index } => {
+            AstNode::Index {
+                object,
+                index,
+            } => {
                 if matches!(
                     *self.module.arena.get(index),
                     AstNode::FullRange
@@ -2240,7 +2469,11 @@ impl<'a> Lowerer<'a> {
                         let (iid, res) = self.func.push_inst(
                             self.cur_bb,
                             Some(vt),
-                            InstOp::MapGet { map, key, found_val },
+                            InstOp::MapGet {
+                                map,
+                                key,
+                                found_val,
+                            },
                         );
                         self.func.val_defs[found_val.0 as usize] = iid;
                         return Ok(res);
@@ -2329,10 +2562,20 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(self
                     .func
-                    .push_inst(self.cur_bb, Some(et), InstOp::ArrGet1 { arr, idx })
+                    .push_inst(
+                        self.cur_bb,
+                        Some(et),
+                        InstOp::ArrGet1 {
+                            arr,
+                            idx,
+                        },
+                    )
                     .1)
             }
-            AstNode::StructLit { fields, .. } => {
+            AstNode::StructLit {
+                fields,
+                ..
+            } => {
                 let ty = self.expr_type(expr_id);
                 let (id, is_arena) = match ty {
                     Type::RefStruct(id) => (id, false),
@@ -2341,11 +2584,14 @@ impl<'a> Lowerer<'a> {
                 };
                 self.lower_allocated_struct(id, is_arena, fields)
             }
-            AstNode::MapLit { entries } => {
+            AstNode::MapLit {
+                entries,
+            } => {
                 let Type::Map(key_ty, val_ty) = self.expr_type(expr_id) else {
                     return Ok(None);
                 };
-                if key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
+                if key_ty.is_int()
+                    && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
                 {
                     let map = self
                         .func
@@ -2360,7 +2606,11 @@ impl<'a> Lowerer<'a> {
                         .1
                         .unwrap();
                     for &eid in self.module.arena.slice(entries) {
-                        let AstNode::MapEntry { key, value } = *self.module.arena.get(eid) else {
+                        let AstNode::MapEntry {
+                            key,
+                            value,
+                        } = *self.module.arena.get(eid)
+                        else {
                             return Ok(None);
                         };
                         let Some(k) = self.lower_expr(key)? else {
@@ -2372,7 +2622,11 @@ impl<'a> Lowerer<'a> {
                         self.func.push_inst(
                             self.cur_bb,
                             None,
-                            InstOp::MapInsert { map, key: k, val: v },
+                            InstOp::MapInsert {
+                                map,
+                                key: k,
+                                val: v,
+                            },
                         );
                     }
                     return Ok(Some(map));
@@ -2383,12 +2637,18 @@ impl<'a> Lowerer<'a> {
                     .push_inst(
                         self.cur_bb,
                         Some(IrType::ArcHandle),
-                        InstOp::ArrayNew { elem_slots: entry_w },
+                        InstOp::ArrayNew {
+                            elem_slots: entry_w,
+                        },
                     )
                     .1
                     .unwrap();
                 for &eid in self.module.arena.slice(entries) {
-                    let AstNode::MapEntry { key, value } = *self.module.arena.get(eid) else {
+                    let AstNode::MapEntry {
+                        key,
+                        value,
+                    } = *self.module.arena.get(eid)
+                    else {
                         return Ok(None);
                     };
                     let Some(kvals) = self.lower_any_vals(key, &key_ty)? else {
@@ -2401,7 +2661,9 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(Some(map))
             }
-            AstNode::ArrayLit { elems } => {
+            AstNode::ArrayLit {
+                elems,
+            } => {
                 let Type::DynArray(elem) = self.expr_type(expr_id) else {
                     return Ok(None);
                 };
@@ -2440,7 +2702,14 @@ impl<'a> Lowerer<'a> {
                         };
                         vec![v]
                     };
-                    self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                    self.func.push_inst(
+                        self.cur_bb,
+                        None,
+                        InstOp::ArrayPush {
+                            arr,
+                            vals,
+                        },
+                    );
                 }
                 Ok(Some(arr))
             }
@@ -2449,11 +2718,17 @@ impl<'a> Lowerer<'a> {
                 args,
                 trailing_block: None,
             } => {
-                if let AstNode::FieldAccess { object, field } = *self.module.arena.get(callee)
+                if let AstNode::FieldAccess {
+                    object,
+                    field,
+                } = *self.module.arena.get(callee)
                     && self.module.interner.resolve(field) == "push"
                     && let Type::DynArray(elem) = self.expr_type(object)
                     && let [arg] = self.module.arena.slice(args)
-                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module.arena.get(*arg)
                 {
                     let Some(arr) = self.lower_expr(object)? else {
                         return Ok(None);
@@ -2469,7 +2744,14 @@ impl<'a> Lowerer<'a> {
                         };
                         vec![v]
                     };
-                    self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                    self.func.push_inst(
+                        self.cur_bb,
+                        None,
+                        InstOp::ArrayPush {
+                            arr,
+                            vals,
+                        },
+                    );
                     self.writeback_collection_place(object, arr)?;
                     return Ok(Some(self.emit_const_i64(0)));
                 }
@@ -2477,10 +2759,17 @@ impl<'a> Lowerer<'a> {
                 if let AstNode::Ident(sym) = *self.module.arena.get(callee)
                     && self.module.interner.resolve(sym) == "arena_alloc"
                     && let [arg] = self.module.arena.slice(args)
-                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module.arena.get(*arg)
                     && let Type::ArenaStruct(id) = self.expr_type(value)
                 {
-                    if let AstNode::StructLit { fields, .. } = *self.module.arena.get(value) {
+                    if let AstNode::StructLit {
+                        fields,
+                        ..
+                    } = *self.module.arena.get(value)
+                    {
                         return self.lower_allocated_struct(id, true, fields);
                     }
                     let Some(src_ptr) = self.lower_expr(value)? else {
@@ -2535,7 +2824,10 @@ impl<'a> Lowerer<'a> {
                 if let AstNode::Ident(sym) = *self.module.arena.get(callee)
                     && self.module.interner.resolve(sym) == "len"
                     && let [arg] = self.module.arena.slice(args)
-                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module.arena.get(*arg)
                     && matches!(self.expr_type(value), Type::DynArray(_) | Type::Map(_, _))
                 {
                     let Some(arr) = self.lower_expr(value)? else {
@@ -2546,11 +2838,17 @@ impl<'a> Lowerer<'a> {
                         .push_inst(
                             self.cur_bb,
                             Some(IrType::I64),
-                            InstOp::ArrayLen { arr, slice_meta: None },
+                            InstOp::ArrayLen {
+                                arr,
+                                slice_meta: None,
+                            },
                         )
                         .1);
                 }
-                if let AstNode::FieldAccess { object, field } = *self.module.arena.get(callee)
+                if let AstNode::FieldAccess {
+                    object,
+                    field,
+                } = *self.module.arena.get(callee)
                     && self.module.interner.resolve(field) == "len"
                     && args.is_empty()
                     && matches!(self.expr_type(object), Type::DynArray(_) | Type::Map(_, _))
@@ -2563,18 +2861,24 @@ impl<'a> Lowerer<'a> {
                         .push_inst(
                             self.cur_bb,
                             Some(IrType::I64),
-                            InstOp::ArrayLen { arr, slice_meta: None },
+                            InstOp::ArrayLen {
+                                arr,
+                                slice_meta: None,
+                            },
                         )
                         .1);
                 }
                 if let Some(v) = self.try_inline_leaf_call_scalar(expr_id, callee, args)? {
                     return Ok(Some(v));
                 }
-                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
+                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id))
+                else {
                     let target = match self.module.arena.get(callee) {
-                        AstNode::Ident(name) | AstNode::FieldAccess { field: name, .. } => {
-                            self.module.interner.resolve(*name)
-                        }
+                        AstNode::Ident(name)
+                        | AstNode::FieldAccess {
+                            field: name,
+                            ..
+                        } => self.module.interner.resolve(*name),
                         _ => "<expression>",
                     };
                     return Err(format!("unsupported call to `{target}`"));
@@ -2602,7 +2906,10 @@ impl<'a> Lowerer<'a> {
                     )
                     .1)
             }
-            AstNode::TrailingBlock { expr, block } => {
+            AstNode::TrailingBlock {
+                expr,
+                block,
+            } => {
                 let Some(val) = self.lower_expr(expr)? else {
                     return Ok(None);
                 };
@@ -2613,10 +2920,11 @@ impl<'a> Lowerer<'a> {
                 self.func.push_inst(self.cur_bb, Some(IrType::I64), InstOp::CtxPop);
                 Ok(Some(val))
             }
-            ref node => return Err(format!("unsupported expression {node:?}")),
+            ref node => Err(format!("unsupported expression {node:?}")),
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn lower_counted_for(
         &mut self,
         iv_name: String,
@@ -2628,10 +2936,8 @@ impl<'a> Lowerer<'a> {
     ) -> Result<bool, String> {
         let mut mutated = HashSet::new();
         self.collect_assigned_vars(body, &mut mutated);
-        let mut loop_vars: Vec<String> = mutated
-            .into_iter()
-            .filter(|k| self.env.contains_key(k) && k != &iv_name)
-            .collect();
+        let mut loop_vars: Vec<String> =
+            mutated.into_iter().filter(|k| self.env.contains_key(k) && k != &iv_name).collect();
         loop_vars.sort();
 
         let preheader_bb = self.func.new_block();
@@ -2771,7 +3077,14 @@ impl<'a> Lowerer<'a> {
                 let et = lower_type(self.checked, &elem_ty).unwrap_or(IrType::I64);
                 let v = self
                     .func
-                    .push_inst(body_bb, Some(et), InstOp::ArrGet1 { arr, idx: iv_param })
+                    .push_inst(
+                        body_bb,
+                        Some(et),
+                        InstOp::ArrGet1 {
+                            arr,
+                            idx: iv_param,
+                        },
+                    )
                     .1
                     .unwrap();
                 self.env.insert(bname.clone(), EnvVal::Scalar(v));
@@ -2881,33 +3194,68 @@ impl<'a> Lowerer<'a> {
         Ok(true)
     }
 
-    fn writeback_collection_place(&mut self, place_ast: AstId, handle: ValId) -> Result<(), String> {
+    fn writeback_collection_place(
+        &mut self,
+        place_ast: AstId,
+        handle: ValId,
+    ) -> Result<(), String> {
         if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(place_ast) {
             if let Some(obj) = self.lower_expr(base_ast)? {
                 let op = if is_arena {
-                    InstOp::StoreArenaField { ptr: obj, slot_off: off, val: handle }
+                    InstOp::StoreArenaField {
+                        ptr: obj,
+                        slot_off: off,
+                        val: handle,
+                    }
                 } else {
-                    InstOp::StoreField { obj, slot_off: off, val: handle }
+                    InstOp::StoreField {
+                        obj,
+                        slot_off: off,
+                        val: handle,
+                    }
                 };
                 self.func.push_inst(self.cur_bb, None, op);
             }
             return Ok(());
         }
-        if let AstNode::FieldAccess { object, field } = *self.module.arena.get(place_ast)
-            && let AstNode::Index { object: arr_ast, index: idx_ast } = *self.module.arena.get(object)
+        if let AstNode::FieldAccess {
+            object,
+            field,
+        } = *self.module.arena.get(place_ast)
+            && let AstNode::Index {
+                object: arr_ast,
+                index: idx_ast,
+            } = *self.module.arena.get(object)
             && matches!(self.expr_type(arr_ast), Type::DynArray(_))
         {
             let fname = self.module.interner.resolve(field);
             let elem_ty = self.expr_type(object);
             if let Some((off, slots)) = self.field_offset(&elem_ty, fname)
-                && let (Some(arr), Some(idx)) = (self.lower_expr(arr_ast)?, self.lower_expr(idx_ast)?)
+                && let (Some(arr), Some(idx)) =
+                    (self.lower_expr(arr_ast)?, self.lower_expr(idx_ast)?)
             {
                 let ptr = self
                     .func
-                    .push_inst(self.cur_bb, Some(IrType::Ptr), InstOp::ElemAddr { arr, idx, stride_slots: slots })
+                    .push_inst(
+                        self.cur_bb,
+                        Some(IrType::Ptr),
+                        InstOp::ElemAddr {
+                            arr,
+                            idx,
+                            stride_slots: slots,
+                        },
+                    )
                     .1
                     .unwrap();
-                self.func.push_inst(self.cur_bb, None, InstOp::StoreOff { ptr, slot_off: off, val: handle });
+                self.func.push_inst(
+                    self.cur_bb,
+                    None,
+                    InstOp::StoreOff {
+                        ptr,
+                        slot_off: off,
+                        val: handle,
+                    },
+                );
             }
         }
         Ok(())
@@ -2971,8 +3319,14 @@ impl<'a> Lowerer<'a> {
         );
         let mut entry = key_vals;
         entry.extend_from_slice(&val_vals);
-        self.func
-            .push_inst(push_bb, None, InstOp::ArrayPush { arr: map, vals: entry });
+        self.func.push_inst(
+            push_bb,
+            None,
+            InstOp::ArrayPush {
+                arr: map,
+                vals: entry,
+            },
+        );
         self.func.set_term(
             push_bb,
             Terminator::Jump {
@@ -3035,19 +3389,24 @@ impl<'a> Lowerer<'a> {
                 .push_inst(
                     self.cur_bb,
                     Some(IrType::ArcHandle),
-                    InstOp::ArcAlloc { size_bytes },
+                    InstOp::ArcAlloc {
+                        size_bytes,
+                    },
                 )
                 .1
                 .unwrap()
         };
         let mut inited = vec![false; total_slots as usize];
         for &fid in self.module.arena.slice(fields) {
-            let AstNode::StructLitField { name, value } = *self.module.arena.get(fid) else {
+            let AstNode::StructLitField {
+                name,
+                value,
+            } = *self.module.arena.get(fid)
+            else {
                 return Ok(None);
             };
             let fname = self.module.interner.resolve(name);
-            let Some((_, off, fty, _)) = slot_offsets.iter().find(|(n, _, _, _)| n == fname)
-            else {
+            let Some((_, off, fty, _)) = slot_offsets.iter().find(|(n, _, _, _)| n == fname) else {
                 return Ok(None);
             };
             let vals = if matches!(fty, Type::Struct(_)) {
@@ -3110,7 +3469,10 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Option<Vec<ValId>>, String> {
         let mut arg_vals = Vec::new();
         if let Some(ref rty) = finfo.receiver_type
-            && let AstNode::FieldAccess { object, .. } = *self.module.arena.get(callee)
+            && let AstNode::FieldAccess {
+                object,
+                ..
+            } = *self.module.arena.get(callee)
         {
             if matches!(rty, Type::Struct(_)) {
                 let Some(vs) = self.lower_struct_expr(object)? else {
@@ -3126,7 +3488,11 @@ impl<'a> Lowerer<'a> {
         }
         let mut ordered = vec![None; finfo.params.len()];
         for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
-            let AstNode::CallArg { name, value } = *self.module.arena.get(aid) else {
+            let AstNode::CallArg {
+                name,
+                value,
+            } = *self.module.arena.get(aid)
+            else {
                 return Ok(None);
             };
             let pos = name
@@ -3200,7 +3566,10 @@ impl<'a> Lowerer<'a> {
         else {
             return Ok(None);
         };
-        let AstNode::Block { stmts } = *self.module.arena.get(body) else {
+        let AstNode::Block {
+            stmts,
+        } = *self.module.arena.get(body)
+        else {
             return Ok(None);
         };
         let stmt_slice = self.module.arena.slice(stmts);
@@ -3214,16 +3583,28 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         for &sid in &stmt_slice[..stmt_slice.len() - 1] {
-            if !matches!(*self.module.arena.get(sid), AstNode::VarDecl { init: Some(_), .. }) {
+            if !matches!(
+                *self.module.arena.get(sid),
+                AstNode::VarDecl {
+                    init: Some(_),
+                    ..
+                }
+            ) {
                 return Ok(None);
             }
         }
 
         let mut call_env: HashMap<String, EnvVal> = HashMap::new();
         if let Some(rid) = receiver
-            && let AstNode::Param { name, .. } = *self.module.arena.get(rid)
+            && let AstNode::Param {
+                name,
+                ..
+            } = *self.module.arena.get(rid)
             && let Some(ref rty) = f.receiver_type
-            && let AstNode::FieldAccess { object, .. } = *self.module.arena.get(callee)
+            && let AstNode::FieldAccess {
+                object,
+                ..
+            } = *self.module.arena.get(callee)
         {
             let ev = if matches!(rty, Type::Struct(_)) {
                 let Some(vs) = self.lower_struct_expr(object)? else {
@@ -3244,7 +3625,11 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         }
         for (param, &aid) in f.params.iter().zip(arg_slice.iter()) {
-            let AstNode::CallArg { value, .. } = *self.module.arena.get(aid) else {
+            let AstNode::CallArg {
+                value,
+                ..
+            } = *self.module.arena.get(aid)
+            else {
                 return Ok(None);
             };
             let ev = if matches!(param.ty, Type::Struct(_)) {
@@ -3289,9 +3674,23 @@ fn assign_to_bin(op: AssignOp) -> BinOp {
     }
 }
 
-fn to_cmp_op(op: BinOp, is_float: bool, is_unsigned: bool, l: ValId, r: ValId) -> Option<(CmpOp, ValId, ValId)> {
+fn to_cmp_op(
+    op: BinOp,
+    is_float: bool,
+    is_unsigned: bool,
+    l: ValId,
+    r: ValId,
+) -> Option<(CmpOp, ValId, ValId)> {
     match op {
-        BinOp::Eq => Some((if is_float { CmpOp::EqF64 } else { CmpOp::Eq }, l, r)),
+        BinOp::Eq => Some((
+            if is_float {
+                CmpOp::EqF64
+            } else {
+                CmpOp::Eq
+            },
+            l,
+            r,
+        )),
         BinOp::Ne => Some((CmpOp::Ne, l, r)),
         BinOp::Lt => Some((
             if is_float {

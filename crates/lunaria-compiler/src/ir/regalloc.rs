@@ -84,16 +84,34 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 record_def(res, pos, &mut start, &mut end);
             }
             match &inst.op {
-                InstOp::ArrHdr { len_val, .. }
-                | InstOp::LoadStr { len_val, .. } => record_def(*len_val, pos, &mut start, &mut end),
-                InstOp::MapGet { found_val, .. } => record_def(*found_val, pos, &mut start, &mut end),
-                InstOp::ArraySlice { out_meta, .. } => record_def(*out_meta, pos, &mut start, &mut end),
-                InstOp::ArrayLoad { extra_dsts, .. } => {
+                InstOp::ArrHdr {
+                    len_val,
+                    ..
+                }
+                | InstOp::LoadStr {
+                    len_val,
+                    ..
+                } => record_def(*len_val, pos, &mut start, &mut end),
+                InstOp::MapGet {
+                    found_val,
+                    ..
+                } => record_def(*found_val, pos, &mut start, &mut end),
+                InstOp::ArraySlice {
+                    out_meta,
+                    ..
+                } => record_def(*out_meta, pos, &mut start, &mut end),
+                InstOp::ArrayLoad {
+                    extra_dsts,
+                    ..
+                } => {
                     for &d in extra_dsts {
                         record_def(d, pos, &mut start, &mut end);
                     }
                 }
-                InstOp::Call { extra_rets, .. } => {
+                InstOp::Call {
+                    extra_rets,
+                    ..
+                } => {
                     for &d in extra_rets {
                         record_def(d, pos, &mut start, &mut end);
                     }
@@ -104,7 +122,10 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         }
 
         match &block.term {
-            Terminator::Jump { args, .. } => {
+            Terminator::Jump {
+                args,
+                ..
+            } => {
                 for &a in args {
                     record_use(a, pos, &mut start, &mut end);
                 }
@@ -120,7 +141,9 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     record_use(a, pos, &mut start, &mut end);
                 }
             }
-            Terminator::Return { vals } => {
+            Terminator::Return {
+                vals,
+            } => {
                 for &v in vals {
                     record_use(v, pos, &mut start, &mut end);
                 }
@@ -150,12 +173,22 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
             }
         };
         match &func.blocks[bb.0 as usize].term {
-            Terminator::Jump { target, .. } => check_backedge(*target),
-            Terminator::Branch { then_bb, else_bb, .. } => {
+            Terminator::Jump {
+                target,
+                ..
+            } => check_backedge(*target),
+            Terminator::Branch {
+                then_bb,
+                else_bb,
+                ..
+            } => {
                 check_backedge(*then_bb);
                 check_backedge(*else_bb);
             }
-            Terminator::Return { .. } | Terminator::Unreachable => {}
+            Terminator::Return {
+                ..
+            }
+            | Terminator::Unreachable => {}
         }
     }
 
@@ -163,7 +196,11 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
     // target.params[k], prefer assigning args[k] the same register as target.params[k].
     let mut hint_target: Vec<Option<ValId>> = vec![None; num_vals];
     for &bb in &rpo {
-        if let Terminator::Jump { target, args } = &func.blocks[bb.0 as usize].term {
+        if let Terminator::Jump {
+            target,
+            args,
+        } = &func.blocks[bb.0 as usize].term
+        {
             let params = &func.blocks[target.0 as usize].params;
             for (&p, &a) in params.iter().zip(args.iter()) {
                 if hint_target[a.0 as usize].is_none() {
@@ -219,7 +256,8 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
             && start[hval.0 as usize] < iv.start
             && {
                 let hr = val_regs[hval.0 as usize] as usize;
-                !in_use[hr] || (reg_owner[hr] == Some(hval) && last_real_use[hval.0 as usize] <= iv.start)
+                !in_use[hr]
+                    || (reg_owner[hr] == Some(hval) && last_real_use[hval.0 as usize] <= iv.start)
             }
         {
             val_regs[hval.0 as usize]
@@ -266,27 +304,61 @@ pub fn for_each_use(op: &InstOp, mut f: impl FnMut(ValId)) {
         InstOp::ConstI64(_)
         | InstOp::ConstF64(_)
         | InstOp::ConstBool(_)
-        | InstOp::ArrayNew { .. }
-        | InstOp::MapNew { .. }
-        | InstOp::LoadStr { .. }
+        | InstOp::ArrayNew {
+            ..
+        }
+        | InstOp::MapNew {
+            ..
+        }
+        | InstOp::LoadStr {
+            ..
+        }
         | InstOp::CtxPop
-        | InstOp::ArenaAlloc { .. }
-        | InstOp::ArcAlloc { .. }
+        | InstOp::ArenaAlloc {
+            ..
+        }
+        | InstOp::ArcAlloc {
+            ..
+        }
         | InstOp::Nop => {}
         InstOp::Copy(v)
-        | InstOp::AddI64Imm { lhs: v, .. }
-        | InstOp::Neg { val: v, .. }
+        | InstOp::AddI64Imm {
+            lhs: v,
+            ..
+        }
+        | InstOp::Neg {
+            val: v,
+            ..
+        }
         | InstOp::BitNot(v)
         | InstOp::Not(v)
-        | InstOp::FieldGet { base: v, .. }
-        | InstOp::ArrHdr { arr: v, .. }
-        | InstOp::LoadOff { ptr: v, .. }
-        | InstOp::LoadArenaField { ptr: v, .. }
-        | InstOp::LoadField { obj: v, .. }
+        | InstOp::FieldGet {
+            base: v,
+            ..
+        }
+        | InstOp::ArrHdr {
+            arr: v,
+            ..
+        }
+        | InstOp::LoadOff {
+            ptr: v,
+            ..
+        }
+        | InstOp::LoadArenaField {
+            ptr: v,
+            ..
+        }
+        | InstOp::LoadField {
+            obj: v,
+            ..
+        }
         | InstOp::CtxPush(v)
         | InstOp::Retain(v)
         | InstOp::Release(v) => f(*v),
-        InstOp::ArrayLen { arr, slice_meta } => {
+        InstOp::ArrayLen {
+            arr,
+            slice_meta,
+        } => {
             f(*arr);
             if let Some(m) = slice_meta {
                 f(*m);
@@ -338,64 +410,141 @@ pub fn for_each_use(op: &InstOp, mut f: impl FnMut(ValId)) {
                 f(*h);
             }
         }
-        InstOp::MapInsert { map, key, val } => {
+        InstOp::MapInsert {
+            map,
+            key,
+            val,
+        } => {
             f(*map);
             f(*key);
             f(*val);
         }
-        InstOp::MapGet { map, key, .. } => {
+        InstOp::MapGet {
+            map,
+            key,
+            ..
+        } => {
             f(*map);
             f(*key);
         }
-        InstOp::MapFind { map, key_vals, .. } => {
+        InstOp::MapFind {
+            map,
+            key_vals,
+            ..
+        } => {
             f(*map);
             for &v in key_vals {
                 f(v);
             }
         }
-        InstOp::CmpEqStr { lhs, rhs } => {
+        InstOp::CmpEqStr {
+            lhs,
+            rhs,
+        } => {
             f(lhs[0]);
             f(lhs[1]);
             f(rhs[0]);
             f(rhs[1]);
         }
-        InstOp::BinOp { lhs, rhs, .. }
-        | InstOp::Cmp { lhs, rhs, .. }
-        | InstOp::BoundsCheck { idx: lhs, len: rhs }
-        | InstOp::ArrGet1 { arr: lhs, idx: rhs }
-        | InstOp::ArrGet1Raw { data_ptr: lhs, idx: rhs }
-        | InstOp::ElemAddr { arr: lhs, idx: rhs, .. }
-        | InstOp::ElemAddrRaw { data_ptr: lhs, idx: rhs, .. }
-        | InstOp::StoreOff { ptr: lhs, val: rhs, .. }
-        | InstOp::CopySlots { dst_ptr: lhs, src_ptr: rhs, .. }
-        | InstOp::StoreArenaField { ptr: lhs, val: rhs, .. }
-        | InstOp::StoreField { obj: lhs, val: rhs, .. }
-        | InstOp::FieldSet { base: lhs, val: rhs, .. } => {
+        InstOp::BinOp {
+            lhs,
+            rhs,
+            ..
+        }
+        | InstOp::Cmp {
+            lhs,
+            rhs,
+            ..
+        }
+        | InstOp::BoundsCheck {
+            idx: lhs,
+            len: rhs,
+        }
+        | InstOp::ArrGet1 {
+            arr: lhs,
+            idx: rhs,
+        }
+        | InstOp::ArrGet1Raw {
+            data_ptr: lhs,
+            idx: rhs,
+        }
+        | InstOp::ElemAddr {
+            arr: lhs,
+            idx: rhs,
+            ..
+        }
+        | InstOp::ElemAddrRaw {
+            data_ptr: lhs,
+            idx: rhs,
+            ..
+        }
+        | InstOp::StoreOff {
+            ptr: lhs,
+            val: rhs,
+            ..
+        }
+        | InstOp::CopySlots {
+            dst_ptr: lhs,
+            src_ptr: rhs,
+            ..
+        }
+        | InstOp::StoreArenaField {
+            ptr: lhs,
+            val: rhs,
+            ..
+        }
+        | InstOp::StoreField {
+            obj: lhs,
+            val: rhs,
+            ..
+        }
+        | InstOp::FieldSet {
+            base: lhs,
+            val: rhs,
+            ..
+        } => {
             f(*lhs);
             f(*rhs);
         }
-        InstOp::ArrSet1 { arr, idx, val } => {
+        InstOp::ArrSet1 {
+            arr,
+            idx,
+            val,
+        } => {
             f(*arr);
             f(*idx);
             f(*val);
         }
-        InstOp::ArrSet1Raw { data_ptr, idx, val } => {
+        InstOp::ArrSet1Raw {
+            data_ptr,
+            idx,
+            val,
+        } => {
             f(*data_ptr);
             f(*idx);
             f(*val);
         }
-        InstOp::StructInit { fields, .. } => {
+        InstOp::StructInit {
+            fields,
+            ..
+        } => {
             for &v in fields {
                 f(v);
             }
         }
-        InstOp::ArrayPush { arr, vals } => {
+        InstOp::ArrayPush {
+            arr,
+            vals,
+        } => {
             f(*arr);
             for &v in vals {
                 f(v);
             }
         }
-        InstOp::Call { args, .. } => {
+        InstOp::Call {
+            args,
+            ..
+        } => {
             for &v in args {
                 f(v);
             }

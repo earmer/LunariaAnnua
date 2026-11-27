@@ -396,7 +396,7 @@ mod tests {
                 abc(ArrayPush, 0, 1, 1),
                 imm(1, 30),
                 abc(ArrayPush, 0, 1, 1),
-                abc(ArrHdr, 2, 0, 3),     // r2 = data_ptr, r3 = len (3)
+                abc(ArrHdr, 2, 0, 3), // r2 = data_ptr, r3 = len (3)
                 imm(4, 1),
                 abc(BoundsCheck, 4, 3, 0),
                 abc(ArrGet1Raw, 5, 2, 4), // r5 = 20
@@ -408,7 +408,7 @@ mod tests {
                 abc(ElemAddr, 10, 0, 9),  // r10 = &arr[0]
                 abc(CopySlots, 7, 10, 2), // overlapping copy: arr[1..3] = arr[0..2] -> [10, 10, 99]
                 imm(11, 2),
-                abc(ArrGet1, 12, 0, 11),  // r12 = 99
+                abc(ArrGet1, 12, 0, 11), // r12 = 99
                 abc(Retain, 0, 0, 0),
                 abc(Release, 0, 0, 0),
                 abc(Release, 0, 0, 0),

@@ -4,7 +4,6 @@
 
 pub mod arc_lower;
 pub mod checker;
-pub mod codegen;
 pub mod diagnostic;
 pub mod ir;
 pub mod regalloc;
@@ -17,8 +16,8 @@ use lunaria_vm::Module;
 
 pub use arc_lower::{FunctionArcResult, run_arc_for_program};
 pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo, check_program};
-pub use codegen::generate_module;
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
+pub use ir::generate_module;
 pub use regalloc::{RegAllocator, RegScope};
 pub use resolver::{LoadedModule, ModuleGraph, ModuleResolver};
 pub use types::{ModuleId, StructKind, Type, TypeDefId};
