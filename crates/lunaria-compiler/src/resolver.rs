@@ -268,6 +268,37 @@ pub fn abs_f32(x: f32) -> f32
     end
     return x
 end
+
+pub fn sqrt(x: f64) -> f64
+    return 0.0
+end
+pub fn sin(x: f64) -> f64
+    return 0.0
+end
+pub fn cos(x: f64) -> f64
+    return 0.0
+end
+pub fn tan(x: f64) -> f64
+    return 0.0
+end
+pub fn abs(x: f64) -> f64
+    return 0.0
+end
+pub fn floor(x: f64) -> f64
+    return 0.0
+end
+pub fn ceil(x: f64) -> f64
+    return 0.0
+end
+pub fn pow(x: f64, y: f64) -> f64
+    return 0.0
+end
+pub fn min(x: f64, y: f64) -> f64
+    return 0.0
+end
+pub fn max(x: f64, y: f64) -> f64
+    return 0.0
+end
 "#,
         ),
         "std.ui" => Some(
@@ -339,6 +370,24 @@ end
         "std.io" => Some(
             r#"
 pub fn println(msg: str)
+    return
+end
+pub fn print_i64(v: i64)
+    return
+end
+pub fn println_i64(v: i64)
+    return
+end
+pub fn print_f64(v: f64)
+    return
+end
+pub fn println_f64(v: f64)
+    return
+end
+pub fn print_str(msg: str)
+    return
+end
+pub fn println_str(msg: str)
     return
 end
 "#,

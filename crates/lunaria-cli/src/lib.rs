@@ -36,9 +36,9 @@ impl ModuleCompiler for LunariaCompiler {
     }
 }
 
-/// Creates a [`HotReloadRuntime`] pre-wired with [`LunariaCompiler`].
+/// Creates a [`HotReloadRuntime`] pre-wired with [`LunariaCompiler`] and standard library host functions.
 pub fn new_hot_reload_runtime() -> HotReloadRuntime<LunariaCompiler> {
-    HotReloadRuntime::new(LunariaCompiler)
+    HotReloadRuntime::with_stdlib(LunariaCompiler)
 }
 
 /// Options for `lunac build`.
@@ -269,6 +269,11 @@ pub fn run_file(opts: &RunOptions) -> Result<RunReport, CliError> {
         config.initial_fuel = fuel;
     }
     let mut vm = Vm::with_config(&module, config);
+    if !module.host_imports.is_empty() {
+        let mut hosts = lunaria_vm::HostRegistry::new();
+        lunaria_stdlib::register_stdlib(&mut hosts);
+        vm.bind_hosts(&hosts).map_err(CliError::Io)?;
+    }
     let status = vm.run(entry_pc);
     if status != VmStatus::Ok {
         return Err(CliError::RuntimeTrap {

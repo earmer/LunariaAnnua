@@ -70,6 +70,7 @@ pub fn lower_function(
     }
 
     let mut lowerer = Lowerer {
+        graph,
         checked,
         module,
         mod_id: f.module,
@@ -243,6 +244,7 @@ struct LoopInfo {
 }
 
 struct Lowerer<'a> {
+    graph: &'a ModuleGraph,
     checked: &'a CheckedProgram,
     module: &'a LoadedModule,
     mod_id: ModuleId,
@@ -2901,6 +2903,31 @@ impl<'a> Lowerer<'a> {
                         )
                         .1);
                 }
+                if let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id))
+                    && let Some(host_name) = host_import_name(self.graph, self.checked, target_fn)
+                {
+                    let finfo = self.checked.functions[target_fn.0].clone();
+                    let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
+                        return Ok(None);
+                    };
+                    let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+                        return Ok(None);
+                    };
+                    let res_ty = if matches!(finfo.ret, Type::Unit) {
+                        None
+                    } else {
+                        Some(ret_ty)
+                    };
+                    let (_, val) = self.func.push_inst(
+                        self.cur_bb,
+                        res_ty,
+                        InstOp::CallHost {
+                            name: host_name,
+                            args: arg_vals,
+                        },
+                    );
+                    return Ok(Some(val.unwrap_or_else(|| self.emit_const_i64(0))));
+                }
                 if let Some(v) = self.try_inline_leaf_call_scalar(expr_id, callee, args)? {
                     return Ok(Some(v));
                 }
@@ -3694,6 +3721,36 @@ impl<'a> Lowerer<'a> {
         self.env = saved_env;
         Ok(res)
     }
+}
+
+fn host_import_name(graph: &ModuleGraph, checked: &CheckedProgram, fid: FnId) -> Option<String> {
+    let f = &checked.functions[fid.0];
+    let m = graph.get(f.module);
+    if f.caps.iter().any(|c| {
+        matches!(c, lunaria_syntax::CapabilityKind::Custom(sym) if m.interner.resolve(*sym) == "host")
+    }) {
+        return Some(f.name.clone());
+    }
+    if m.is_builtin
+        && matches!(
+            (m.name.as_str(), f.name.as_str()),
+            (
+                "std.math",
+                "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "pow" | "min" | "max",
+            ) | (
+                "std.io",
+                "print_i64"
+                    | "println_i64"
+                    | "print_f64"
+                    | "println_f64"
+                    | "print_str"
+                    | "println_str",
+            )
+        )
+    {
+        return Some(format!("{}.{}", m.name, f.name));
+    }
+    None
 }
 
 fn assign_to_bin(op: AssignOp) -> BinOp {

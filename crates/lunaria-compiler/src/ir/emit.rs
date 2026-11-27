@@ -15,9 +15,21 @@ pub struct EmitContext<'a> {
     pub constants: &'a mut Vec<u64>,
     pub const_map: &'a mut HashMap<u64, u16>,
     pub fn_vm_index: &'a HashMap<FnId, usize>,
+    pub host_imports: &'a mut Vec<String>,
+    pub host_import_map: &'a mut HashMap<String, u16>,
 }
 
 impl<'a> EmitContext<'a> {
+    fn intern_host_import(&mut self, name: &str) -> Result<u16, String> {
+        if let Some(&idx) = self.host_import_map.get(name) {
+            return Ok(idx);
+        }
+        let idx = u16::try_from(self.host_imports.len())
+            .map_err(|_| "host import table overflow (> 65535 imports)".to_string())?;
+        self.host_imports.push(name.to_string());
+        self.host_import_map.insert(name.to_string(), idx);
+        Ok(idx)
+    }
     fn intern_const(&mut self, bits: u64) -> Result<u16, String> {
         if let Some(&idx) = self.const_map.get(&bits) {
             return Ok(idx);
@@ -557,7 +569,32 @@ pub fn emit_function(
                     let vm_idx = ctx.fn_vm_index[callee] as u8;
                     ctx.abc(Opcode::Call, arg_base, vm_idx, dst);
                     for &er in extra_rets {
-                        ctx.emit(Instruction::abc(Opcode::CtxPop, reg(er), 0, 0));
+                        ctx.abc(Opcode::CtxPop, reg(er), 0, 0);
+                    }
+                }
+                InstOp::CallHost {
+                    name,
+                    args,
+                } => {
+                    let arg_base = ra.max_stack_size;
+                    let slots = args.len().max(1) as u8;
+                    let needed = arg_base
+                        .checked_add(slots)
+                        .ok_or_else(|| "host call arguments exceed 255 registers".to_string())?;
+                    if needed > max_stack {
+                        max_stack = needed;
+                    }
+                    for (i, &a) in args.iter().enumerate() {
+                        let d = arg_base + i as u8;
+                        let s = reg(a);
+                        if d != s {
+                            ctx.abc(Opcode::Mov, d, s, 0);
+                        }
+                    }
+                    let hid = ctx.intern_host_import(name)?;
+                    ctx.emit(Instruction::ad(Opcode::CallHost, arg_base, hid));
+                    if inst.result.is_some() && dst != arg_base {
+                        ctx.abc(Opcode::Mov, dst, arg_base, 0);
                     }
                 }
                 InstOp::Retain(v) => {

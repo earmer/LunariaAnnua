@@ -145,3 +145,33 @@ fn cli_arg_parser_and_hot_reload_runtime() {
     let res = rt.execute("demo", 0).expect("run hot reloaded");
     assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
 }
+
+#[test]
+fn e2e_stdlib_math_io_and_custom_host_callbacks() {
+    let src = r#"
+import std.math
+import std.io
+
+@host
+fn add_bonus(x: f64, y: f64) -> i64
+    return 0
+end
+
+pub fn main() -> i64
+    let r = math.sqrt(81.0) + math.pow(2.0, 3.0)
+    io.println_f64(r)
+    return add_bonus(r, 25.0)
+end
+"#;
+    let mut rt = new_hot_reload_runtime();
+    rt.register_host_fn("add_bonus", |call| {
+        let a = call.arg_f64(0)?;
+        let b = call.arg_f64(1)?;
+        call.ret_i64((a + b) as i64)
+    });
+    let info = rt.compile_module("host_demo", src, Capabilities::default()).expect("compile host");
+    assert_eq!(info.generation, 1);
+    let res = rt.execute("host_demo", 0).expect("execute host");
+    // sqrt(81.0) = 9.0, pow(2.0, 3.0) = 8.0 -> r = 17 -> add_bonus(17, 25) = 42
+    assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
+}

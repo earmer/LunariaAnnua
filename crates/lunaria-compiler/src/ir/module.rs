@@ -14,6 +14,8 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
     let mut constants = Vec::new();
     let mut const_map = HashMap::new();
     let mut fn_vm_index = HashMap::new();
+    let mut host_imports = Vec::new();
+    let mut host_import_map = HashMap::new();
 
     // Reserve VM function indices for all user/builtin functions.
     // Index 0 is reserved for the entry thunk if `main` exists.
@@ -66,6 +68,8 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
             constants: &mut constants,
             const_map: &mut const_map,
             fn_vm_index: &fn_vm_index,
+            host_imports: &mut host_imports,
+            host_import_map: &mut host_import_map,
         };
         let max_stack = emit::emit_function(&mut emit_ctx, &ir_func, &ra)?;
         let vm_idx = fn_vm_index[&fn_id];
@@ -76,5 +80,7 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
         };
     }
 
-    Ok(Module::new(functions, constants, code))
+    let mut module = Module::new(functions, constants, code);
+    module.host_imports = host_imports;
+    Ok(module)
 }

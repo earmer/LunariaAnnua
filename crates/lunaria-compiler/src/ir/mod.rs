@@ -315,6 +315,10 @@ pub enum InstOp {
         args: Vec<ValId>,
         extra_rets: Vec<ValId>,
     },
+    CallHost {
+        name: String,
+        args: Vec<ValId>,
+    },
 
     // --- Borrow-by-Default ARC (inserted by Pass 4) ---
     Retain(ValId),
@@ -745,6 +749,10 @@ macro_rules! visit_inst_uses {
                 ..
             }
             | InstOp::Call {
+                args: fields,
+                ..
+            }
+            | InstOp::CallHost {
                 args: fields,
                 ..
             } => {
