@@ -236,6 +236,9 @@ impl<'a> Codegen<'a> {
             };
             return Ok(());
         }
+        if std::env::var_os("LUNARIA_NO_FALLBACK").is_some() {
+            return Err(format!("unsupported construct in `{}` (IR fallback hit)", f.name));
+        }
 
         let mut regs = RegAllocator::new();
 

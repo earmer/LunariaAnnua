@@ -150,7 +150,7 @@ pub enum InstOp {
         val: ValId,
     },
 
-    // --- Arrays & Internal Place Pointers ---
+    // --- Arrays, Slices, Maps, Strings & Internal Place Pointers ---
     ArrayNew {
         elem_slots: u8,
     },
@@ -160,7 +160,59 @@ pub enum InstOp {
     },
     ArrayLen {
         arr: ValId,
+        slice_meta: Option<ValId>,
     },
+    ArrayLoad {
+        arr: ValId,
+        slice_meta: Option<ValId>,
+        idx: ValId,
+        offset: u8,
+        extra_dsts: Vec<ValId>,
+    },
+    ArrayStore {
+        arr: ValId,
+        slice_meta: Option<ValId>,
+        idx: ValId,
+        offset: u8,
+        vals: Vec<ValId>,
+    },
+    ArraySlice {
+        arr: ValId,
+        slice_meta: Option<ValId>,
+        lo: Option<ValId>,
+        hi: Option<ValId>,
+        flags: u8,
+        out_meta: ValId,
+    },
+    MapNew {
+        val_slots: u8,
+        key_kind: u8,
+    },
+    MapInsert {
+        map: ValId,
+        key: ValId,
+        val: ValId,
+    },
+    MapGet {
+        map: ValId,
+        key: ValId,
+        found_val: ValId,
+    },
+    MapFind {
+        map: ValId,
+        key_vals: Vec<ValId>,
+        is_str: bool,
+    },
+    LoadStr {
+        text: String,
+        len_val: ValId,
+    },
+    CmpEqStr {
+        lhs: [ValId; 2],
+        rhs: [ValId; 2],
+    },
+    CtxPush(ValId),
+    CtxPop,
     /// Extracts `(data_ptr, len)` from an array header (0 FFI).
     /// Produces `data_ptr` as `inst.result`, and writes `len` to `len_val`.
     ArrHdr {
@@ -255,7 +307,7 @@ pub enum InstOp {
     Call {
         callee: FnId,
         args: Vec<ValId>,
-        ret_slots: u8,
+        extra_rets: Vec<ValId>,
     },
 
     // --- Borrow-by-Default ARC (inserted by Pass 4) ---

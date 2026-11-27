@@ -83,8 +83,22 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
             if let Some(res) = inst.result {
                 record_def(res, pos, &mut start, &mut end);
             }
-            if let InstOp::ArrHdr { len_val, .. } = inst.op {
-                record_def(len_val, pos, &mut start, &mut end);
+            match &inst.op {
+                InstOp::ArrHdr { len_val, .. }
+                | InstOp::LoadStr { len_val, .. } => record_def(*len_val, pos, &mut start, &mut end),
+                InstOp::MapGet { found_val, .. } => record_def(*found_val, pos, &mut start, &mut end),
+                InstOp::ArraySlice { out_meta, .. } => record_def(*out_meta, pos, &mut start, &mut end),
+                InstOp::ArrayLoad { extra_dsts, .. } => {
+                    for &d in extra_dsts {
+                        record_def(d, pos, &mut start, &mut end);
+                    }
+                }
+                InstOp::Call { extra_rets, .. } => {
+                    for &d in extra_rets {
+                        record_def(d, pos, &mut start, &mut end);
+                    }
+                }
+                _ => {}
             }
             pos += 1;
         }
@@ -253,6 +267,9 @@ pub fn for_each_use(op: &InstOp, mut f: impl FnMut(ValId)) {
         | InstOp::ConstF64(_)
         | InstOp::ConstBool(_)
         | InstOp::ArrayNew { .. }
+        | InstOp::MapNew { .. }
+        | InstOp::LoadStr { .. }
+        | InstOp::CtxPop
         | InstOp::ArenaAlloc { .. }
         | InstOp::ArcAlloc { .. }
         | InstOp::Nop => {}
@@ -262,13 +279,86 @@ pub fn for_each_use(op: &InstOp, mut f: impl FnMut(ValId)) {
         | InstOp::BitNot(v)
         | InstOp::Not(v)
         | InstOp::FieldGet { base: v, .. }
-        | InstOp::ArrayLen { arr: v }
         | InstOp::ArrHdr { arr: v, .. }
         | InstOp::LoadOff { ptr: v, .. }
         | InstOp::LoadArenaField { ptr: v, .. }
         | InstOp::LoadField { obj: v, .. }
+        | InstOp::CtxPush(v)
         | InstOp::Retain(v)
         | InstOp::Release(v) => f(*v),
+        InstOp::ArrayLen { arr, slice_meta } => {
+            f(*arr);
+            if let Some(m) = slice_meta {
+                f(*m);
+            }
+        }
+        InstOp::ArrayLoad {
+            arr,
+            slice_meta,
+            idx,
+            ..
+        } => {
+            f(*arr);
+            if let Some(m) = slice_meta {
+                f(*m);
+            }
+            f(*idx);
+        }
+        InstOp::ArrayStore {
+            arr,
+            slice_meta,
+            idx,
+            vals,
+            ..
+        } => {
+            f(*arr);
+            if let Some(m) = slice_meta {
+                f(*m);
+            }
+            f(*idx);
+            for &v in vals {
+                f(v);
+            }
+        }
+        InstOp::ArraySlice {
+            arr,
+            slice_meta,
+            lo,
+            hi,
+            ..
+        } => {
+            f(*arr);
+            if let Some(m) = slice_meta {
+                f(*m);
+            }
+            if let Some(l) = lo {
+                f(*l);
+            }
+            if let Some(h) = hi {
+                f(*h);
+            }
+        }
+        InstOp::MapInsert { map, key, val } => {
+            f(*map);
+            f(*key);
+            f(*val);
+        }
+        InstOp::MapGet { map, key, .. } => {
+            f(*map);
+            f(*key);
+        }
+        InstOp::MapFind { map, key_vals, .. } => {
+            f(*map);
+            for &v in key_vals {
+                f(v);
+            }
+        }
+        InstOp::CmpEqStr { lhs, rhs } => {
+            f(lhs[0]);
+            f(lhs[1]);
+            f(rhs[0]);
+            f(rhs[1]);
+        }
         InstOp::BinOp { lhs, rhs, .. }
         | InstOp::Cmp { lhs, rhs, .. }
         | InstOp::BoundsCheck { idx: lhs, len: rhs }

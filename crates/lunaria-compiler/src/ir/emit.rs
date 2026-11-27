@@ -29,6 +29,18 @@ impl<'a> EmitContext<'a> {
         Ok(idx)
     }
 
+    fn intern_string(&mut self, value: &str) -> Result<u16, String> {
+        let index = u16::try_from(self.constants.len())
+            .map_err(|_| "constant pool overflow (> 65535 constants)".to_string())?;
+        self.constants.push(value.len() as u64);
+        for chunk in value.as_bytes().chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.constants.push(u64::from_le_bytes(word));
+        }
+        Ok(index)
+    }
+
     fn emit(&mut self, insn: Instruction) -> usize {
         let pc = self.code.len();
         self.code.push(insn);
@@ -153,8 +165,153 @@ pub fn emit_function(
                 InstOp::ArrayNew { elem_slots } => {
                     ctx.emit(Instruction::abc(Opcode::ArrayNew, dst, *elem_slots, 0));
                 }
-                InstOp::ArrayLen { arr } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, reg(*arr), 0));
+                InstOp::ArrayLen { arr, slice_meta } => {
+                    if let Some(meta) = slice_meta {
+                        let tmp = ra.max_stack_size;
+                        max_stack = max_stack.max(tmp.saturating_add(2));
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
+                        ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, tmp, 1));
+                    } else {
+                        ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, reg(*arr), 0));
+                    }
+                }
+                InstOp::ArrayLoad {
+                    arr,
+                    slice_meta,
+                    idx,
+                    offset,
+                    extra_dsts,
+                } => {
+                    let width = (1 + extra_dsts.len()) as u8;
+                    let tmp_base = ra.max_stack_size;
+                    let obj_reg = if let Some(meta) = slice_meta {
+                        let s = tmp_base;
+                        ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
+                        s
+                    } else {
+                        reg(*arr)
+                    };
+                    let out_base = tmp_base + if slice_meta.is_some() { 2 } else { 0 };
+                    max_stack = max_stack.max(out_base.saturating_add(width));
+                    ctx.emit(Instruction::abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx)));
+                    ctx.emit(Instruction::abc(
+                        Opcode::Nop,
+                        width,
+                        *offset,
+                        u8::from(slice_meta.is_some()),
+                    ));
+                    ctx.emit(Instruction::abc(Opcode::Mov, dst, out_base, 0));
+                    for (i, &ed) in extra_dsts.iter().enumerate() {
+                        ctx.emit(Instruction::abc(Opcode::Mov, reg(ed), out_base + 1 + i as u8, 0));
+                    }
+                }
+                InstOp::ArrayStore {
+                    arr,
+                    slice_meta,
+                    idx,
+                    offset,
+                    vals,
+                } => {
+                    let width = vals.len() as u8;
+                    let tmp_base = ra.max_stack_size;
+                    let obj_reg = if let Some(meta) = slice_meta {
+                        let s = tmp_base;
+                        ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
+                        s
+                    } else {
+                        reg(*arr)
+                    };
+                    let val_base = tmp_base + if slice_meta.is_some() { 2 } else { 0 };
+                    max_stack = max_stack.max(val_base.saturating_add(width));
+                    for (i, &v) in vals.iter().enumerate() {
+                        ctx.emit(Instruction::abc(Opcode::Mov, val_base + i as u8, reg(v), 0));
+                    }
+                    ctx.emit(Instruction::abc(Opcode::ArrayStore, val_base, obj_reg, reg(*idx)));
+                    ctx.emit(Instruction::abc(
+                        Opcode::Nop,
+                        width,
+                        *offset,
+                        u8::from(slice_meta.is_some()),
+                    ));
+                }
+                InstOp::ArraySlice {
+                    arr,
+                    slice_meta,
+                    lo,
+                    hi,
+                    flags,
+                    out_meta,
+                } => {
+                    let tmp = ra.max_stack_size;
+                    let obj_reg = if let Some(meta) = slice_meta {
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
+                        tmp
+                    } else {
+                        reg(*arr)
+                    };
+                    let b_base = tmp + if slice_meta.is_some() { 2 } else { 0 };
+                    let bounds_reg = if let (Some(l), Some(h)) = (lo, hi) {
+                        ctx.emit(Instruction::abc(Opcode::Mov, b_base, reg(*l), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, b_base + 1, reg(*h), 0));
+                        b_base
+                    } else {
+                        0
+                    };
+                    let out_base = b_base + if lo.is_some() { 2 } else { 0 };
+                    max_stack = max_stack.max(out_base.saturating_add(2));
+                    ctx.emit(Instruction::abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg));
+                    ctx.emit(Instruction::abc(Opcode::Nop, *flags, 0, 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, dst, out_base, 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*out_meta), out_base + 1, 0));
+                }
+                InstOp::MapNew { val_slots, key_kind } => {
+                    ctx.emit(Instruction::abc(Opcode::MapNew, dst, *val_slots, *key_kind));
+                }
+                InstOp::MapInsert { map, key, val } => {
+                    ctx.emit(Instruction::abc(Opcode::MapInsert, reg(*map), reg(*key), reg(*val)));
+                }
+                InstOp::MapGet { map, key, found_val } => {
+                    let pair = ra.max_stack_size;
+                    max_stack = max_stack.max(pair.saturating_add(2));
+                    ctx.emit(Instruction::abc(Opcode::MapGet, pair, reg(*map), reg(*key)));
+                    ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*found_val), pair + 1, 0));
+                }
+                InstOp::MapFind { map, key_vals, is_str } => {
+                    let k_base = ra.max_stack_size;
+                    max_stack = max_stack.max(k_base.saturating_add(key_vals.len() as u8));
+                    for (i, &kv) in key_vals.iter().enumerate() {
+                        ctx.emit(Instruction::abc(Opcode::Mov, k_base + i as u8, reg(kv), 0));
+                    }
+                    ctx.emit(Instruction::abc(Opcode::MapFind, dst, reg(*map), k_base));
+                    ctx.emit(Instruction::abc(Opcode::Nop, u8::from(*is_str), 0, 0));
+                }
+                InstOp::LoadStr { text, len_val } => {
+                    let c = ctx.intern_string(text)?;
+                    let pair = ra.max_stack_size;
+                    max_stack = max_stack.max(pair.saturating_add(2));
+                    ctx.emit(Instruction::ad(Opcode::LoadStr, pair, c));
+                    ctx.emit(Instruction::abc(Opcode::Mov, dst, pair, 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*len_val), pair + 1, 0));
+                }
+                InstOp::CmpEqStr { lhs, rhs } => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(4));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(lhs[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(lhs[1]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(rhs[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 3, reg(rhs[1]), 0));
+                    ctx.emit(Instruction::abc(Opcode::CmpEqStr, dst, tmp, tmp + 2));
+                }
+                InstOp::CtxPush(v) => {
+                    ctx.emit(Instruction::abc(Opcode::CtxPush, reg(*v), 0, 0));
+                }
+                InstOp::CtxPop => {
+                    ctx.emit(Instruction::abc(Opcode::CtxPop, dst, 0, 0));
                 }
                 InstOp::ArrHdr { arr, len_val } => {
                     ctx.emit(Instruction::abc(Opcode::ArrHdr, dst, reg(*arr), reg(*len_val)));
@@ -225,12 +382,10 @@ pub fn emit_function(
                     size_bytes,
                     align_shift,
                 } => {
-                    let s_reg = max_stack;
-                    let a_reg = max_stack.saturating_add(1);
-                    max_stack = max_stack.saturating_add(2);
+                    let s_reg = ra.max_stack_size;
+                    max_stack = max_stack.max(s_reg.saturating_add(1));
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.emit_int(a_reg, i64::from(*align_shift))?;
-                    ctx.emit(Instruction::abc(Opcode::ArenaAlloc, dst, s_reg, a_reg));
+                    ctx.emit(Instruction::abc(Opcode::ArenaAlloc, dst, s_reg, *align_shift));
                 }
                 InstOp::LoadArenaField { ptr, slot_off } => {
                     ctx.emit(Instruction::abc(Opcode::LoadArenaField, dst, reg(*ptr), *slot_off));
@@ -255,7 +410,7 @@ pub fn emit_function(
                 InstOp::StoreField { obj, slot_off, val } => {
                     ctx.emit(Instruction::abc(Opcode::StoreField, reg(*val), reg(*obj), *slot_off));
                 }
-                InstOp::Call { callee, args, .. } => {
+                InstOp::Call { callee, args, extra_rets } => {
                     let arg_base = ra.max_stack_size;
                     let needed = arg_base
                         .checked_add(args.len() as u8)
@@ -272,6 +427,9 @@ pub fn emit_function(
                     }
                     let vm_idx = ctx.fn_vm_index[callee] as u8;
                     ctx.emit(Instruction::abc(Opcode::Call, arg_base, vm_idx, dst));
+                    for &er in extra_rets {
+                        ctx.emit(Instruction::abc(Opcode::CtxPop, reg(er), 0, 0));
+                    }
                 }
                 InstOp::Retain(v) => {
                     ctx.emit(Instruction::abc(Opcode::Retain, reg(*v), 0, 0));

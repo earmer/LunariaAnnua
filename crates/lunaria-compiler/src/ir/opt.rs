@@ -659,7 +659,10 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                 && func.val_types[res.0 as usize].is_arc()
                 && matches!(
                     inst.op,
-                    InstOp::ArrayNew { .. } | InstOp::ArcAlloc { .. } | InstOp::Call { .. }
+                    InstOp::ArrayNew { .. }
+                        | InstOp::MapNew { .. }
+                        | InstOp::ArcAlloc { .. }
+                        | InstOp::Call { .. }
                 )
             {
                 owned_vals.push((res, bb));
@@ -706,6 +709,9 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
             | InstOp::ConstF64(_)
             | InstOp::ConstBool(_)
             | InstOp::ArrayNew { .. }
+            | InstOp::MapNew { .. }
+            | InstOp::LoadStr { .. }
+            | InstOp::CtxPop
             | InstOp::ArenaAlloc { .. }
             | InstOp::ArcAlloc { .. }
             | InstOp::Nop => {}
@@ -715,13 +721,86 @@ fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
             | InstOp::BitNot(v)
             | InstOp::Not(v)
             | InstOp::FieldGet { base: v, .. }
-            | InstOp::ArrayLen { arr: v }
             | InstOp::ArrHdr { arr: v, .. }
             | InstOp::LoadOff { ptr: v, .. }
             | InstOp::LoadArenaField { ptr: v, .. }
             | InstOp::LoadField { obj: v, .. }
+            | InstOp::CtxPush(v)
             | InstOp::Retain(v)
             | InstOp::Release(v) => r(v),
+            InstOp::ArrayLen { arr, slice_meta } => {
+                r(arr);
+                if let Some(m) = slice_meta {
+                    r(m);
+                }
+            }
+            InstOp::ArrayLoad {
+                arr,
+                slice_meta,
+                idx,
+                ..
+            } => {
+                r(arr);
+                if let Some(m) = slice_meta {
+                    r(m);
+                }
+                r(idx);
+            }
+            InstOp::ArrayStore {
+                arr,
+                slice_meta,
+                idx,
+                vals,
+                ..
+            } => {
+                r(arr);
+                if let Some(m) = slice_meta {
+                    r(m);
+                }
+                r(idx);
+                for v in vals {
+                    r(v);
+                }
+            }
+            InstOp::ArraySlice {
+                arr,
+                slice_meta,
+                lo,
+                hi,
+                ..
+            } => {
+                r(arr);
+                if let Some(m) = slice_meta {
+                    r(m);
+                }
+                if let Some(l) = lo {
+                    r(l);
+                }
+                if let Some(h) = hi {
+                    r(h);
+                }
+            }
+            InstOp::MapInsert { map, key, val } => {
+                r(map);
+                r(key);
+                r(val);
+            }
+            InstOp::MapGet { map, key, .. } => {
+                r(map);
+                r(key);
+            }
+            InstOp::MapFind { map, key_vals, .. } => {
+                r(map);
+                for v in key_vals {
+                    r(v);
+                }
+            }
+            InstOp::CmpEqStr { lhs, rhs } => {
+                r(&mut lhs[0]);
+                r(&mut lhs[1]);
+                r(&mut rhs[0]);
+                r(&mut rhs[1]);
+            }
             InstOp::BinOp { lhs, rhs, .. }
             | InstOp::Cmp { lhs, rhs, .. }
             | InstOp::BoundsCheck { idx: lhs, len: rhs }

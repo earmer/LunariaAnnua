@@ -87,11 +87,28 @@ fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
     match ty {
         Type::Unit => Some(IrType::Unit),
         Type::Bool => Some(IrType::Bool),
-        Type::I32 | Type::I64 => Some(IrType::I64),
-        Type::U8 | Type::U64 => Some(IrType::U64),
+        Type::I32 | Type::I64 | Type::Enum(_) | Type::Result(_) | Type::Fn { .. } | Type::Weak(_) | Type::Interface(_) | Type::BuiltinNamed(_) | Type::Unknown => Some(IrType::I64),
+        Type::U8 | Type::U64 | Type::Rid => Some(IrType::U64),
         Type::F32 | Type::F64 => Some(IrType::F64),
-        Type::DynArray(_) | Type::RefStruct(_) => Some(IrType::ArcHandle),
+        Type::DynArray(_) | Type::RefStruct(_) | Type::Map(_, _) => Some(IrType::ArcHandle),
         Type::ArenaStruct(_) => Some(IrType::ArenaPtr),
+        Type::Optional(inner) => {
+            let w = lower_type(checked, inner)?.slots().max(1).saturating_add(1);
+            Some(IrType::Struct {
+                def: crate::types::TypeDefId {
+                    module: ModuleId(0),
+                    index: usize::MAX - 1,
+                },
+                slots: w,
+            })
+        }
+        Type::Slice(_) | Type::Str => Some(IrType::Struct {
+            def: crate::types::TypeDefId {
+                module: ModuleId(0),
+                index: usize::MAX,
+            },
+            slots: 2,
+        }),
         Type::Struct(id) => {
             let s = checked.get_struct(*id)?;
             let slots = s.fields.len() as u8;
@@ -121,6 +138,20 @@ impl EnvVal {
 
 fn bind_param(func: &mut IrFunc, checked: &CheckedProgram, ty: &Type) -> Option<EnvVal> {
     match ty {
+        Type::Slice(_) => {
+            let arr = func.new_val(IrType::I64, DEF_PARAM);
+            let meta = func.new_val(IrType::I64, DEF_PARAM);
+            func.params.push((arr, IrType::I64, false));
+            func.params.push((meta, IrType::I64, false));
+            Some(EnvVal::Struct(vec![arr, meta]))
+        }
+        Type::Str => {
+            let ptr = func.new_val(IrType::I64, DEF_PARAM);
+            let len = func.new_val(IrType::I64, DEF_PARAM);
+            func.params.push((ptr, IrType::I64, false));
+            func.params.push((len, IrType::I64, false));
+            Some(EnvVal::Struct(vec![ptr, len]))
+        }
         Type::Struct(id) => {
             let s = checked.get_struct(*id)?;
             let mut vals = Vec::with_capacity(s.fields.len());
@@ -204,7 +235,7 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::Assign { target, .. } => {
                 match *self.module.arena.get(target) {
-                    AstNode::Ident(sym) => {
+            AstNode::Ident(sym) => {
                         out.insert(self.module.interner.resolve(sym).to_string());
                     }
                     AstNode::FieldAccess { object, .. } => {
@@ -235,25 +266,131 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn type_slots(&self, ty: &Type) -> u8 {
+        match ty {
+            Type::Unit => 0,
+            Type::Slice(_) | Type::Str => 2,
+            Type::Optional(inner) => self.type_slots(inner).max(1).saturating_add(1),
+            Type::Struct(id) => self
+                .checked
+                .get_struct(*id)
+                .map(|s| {
+                    s.fields
+                        .iter()
+                        .fold(0u8, |acc, f| acc.saturating_add(self.type_slots(&f.ty).max(1)))
+                        .max(1)
+                })
+                .unwrap_or(1),
+            _ => 1,
+        }
+    }
+
     fn field_offset(&self, ty: &Type, name: &str) -> Option<(u8, u8)> {
         let id = match ty {
-            Type::Struct(id) | Type::ArenaStruct(id) => *id,
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
             _ => return None,
         };
         let s = self.checked.get_struct(id)?;
-        let slots = s.fields.len() as u8;
-        let pos = s.fields.iter().position(|f| f.name == name)? as u8;
-        Some((pos, slots))
+        let mut total = 0u8;
+        let mut found = None;
+        for f in &s.fields {
+            if f.name == name {
+                found = Some(total);
+            }
+            total = total.saturating_add(self.type_slots(&f.ty).max(1));
+        }
+        found.map(|off| (off, total.max(1)))
+    }
+
+    /// Resolves a chain of `FieldAccess` on a local `EnvVal::Struct` into `(root_var_name, total_slot_off)`.
+    fn resolve_local_struct_field(&self, expr_id: AstId) -> Option<(String, u8)> {
+        let AstNode::FieldAccess { object, field } = *self.module.arena.get(expr_id) else {
+            return None;
+        };
+        let fname = self.module.interner.resolve(field);
+        let obj_ty = self.expr_type(object);
+        if !matches!(obj_ty, Type::Struct(_)) {
+            return None;
+        }
+        let (off, _) = self.field_offset(&obj_ty, fname)?;
+        match *self.module.arena.get(object) {
+            AstNode::Ident(sym) => {
+                let name = self.module.interner.resolve(sym).to_string();
+                if matches!(self.env.get(&name), Some(EnvVal::Struct(_))) {
+                    Some((name, off))
+                } else {
+                    None
+                }
+            }
+            AstNode::FieldAccess { .. } => {
+                let (root, base_off) = self.resolve_local_struct_field(object)?;
+                Some((root, base_off + off))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a chain of `FieldAccess` on a `RefStruct` or `ArenaStruct` into `(base_obj_ast, total_slot_off, is_arena)`.
+    fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, u8, bool)> {
+        let AstNode::FieldAccess { object, field } = *self.module.arena.get(expr_id) else {
+            return None;
+        };
+        let fname = self.module.interner.resolve(field);
+        let obj_ty = self.expr_type(object);
+        let (off, _) = self.field_offset(&obj_ty, fname)?;
+        if matches!(obj_ty, Type::RefStruct(_) | Type::ArenaStruct(_)) {
+            return Some((object, off, matches!(obj_ty, Type::ArenaStruct(_))));
+        }
+        if let Some((base, base_off, is_arena)) = self.resolve_mem_field(object) {
+            return Some((base, base_off + off, is_arena));
+        }
+        None
     }
 
     fn lower_struct_expr(&mut self, expr_id: AstId) -> Result<Option<Vec<ValId>>, String> {
         match *self.module.arena.get(expr_id) {
+            AstNode::NilLit => {
+                let ty = self.expr_type(expr_id);
+                if let Type::Optional(inner) = ty {
+                    let w = self.type_slots(&inner).max(1) as usize + 1;
+                    let mut vals = Vec::with_capacity(w);
+                    for _ in 0..w {
+                        vals.push(self.emit_const_i64(0));
+                    }
+                    return Ok(Some(vals));
+                }
+                Ok(None)
+            }
+            AstNode::StrLit(sym) => {
+                let text = self.module.interner.resolve(sym).to_string();
+                let len_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                let (iid, Some(ptr)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(IrType::I64),
+                    InstOp::LoadStr { text, len_val },
+                ) else {
+                    return Ok(None);
+                };
+                self.func.val_defs[len_val.0 as usize] = iid;
+                Ok(Some(vec![ptr, len_val]))
+            }
             AstNode::Ident(sym) => {
                 let name = self.module.interner.resolve(sym);
                 match self.env.get(name) {
                     Some(EnvVal::Struct(vs)) => Ok(Some(vs.clone())),
-                    _ => Ok(None),
+            _ => Ok(None),
                 }
+            }
+            AstNode::FieldAccess { .. } => {
+                if let Some((oname, off)) = self.resolve_local_struct_field(expr_id)
+                    && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
+                {
+                    let w = self.type_slots(&self.expr_type(expr_id)).max(1) as usize;
+                    if (off as usize) + w <= vs.len() {
+                        return Ok(Some(vs[off as usize..off as usize + w].to_vec()));
+                    }
+                }
+                Ok(None)
             }
             AstNode::StructLit { fields, .. } => {
                 let id = match self.expr_type(expr_id) {
@@ -263,20 +400,34 @@ impl<'a> Lowerer<'a> {
                 let Some(s) = self.checked.get_struct(id) else {
                     return Ok(None);
                 };
-                let mut vals: Vec<Option<ValId>> = vec![None; s.fields.len()];
+                let total_slots = self.type_slots(&Type::Struct(id)) as usize;
+                let mut vals: Vec<Option<ValId>> = vec![None; total_slots];
                 for &fid in self.module.arena.slice(fields) {
                     let AstNode::StructLitField { name, value } = *self.module.arena.get(fid)
                     else {
                         return Ok(None);
                     };
                     let fname = self.module.interner.resolve(name);
-                    let Some(pos) = s.fields.iter().position(|f| f.name == fname) else {
+                    let Some((off, _)) = self.field_offset(&Type::Struct(id), fname) else {
                         return Ok(None);
                     };
-                    let Some(v) = self.lower_expr(value)? else {
+                    let Some(finfo) = s.fields.iter().find(|f| f.name == fname) else {
                         return Ok(None);
                     };
-                    vals[pos] = Some(v);
+                    let fvals = if self.type_slots(&finfo.ty) > 1 {
+                        let Some(vs) = self.lower_struct_expr(value)? else {
+                            return Ok(None);
+                        };
+                        vs
+                    } else {
+                        let Some(v) = self.lower_expr(value)? else {
+                            return Ok(None);
+                        };
+                        vec![v]
+                    };
+                    for (i, v) in fvals.into_iter().enumerate() {
+                        vals[off as usize + i] = Some(v);
+                    }
                 }
                 let mut out = Vec::with_capacity(vals.len());
                 for v in vals {
@@ -292,32 +443,307 @@ impl<'a> Lowerer<'a> {
                 args,
                 trailing_block: None,
             } => {
-                if let AstNode::Ident(sym) = *self.module.arena.get(callee)
-                    && self.module.interner.resolve(sym) == "arena_alloc"
+                // `m.get(k)` -> Optional<V> (`[tag, val_slots...]`)
+                if let AstNode::FieldAccess { object, field } = *self.module.arena.get(callee)
+                    && self.module.interner.resolve(field) == "get"
+                    && let Type::Map(key_ty, val_ty) = self.expr_type(object)
                     && let [arg] = self.module.arena.slice(args)
-                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && let AstNode::CallArg { value: key_ast, .. } = *self.module.arena.get(*arg)
                 {
-                    return self.lower_struct_expr(value);
+                    let Some(map) = self.lower_expr(object)? else {
+                        return Ok(None);
+                    };
+                    let Some(kvals) = self.lower_any_vals(key_ast, &key_ty)? else {
+                        return Ok(None);
+                    };
+                    let key_w = self.type_slots(&key_ty);
+                    let val_w = self.type_slots(&val_ty).max(1) as usize;
+                    let idx = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::MapFind {
+                                map,
+                                key_vals: kvals,
+                                is_str: *key_ty == Type::Str,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    let neg1 = self.emit_const_i64(-1);
+                    let missing = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::Bool),
+                            InstOp::Cmp {
+                                op: CmpOp::Eq,
+                                lhs: idx,
+                                rhs: neg1,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    let miss_bb = self.func.new_block();
+                    let hit_bb = self.func.new_block();
+                    let merge_bb = self.func.new_block();
+                    self.func.set_term(
+                        self.cur_bb,
+                        Terminator::Branch {
+                            cond: missing,
+                            then_bb: miss_bb,
+                            then_args: Vec::new(),
+                            else_bb: hit_bb,
+                            else_args: Vec::new(),
+                        },
+                    );
+                    let mut miss_args = Vec::with_capacity(1 + val_w);
+                    for _ in 0..1 + val_w {
+                        miss_args.push(self.func.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
+                    }
+                    self.func.set_term(
+                        miss_bb,
+                        Terminator::Jump {
+                            target: merge_bb,
+                            args: miss_args,
+                        },
+                    );
+                    let one = self.func.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
+                    let mut extra_dsts = Vec::with_capacity(val_w.saturating_sub(1));
+                    for _ in 1..val_w {
+                        extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
+                    }
+                    let (iid, Some(first)) = self.func.push_inst(
+                        hit_bb,
+                        Some(IrType::I64),
+                        InstOp::ArrayLoad {
+                            arr: map,
+                            slice_meta: None,
+                            idx,
+                            offset: key_w,
+                            extra_dsts: extra_dsts.clone(),
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    for &d in &extra_dsts {
+                        self.func.val_defs[d.0 as usize] = iid;
+                    }
+                    let mut hit_args = vec![one, first];
+                    hit_args.extend(extra_dsts);
+                    self.func.set_term(
+                        hit_bb,
+                        Terminator::Jump {
+                            target: merge_bb,
+                            args: hit_args,
+                        },
+                    );
+                    let mut out = Vec::with_capacity(1 + val_w);
+                    for _ in 0..1 + val_w {
+                        out.push(self.func.add_block_param(merge_bb, IrType::I64));
+                    }
+                    self.cur_bb = merge_bb;
+                    return Ok(Some(out));
                 }
-                self.try_inline_leaf_call_struct(expr_id, callee, args)
-            }
-            AstNode::Index { object, index } => {
-                let Type::DynArray(elem) = self.expr_type(object) else {
+                if let Some(vs) = self.try_inline_leaf_call_struct(expr_id, callee, args)? {
+                    return Ok(Some(vs));
+                }
+                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
                     return Ok(None);
                 };
-                let Type::Struct(id) = *elem else {
+                let finfo = self.checked.functions[target_fn.0].clone();
+                let ret_slots = self.type_slots(&finfo.ret);
+                if ret_slots <= 1 {
+                    return Ok(None);
+                }
+                let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+                    return Ok(None);
+                };
+                let mut extra_rets = Vec::with_capacity((ret_slots - 1) as usize);
+                for _ in 1..ret_slots {
+                    extra_rets.push(self.func.new_val(IrType::I64, DEF_PARAM));
+                }
+                let first_ty = IrType::I64;
+                let (iid, Some(first_val)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(first_ty),
+                    InstOp::Call {
+                        callee: finfo.id,
+                        args: arg_vals,
+                        extra_rets: extra_rets.clone(),
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                for &er in &extra_rets {
+                    self.func.val_defs[er.0 as usize] = iid;
+                }
+                let mut out = Vec::with_capacity(ret_slots as usize);
+                out.push(first_val);
+                out.extend(extra_rets);
+                Ok(Some(out))
+            }
+            AstNode::ArrayLit { elems } => {
+                let Type::Slice(elem) = self.expr_type(expr_id) else {
+                    return Ok(None);
+                };
+                let Some(et) = lower_type(self.checked, &elem) else {
+                    return Ok(None);
+                };
+                let arr = self
+                    .func
+                    .push_inst(
+                        self.cur_bb,
+                        Some(IrType::ArcHandle),
+                        InstOp::ArrayNew {
+                            elem_slots: et.slots().max(1),
+                        },
+                    )
+                    .1
+                    .unwrap();
+                for &eid in self.module.arena.slice(elems) {
+                    let vals = if self.type_slots(&elem) > 1 {
+                        let Some(vs) = self.lower_struct_expr(eid)? else {
+                            return Ok(None);
+                        };
+                        vs
+                    } else {
+                        let Some(v) = self.lower_expr(eid)? else {
+                            return Ok(None);
+                        };
+                        vec![v]
+                    };
+                    self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                }
+                let out_meta = self.func.new_val(IrType::I64, DEF_PARAM);
+                let (iid, Some(out_arr)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(IrType::I64),
+                    InstOp::ArraySlice {
+                        arr,
+                        slice_meta: None,
+                        lo: None,
+                        hi: None,
+                        flags: 4,
+                        out_meta,
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                self.func.val_defs[out_meta.0 as usize] = iid;
+                Ok(Some(vec![out_arr, out_meta]))
+            }
+            AstNode::Index { object, index } => {
+                // Slice creation (`a[lo..hi]`, `a[lo..=hi]`, `a[..]`)
+                let slice_flags = match *self.module.arena.get(index) {
+                    AstNode::FullRange => Some((4u8, None)),
+                    AstNode::Binary { op: BinOp::Range, lhs, rhs } => Some((0u8, Some((lhs, rhs)))),
+                    AstNode::Binary { op: BinOp::RangeInclusive, lhs, rhs } => {
+                        Some((2u8, Some((lhs, rhs))))
+                    }
+                    _ => None,
+                };
+                if let Some((base_flags, bounds)) = slice_flags {
+                    let obj_ty = self.expr_type(object);
+                    let (arr, slice_meta, is_slice) = match obj_ty {
+                        Type::DynArray(_) => {
+                            let Some(a) = self.lower_expr(object)? else {
+                                return Ok(None);
+                            };
+                            (a, None, false)
+                        }
+                        Type::Slice(_) => {
+                            let Some(vs) = self.lower_struct_expr(object)? else {
+                                return Ok(None);
+                            };
+                            (vs[0], Some(vs[1]), true)
+                        }
+                        _ => return Ok(None),
+                    };
+                    let (lo, hi) = if let Some((l_ast, h_ast)) = bounds {
+                        if !self.expr_type(l_ast).is_int() || !self.expr_type(h_ast).is_int() {
+                            return Err("array indices and slice endpoints must be integers".into());
+                        }
+                        let (Some(l), Some(h)) = (self.lower_expr(l_ast)?, self.lower_expr(h_ast)?)
+                        else {
+                            return Ok(None);
+                        };
+                        (Some(l), Some(h))
+                    } else {
+                        (None, None)
+                    };
+                    let out_meta = self.func.new_val(IrType::I64, DEF_PARAM);
+                    let (iid, Some(out_arr)) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(IrType::ArcHandle),
+                        InstOp::ArraySlice {
+                            arr,
+                            slice_meta,
+                            lo,
+                            hi,
+                            flags: base_flags | u8::from(is_slice),
+                            out_meta,
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.func.val_defs[out_meta.0 as usize] = iid;
+                    return Ok(Some(vec![out_arr, out_meta]));
+                }
+                let (elem, arr, slice_meta) = match self.expr_type(object) {
+                    Type::DynArray(elem) => {
+                        let Some(a) = self.lower_expr(object)? else {
+                            return Ok(None);
+                        };
+                        (*elem, a, None)
+                    }
+                    Type::Slice(elem) => {
+                        let Some(vs) = self.lower_struct_expr(object)? else {
+                            return Ok(None);
+                        };
+                        (*elem, vs[0], Some(vs[1]))
+                    }
+                    _ => return Ok(None),
+                };
+                if !self.expr_type(index).is_int() {
+                    return Err("array indices and slice endpoints must be integers".into());
+                }
+                let Type::Struct(id) = elem else {
                     return Ok(None);
                 };
                 let Some(s) = self.checked.get_struct(id) else {
                     return Ok(None);
                 };
-                let slots = s.fields.len() as u8;
-                let Some(arr) = self.lower_expr(object)? else {
-                    return Ok(None);
-                };
+                let slots = self.type_slots(&Type::Struct(id));
                 let Some(idx) = self.lower_expr(index)? else {
                     return Ok(None);
                 };
+                if slice_meta.is_some() {
+                    let mut extra_dsts = Vec::with_capacity(slots.saturating_sub(1) as usize);
+                    for _ in 1..slots {
+                        extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
+                    }
+                    let (iid, Some(first)) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(IrType::I64),
+                        InstOp::ArrayLoad {
+                            arr,
+                            slice_meta,
+                            idx,
+                            offset: 0,
+                            extra_dsts: extra_dsts.clone(),
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    for &d in &extra_dsts {
+                        self.func.val_defs[d.0 as usize] = iid;
+                    }
+                    let mut vals = vec![first];
+                    vals.extend(extra_dsts);
+                    return Ok(Some(vals));
+                }
                 let ptr = self
                     .func
                     .push_inst(
@@ -372,9 +798,16 @@ impl<'a> Lowerer<'a> {
                 let Some(ir_ty) = lower_type(self.checked, &ty) else {
                     return Ok(false);
                 };
-                if ir_ty.slots() > 1 || matches!(ty, Type::ArenaStruct(_)) {
+                if ir_ty.slots() > 1 {
                     let Some(iid) = init else { return Ok(false) };
-                    let Some(vs) = self.lower_struct_expr(iid)? else {
+                    let vs = if let Some(vs) = self.lower_struct_expr(iid)? {
+                        vs
+                    } else if let Type::Optional(_) = &ty
+                        && let Some(v) = self.lower_expr(iid)?
+                    {
+                        let one = self.emit_const_i64(1);
+                        vec![one, v]
+                    } else {
                         return Ok(false);
                     };
                     self.env.insert(vname, EnvVal::Struct(vs));
@@ -406,7 +839,7 @@ impl<'a> Lowerer<'a> {
                 Ok(true)
             }
             AstNode::Assign { target, op, value } => match *self.module.arena.get(target) {
-                AstNode::Ident(sym) => {
+            AstNode::Ident(sym) => {
                     let name = self.module.interner.resolve(sym).to_string();
                     if op == AssignOp::Assign && matches!(self.env.get(&name), Some(EnvVal::Struct(_))) {
                         let Some(vs) = self.lower_struct_expr(value)? else {
@@ -454,17 +887,185 @@ impl<'a> Lowerer<'a> {
                     self.env.insert(name, EnvVal::Scalar(new_val));
                     Ok(true)
                 }
-                AstNode::FieldAccess { object, field } if op == AssignOp::Assign => {
-                    let AstNode::Ident(sym) = *self.module.arena.get(object) else {
+                AstNode::FieldAccess { object, field } => {
+                    if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(target) {
+                        let Some(obj) = self.lower_expr(base_ast)? else {
+                            return Ok(false);
+                        };
+                        let Some(rhs_raw) = self.lower_expr(value)? else {
+                            return Ok(false);
+                        };
+                        let rhs = if op == AssignOp::Assign {
+                            rhs_raw
+                        } else {
+                            let ty = self.expr_type(target);
+                            let Some(ir_ty) = lower_type(self.checked, &ty) else {
+                                return Ok(false);
+                            };
+                            let load_op = if is_arena {
+                                InstOp::LoadArenaField { ptr: obj, slot_off: off }
+                            } else {
+                                InstOp::LoadField { obj, slot_off: off }
+                            };
+                            let lhs = self.func.push_inst(self.cur_bb, Some(ir_ty), load_op).1.unwrap();
+                            let bin = assign_to_bin(op);
+                            self.func
+                                .push_inst(
+                                    self.cur_bb,
+                                    Some(ir_ty),
+                                    InstOp::BinOp {
+                                        op: bin,
+                                        lhs,
+                                        rhs: rhs_raw,
+                                        is_float: ty.is_float(),
+                                        is_unsigned: ty.is_unsigned_int(),
+                                    },
+                                )
+                                .1
+                                .unwrap()
+                        };
+                        let store_op = if is_arena {
+                            InstOp::StoreArenaField { ptr: obj, slot_off: off, val: rhs }
+                        } else {
+                            InstOp::StoreField { obj, slot_off: off, val: rhs }
+                        };
+                        self.func.push_inst(self.cur_bb, None, store_op);
+                        return Ok(true);
+                    }
+                    // Field of array/slice element (`a[i].field = x` or `a[i].field += x`)
+                    if let AstNode::Index {
+                        object: arr_ast,
+                        index: idx_ast,
+                    } = *self.module.arena.get(object)
+                    {
+                        let fname = self.module.interner.resolve(field);
+                        let elem_ty = self.expr_type(object);
+                        let Some((off, slots)) = self.field_offset(&elem_ty, fname) else {
+                            return Ok(false);
+                        };
+                        let Some(idx) = self.lower_expr(idx_ast)? else {
+                            return Ok(false);
+                        };
+                        let Some(rhs_raw) = self.lower_expr(value)? else {
+                            return Ok(false);
+                        };
+                        let fty = self.expr_type(target);
+                        let Some(ir_ty) = lower_type(self.checked, &fty) else {
+                            return Ok(false);
+                        };
+                        match self.expr_type(arr_ast) {
+                            Type::DynArray(_) => {
+                                let Some(arr) = self.lower_expr(arr_ast)? else {
+                                    return Ok(false);
+                                };
+                                let ptr = self
+                                    .func
+                                    .push_inst(
+                                        self.cur_bb,
+                                        Some(IrType::Ptr),
+                                        InstOp::ElemAddr {
+                                            arr,
+                                            idx,
+                                            stride_slots: slots,
+                                        },
+                                    )
+                                    .1
+                                    .unwrap();
+                                let rhs = if op == AssignOp::Assign {
+                                    rhs_raw
+                                } else {
+                                    let lhs = self
+                                        .func
+                                        .push_inst(
+                                            self.cur_bb,
+                                            Some(ir_ty),
+                                            InstOp::LoadOff { ptr, slot_off: off },
+                                        )
+                                        .1
+                                        .unwrap();
+                                    self.func
+                                        .push_inst(
+                                            self.cur_bb,
+                                            Some(ir_ty),
+                                            InstOp::BinOp {
+                                                op: assign_to_bin(op),
+                                                lhs,
+                                                rhs: rhs_raw,
+                                                is_float: fty.is_float(),
+                                                is_unsigned: fty.is_unsigned_int(),
+                                            },
+                                        )
+                                        .1
+                                        .unwrap()
+                                };
+                                self.func.push_inst(
+                                    self.cur_bb,
+                                    None,
+                                    InstOp::StoreOff {
+                                        ptr,
+                                        slot_off: off,
+                                        val: rhs,
+                                    },
+                                );
+                                return Ok(true);
+                            }
+                            Type::Slice(_) => {
+                                let Some(sv) = self.lower_struct_expr(arr_ast)? else {
+                                    return Ok(false);
+                                };
+                                let rhs = if op == AssignOp::Assign {
+                                    rhs_raw
+                                } else {
+                                    let lhs = self
+                                        .func
+                                        .push_inst(
+                                            self.cur_bb,
+                                            Some(ir_ty),
+                                            InstOp::ArrayLoad {
+                                                arr: sv[0],
+                                                slice_meta: Some(sv[1]),
+                                                idx,
+                                                offset: off,
+                                                extra_dsts: Vec::new(),
+                                            },
+                                        )
+                                        .1
+                                        .unwrap();
+                                    self.func
+                                        .push_inst(
+                                            self.cur_bb,
+                                            Some(ir_ty),
+                                            InstOp::BinOp {
+                                                op: assign_to_bin(op),
+                                                lhs,
+                                                rhs: rhs_raw,
+                                                is_float: fty.is_float(),
+                                                is_unsigned: fty.is_unsigned_int(),
+                                            },
+                                        )
+                                        .1
+                                        .unwrap()
+                                };
+                                self.func.push_inst(
+                                    self.cur_bb,
+                                    None,
+                                    InstOp::ArrayStore {
+                                        arr: sv[0],
+                                        slice_meta: Some(sv[1]),
+                                        idx,
+                                        offset: off,
+                                        vals: vec![rhs],
+                                    },
+                                );
+                                return Ok(true);
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                    let Some((oname, off)) = self.resolve_local_struct_field(target) else {
                         return Ok(false);
                     };
-                    let oname = self.module.interner.resolve(sym).to_string();
-                    let fname = self.module.interner.resolve(field);
-                    let obj_ty = self.expr_type(object);
-                    let Some((off, _)) = self.field_offset(&obj_ty, fname) else {
-                        return Ok(false);
-                    };
-                    let Some(rhs) = self.lower_expr(value)? else {
+                    let Some(rhs_raw) = self.lower_expr(value)? else {
                         return Ok(false);
                     };
                     let Some(EnvVal::Struct(mut vs)) = self.env.get(&oname).cloned() else {
@@ -473,11 +1074,98 @@ impl<'a> Lowerer<'a> {
                     if (off as usize) >= vs.len() {
                         return Ok(false);
                     }
+                    let rhs = if op == AssignOp::Assign {
+                        rhs_raw
+                    } else {
+                        let ty = self.expr_type(target);
+                        let Some(ir_ty) = lower_type(self.checked, &ty) else {
+                            return Ok(false);
+                        };
+                        self.func
+                            .push_inst(
+                                self.cur_bb,
+                                Some(ir_ty),
+                                InstOp::BinOp {
+                                    op: assign_to_bin(op),
+                                    lhs: vs[off as usize],
+                                    rhs: rhs_raw,
+                                    is_float: ty.is_float(),
+                                    is_unsigned: ty.is_unsigned_int(),
+                                },
+                            )
+                            .1
+                            .unwrap()
+                    };
                     vs[off as usize] = rhs;
                     self.env.insert(oname, EnvVal::Struct(vs));
                     Ok(true)
                 }
                 AstNode::Index { object, index } if op == AssignOp::Assign => {
+                    if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
+                        let Some(map) = self.lower_expr(object)? else {
+                            return Ok(false);
+                        };
+                        if key_ty.is_int()
+                            && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
+                        {
+                            let Some(key) = self.lower_expr(index)? else {
+                                return Ok(false);
+                            };
+                            let Some(val) = self.lower_expr(value)? else {
+                                return Ok(false);
+                            };
+                            self.func
+                                .push_inst(self.cur_bb, None, InstOp::MapInsert { map, key, val });
+                            return Ok(true);
+                        }
+                        let Some(kvals) = self.lower_any_vals(index, &key_ty)? else {
+                            return Ok(false);
+                        };
+                        let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
+                            return Ok(false);
+                        };
+                        self.emit_general_map_insert(map, kvals, vvals, *key_ty == Type::Str);
+                        // Write back `map` in case it was initialized from `nil` (0) on first insert.
+                        self.writeback_collection_place(object, map)?;
+                        return Ok(true);
+                    }
+                    if let Type::Slice(elem) = self.expr_type(object) {
+                        if !self.expr_type(index).is_int() {
+                            return Err("array indices and slice endpoints must be integers".into());
+                        }
+                        let Some(sv) = self.lower_struct_expr(object)? else {
+                            return Ok(false);
+                        };
+                        let Some(idx) = self.lower_expr(index)? else {
+                            return Ok(false);
+                        };
+                        let Some(et) = lower_type(self.checked, &elem) else {
+                            return Ok(false);
+                        };
+                        let vals = if et.slots() > 1 {
+                            let Some(vs) = self.lower_struct_expr(value)? else {
+                                return Ok(false);
+                            };
+                            vs
+                        } else {
+                            let Some(v) = self.lower_expr(value)? else {
+                                return Ok(false);
+                            };
+                            vec![v]
+                        };
+                        self.func.push_inst(
+                            self.cur_bb,
+                            None,
+                            InstOp::ArrayStore {
+                                arr: sv[0],
+                                slice_meta: Some(sv[1]),
+                                idx,
+                                offset: 0,
+                                vals,
+                            },
+                        );
+                        return Ok(true);
+                    }
                     let Type::DynArray(elem) = self.expr_type(object) else {
                         return Ok(false);
                     };
@@ -491,6 +1179,15 @@ impl<'a> Lowerer<'a> {
                         return Ok(false);
                     };
                     if et.slots() == 1 {
+                        let actual = self.expr_type(value);
+                        if actual != *elem
+                            && !(actual.is_int() && elem.is_int())
+                            && !(actual.is_float() && elem.is_float())
+                        {
+                            return Err(format!(
+                                "expected `{elem}`, found `{actual}` in bytecode expression"
+                            ));
+                        }
                         let Some(rhs) = self.lower_expr(value)? else {
                             return Ok(false);
                         };
@@ -581,7 +1278,103 @@ impl<'a> Lowerer<'a> {
                     }
                     Ok(true)
                 }
-                _ => Ok(false),
+                AstNode::Index { object, index } => {
+                    // Compound assignment on scalar array/slice element (`a[i] += x`)
+                    let Some(rhs_raw) = self.lower_expr(value)? else {
+                        return Ok(false);
+                    };
+                    let ty = self.expr_type(target);
+                    let Some(ir_ty) = lower_type(self.checked, &ty) else {
+                        return Ok(false);
+                    };
+                    let Some(idx) = self.lower_expr(index)? else {
+                        return Ok(false);
+                    };
+                    match self.expr_type(object) {
+                        Type::DynArray(_) => {
+                            let Some(arr) = self.lower_expr(object)? else {
+                                return Ok(false);
+                            };
+                            let lhs = self
+                                .func
+                                .push_inst(self.cur_bb, Some(ir_ty), InstOp::ArrGet1 { arr, idx })
+                                .1
+                                .unwrap();
+                            let rhs = self
+                                .func
+                                .push_inst(
+                                    self.cur_bb,
+                                    Some(ir_ty),
+                                    InstOp::BinOp {
+                                        op: assign_to_bin(op),
+                                        lhs,
+                                        rhs: rhs_raw,
+                                        is_float: ty.is_float(),
+                                        is_unsigned: ty.is_unsigned_int(),
+                                    },
+                                )
+                                .1
+                                .unwrap();
+                            self.func
+                                .push_inst(self.cur_bb, None, InstOp::ArrSet1 { arr, idx, val: rhs });
+                            Ok(true)
+                        }
+                        Type::Slice(_) => {
+                            let Some(sv) = self.lower_struct_expr(object)? else {
+                                return Ok(false);
+                            };
+                            let lhs = self
+                                .func
+                                .push_inst(
+                                    self.cur_bb,
+                                    Some(ir_ty),
+                                    InstOp::ArrayLoad {
+                                        arr: sv[0],
+                                        slice_meta: Some(sv[1]),
+                                        idx,
+                                        offset: 0,
+                                        extra_dsts: Vec::new(),
+                                    },
+                                )
+                                .1
+                                .unwrap();
+                            let rhs = self
+                                .func
+                                .push_inst(
+                                    self.cur_bb,
+                                    Some(ir_ty),
+                                    InstOp::BinOp {
+                                        op: assign_to_bin(op),
+                                        lhs,
+                                        rhs: rhs_raw,
+                                        is_float: ty.is_float(),
+                                        is_unsigned: ty.is_unsigned_int(),
+                                    },
+                                )
+                                .1
+                                .unwrap();
+                            self.func.push_inst(
+                                self.cur_bb,
+                                None,
+                                InstOp::ArrayStore {
+                                    arr: sv[0],
+                                    slice_meta: Some(sv[1]),
+                                    idx,
+                                    offset: 0,
+                                    vals: vec![rhs],
+                                },
+                            );
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported assignment target {:?}",
+                        self.module.arena.get(target)
+                    ));
+                }
             },
             AstNode::Return { value } => {
                 let vals = if let Some(vid) = value {
@@ -601,14 +1394,31 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::If {
                 cond,
-                capture: None,
+                capture,
                 then_branch,
                 else_branch,
             } => {
-                let Some(cond_val) = self.lower_expr(cond)? else {
-                    return Ok(false);
-                };
                 let pre_env = self.env.clone();
+                let (cond_val, cap_binding) = if let Some(cap_sym) = capture {
+                    let Type::Optional(inner) = self.expr_type(cond) else {
+                        return Err("if capture requires an optional value".into());
+                    };
+                    let Some(vs) = self.lower_struct_expr(cond)? else {
+                        return Ok(false);
+                    };
+                    let cap_name = self.module.interner.resolve(cap_sym).to_string();
+                    let cap_val = if self.type_slots(&inner) <= 1 && vs.len() == 2 {
+                        EnvVal::Scalar(vs[1])
+                    } else {
+                        EnvVal::Struct(vs[1..].to_vec())
+                    };
+                    (vs[0], Some((cap_name, cap_val)))
+                } else {
+                    let Some(cv) = self.lower_expr(cond)? else {
+                        return Ok(false);
+                    };
+                    (cv, None)
+                };
                 let then_bb = self.func.new_block();
                 let else_bb = self.func.new_block();
                 let merge_bb = self.func.new_block();
@@ -627,6 +1437,9 @@ impl<'a> Lowerer<'a> {
                 // Lower then
                 self.cur_bb = then_bb;
                 self.terminated = false;
+                if let Some((cname, cval)) = cap_binding {
+                    self.env.insert(cname, cval);
+                }
                 if !self.lower_stmt(then_branch)? {
                     return Ok(false);
                 }
@@ -836,169 +1649,83 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::For {
                 binding,
-                index: None,
+                index,
                 iter,
                 body,
             } => {
-                let AstNode::Binary {
-                    op: op @ (BinOp::Range | BinOp::RangeInclusive),
-                    lhs,
-                    rhs,
-                } = *self.module.arena.get(iter)
-                else {
-                    return Ok(false);
-                };
-                let Some(start_val) = self.lower_expr(lhs)? else {
-                    return Ok(false);
-                };
-                let Some(end_val) = self.lower_expr(rhs)? else {
-                    return Ok(false);
-                };
-                let bname = self.module.interner.resolve(binding).to_string();
-
-                let mut mutated = HashSet::new();
-                self.collect_assigned_vars(body, &mut mutated);
-                let mut loop_vars: Vec<String> = mutated
-                    .into_iter()
-                    .filter(|k| self.env.contains_key(k) && k != &bname)
-                    .collect();
-                loop_vars.sort();
-
-                let preheader_bb = self.func.new_block();
-                let header_bb = self.func.new_block();
-                let body_bb = self.func.new_block();
-                let exit_bb = self.func.new_block();
-
-                self.func.set_term(
-                    self.cur_bb,
-                    Terminator::Jump {
-                        target: preheader_bb,
-                        args: Vec::new(),
-                    },
-                );
-
-                let mut init_args = vec![start_val];
-                for k in &loop_vars {
-                    match &self.env[k] {
-                        EnvVal::Scalar(v) => init_args.push(*v),
-                        EnvVal::Struct(vs) => init_args.extend_from_slice(vs),
-                    }
+                // Range loop (`for i in lo..hi` or `for i in lo..=hi`)
+                if index.is_none()
+                    && let AstNode::Binary {
+                        op: op @ (BinOp::Range | BinOp::RangeInclusive),
+                        lhs,
+                        rhs,
+                    } = *self.module.arena.get(iter)
+                {
+                    let Some(start_val) = self.lower_expr(lhs)? else {
+                        return Ok(false);
+                    };
+                    let Some(end_val) = self.lower_expr(rhs)? else {
+                        return Ok(false);
+                    };
+                    let bname = self.module.interner.resolve(binding).to_string();
+                    let cmp_op = if op == BinOp::RangeInclusive {
+                        CmpOp::LeI64
+                    } else {
+                        CmpOp::LtI64
+                    };
+                    return self.lower_counted_for(bname, start_val, end_val, cmp_op, body, None);
                 }
-                self.func.set_term(
-                    preheader_bb,
-                    Terminator::Jump {
-                        target: header_bb,
-                        args: init_args,
-                    },
-                );
-
-                let iv_param = self.func.add_block_param(header_bb, IrType::I64);
-                let mut header_env = self.env.clone();
-                header_env.insert(bname.clone(), EnvVal::Scalar(iv_param));
-                let mut exit_env_vals = Vec::with_capacity(loop_vars.len());
-                for k in &loop_vars {
-                    match &self.env[k] {
-                        EnvVal::Scalar(v) => {
-                            let ty = self.func.val_types[v.0 as usize];
-                            let hp = self.func.add_block_param(header_bb, ty);
-                            header_env.insert(k.clone(), EnvVal::Scalar(hp));
-                            let ep = self.func.add_block_param(exit_bb, ty);
-                            exit_env_vals.push(EnvVal::Scalar(ep));
-                        }
-                        EnvVal::Struct(vs) => {
-                            let mut hps = Vec::with_capacity(vs.len());
-                            let mut eps = Vec::with_capacity(vs.len());
-                            for &v in vs {
-                                let ty = self.func.val_types[v.0 as usize];
-                                hps.push(self.func.add_block_param(header_bb, ty));
-                                eps.push(self.func.add_block_param(exit_bb, ty));
-                            }
-                            header_env.insert(k.clone(), EnvVal::Struct(hps));
-                            exit_env_vals.push(EnvVal::Struct(eps));
-                        }
+                // Array / Slice / Map loop (`for x in arr`, `for i, x in arr`, `for k, v in map`)
+                let iter_ty = self.expr_type(iter);
+                let (elem_ty, arr_val, slice_meta, map_key) = match iter_ty {
+                    Type::DynArray(elem) => {
+                        let Some(a) = self.lower_expr(iter)? else {
+                            return Ok(false);
+                        };
+                        (*elem, a, None, None)
                     }
-                }
-
-                let flatten_vars = |env: &HashMap<String, EnvVal>, vars: &[String]| -> Vec<ValId> {
-                    let mut out = Vec::new();
-                    for k in vars {
-                        match &env[k] {
-                            EnvVal::Scalar(v) => out.push(*v),
-                            EnvVal::Struct(vs) => out.extend_from_slice(vs),
-                        }
+                    Type::Slice(elem) => {
+                        let Some(vs) = self.lower_struct_expr(iter)? else {
+                            return Ok(false);
+                        };
+                        (*elem, vs[0], Some(vs[1]), None)
                     }
-                    out
+                    Type::Map(k, v) => {
+                        let Some(m) = self.lower_expr(iter)? else {
+                            return Ok(false);
+                        };
+                        (*v, m, None, Some(*k))
+                    }
+                    _ => return Ok(false),
                 };
-
-                self.cur_bb = header_bb;
-                self.env = header_env;
-                self.terminated = false;
-                let cmp_op = if op == BinOp::RangeInclusive {
-                    CmpOp::LeI64
-                } else {
-                    CmpOp::LtI64
-                };
-                let cond_val = self
+                let start_val = self.emit_const_i64(0);
+                let end_val = self
                     .func
                     .push_inst(
-                        header_bb,
-                        Some(IrType::Bool),
-                        InstOp::Cmp {
-                            op: cmp_op,
-                            lhs: iv_param,
-                            rhs: end_val,
+                        self.cur_bb,
+                        Some(IrType::I64),
+                        InstOp::ArrayLen {
+                            arr: arr_val,
+                            slice_meta,
                         },
                     )
                     .1
                     .unwrap();
-                let exit_args = flatten_vars(&self.env, &loop_vars);
-                self.func.set_term(
-                    header_bb,
-                    Terminator::Branch {
-                        cond: cond_val,
-                        then_bb: body_bb,
-                        then_args: Vec::new(),
-                        else_bb: exit_bb,
-                        else_args: exit_args,
-                    },
+                let bname = self.module.interner.resolve(binding).to_string();
+                let idx_name = index.map(|s| self.module.interner.resolve(s).to_string());
+                let iv_name = if map_key.is_some() {
+                    "__for_map_idx".to_string()
+                } else {
+                    idx_name.clone().unwrap_or_else(|| "__for_idx".to_string())
+                };
+                return self.lower_counted_for(
+                    iv_name,
+                    start_val,
+                    end_val,
+                    CmpOp::LtI64,
+                    body,
+                    Some((bname, elem_ty, arr_val, slice_meta, map_key.zip(idx_name))),
                 );
-
-                self.cur_bb = body_bb;
-                self.terminated = false;
-                if !self.lower_stmt(body)? {
-                    return Ok(false);
-                }
-                if !self.terminated {
-                    let next_iv = self
-                        .func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(IrType::I64),
-                            InstOp::AddI64Imm {
-                                lhs: iv_param,
-                                imm: 1,
-                            },
-                        )
-                        .1
-                        .unwrap();
-                    let mut back_args = vec![next_iv];
-                    back_args.extend(flatten_vars(&self.env, &loop_vars));
-                    self.func.set_term(
-                        self.cur_bb,
-                        Terminator::Jump {
-                            target: header_bb,
-                            args: back_args,
-                        },
-                    );
-                }
-
-                self.cur_bb = exit_bb;
-                self.terminated = false;
-                self.env.remove(&bname);
-                for (k, ev) in loop_vars.into_iter().zip(exit_env_vals) {
-                    self.env.insert(k, ev);
-                }
-                Ok(true)
             }
             AstNode::Break { value: None } => {
                 let Some(lp) = self.loops.last() else {
@@ -1038,8 +1765,141 @@ impl<'a> Lowerer<'a> {
                 self.terminated = true;
                 Ok(true)
             }
+            AstNode::Match { scrutinee, arms } => {
+                let scr_ty = self.expr_type(scrutinee);
+                if !scr_ty.is_int() && !matches!(scr_ty, Type::Enum(_)) {
+                    return Err(format!("unsupported match scrutinee `{scr_ty}`"));
+                }
+                let Some(scr_val) = self.lower_expr(scrutinee)? else {
+                    return Ok(false);
+                };
+                let pre_env = self.env.clone();
+                let merge_bb = self.func.new_block();
+                let mut arm_ends: Vec<(BlockId, HashMap<String, EnvVal>)> = Vec::new();
+                let mut cur_test_bb = self.cur_bb;
+
+                for &aid in self.module.arena.slice(arms) {
+                    let AstNode::MatchArm {
+                        pattern,
+                        body,
+                        guard: None,
+                    } = *self.module.arena.get(aid)
+                    else {
+                        return Err("unsupported match arm".into());
+                    };
+                    let tag_opt = match *self.module.arena.get(pattern) {
+                        AstNode::IntLit(v) => Some(v),
+                        AstNode::EnumShorthand { name } => {
+                            let Type::Enum(eid) = scr_ty else {
+                                return Err("unsupported match pattern".into());
+                            };
+                            let vname = self.module.interner.resolve(name);
+                            self.checked
+                                .get_enum(eid)
+                                .and_then(|e| e.variants.iter().find(|v| v.name == vname))
+                                .map(|v| i64::from(v.tag))
+                        }
+                        AstNode::Ident(sym) if self.module.interner.resolve(sym) == "_" => None,
+                        ref p => return Err(format!("unsupported match pattern {p:?}")),
+                    };
+                    let arm_bb = self.func.new_block();
+                    let next_bb = self.func.new_block();
+                    if let Some(tag) = tag_opt {
+                        self.cur_bb = cur_test_bb;
+                        let tv = self.emit_const_i64(tag);
+                        let eq = self
+                            .func
+                            .push_inst(
+                                cur_test_bb,
+                                Some(IrType::Bool),
+                                InstOp::Cmp {
+                                    op: CmpOp::Eq,
+                                    lhs: scr_val,
+                                    rhs: tv,
+                                },
+                            )
+                            .1
+                            .unwrap();
+                        self.func.set_term(
+                            cur_test_bb,
+                            Terminator::Branch {
+                                cond: eq,
+                                then_bb: arm_bb,
+                                then_args: Vec::new(),
+                                else_bb: next_bb,
+                                else_args: Vec::new(),
+                            },
+                        );
+                    } else {
+                        self.func.set_term(
+                            cur_test_bb,
+                            Terminator::Jump {
+                                target: arm_bb,
+                                args: Vec::new(),
+                            },
+                        );
+                    }
+                    self.cur_bb = arm_bb;
+                    self.env = pre_env.clone();
+                    self.terminated = false;
+                    if !self.lower_stmt(body)? {
+                        return Ok(false);
+                    }
+                    if !self.terminated {
+                        arm_ends.push((self.cur_bb, self.env.clone()));
+                    }
+                    cur_test_bb = next_bb;
+                }
+                arm_ends.push((cur_test_bb, pre_env.clone()));
+
+                let mut mutated_keys: Vec<String> = pre_env
+                    .keys()
+                    .filter(|k| arm_ends.iter().any(|(_, e)| e.get(*k) != pre_env.get(*k)))
+                    .cloned()
+                    .collect();
+                mutated_keys.sort();
+
+                let mut merged_env = pre_env;
+                let mut end_args: Vec<Vec<ValId>> = vec![Vec::new(); arm_ends.len()];
+                for k in mutated_keys {
+                    match &arm_ends[0].1[&k] {
+                        EnvVal::Scalar(v0) => {
+                            let ty = self.func.val_types[v0.0 as usize];
+                            let p = self.func.add_block_param(merge_bb, ty);
+                            for (i, (_, e)) in arm_ends.iter().enumerate() {
+                                let Some(v) = e[&k].as_scalar() else {
+                                    return Ok(false);
+                                };
+                                end_args[i].push(v);
+                            }
+                            merged_env.insert(k, EnvVal::Scalar(p));
+                        }
+                        EnvVal::Struct(vs0) => {
+                            let mut ps = Vec::with_capacity(vs0.len());
+                            for &v0 in vs0 {
+                                let ty = self.func.val_types[v0.0 as usize];
+                                ps.push(self.func.add_block_param(merge_bb, ty));
+                            }
+                            for (i, (_, e)) in arm_ends.iter().enumerate() {
+                                let EnvVal::Struct(ref vs) = e[&k] else {
+                                    return Ok(false);
+                                };
+                                end_args[i].extend_from_slice(vs);
+                            }
+                            merged_env.insert(k, EnvVal::Struct(ps));
+                        }
+                    }
+                }
+                for ((bb, _), args) in arm_ends.into_iter().zip(end_args) {
+                    self.func.set_term(bb, Terminator::Jump { target: merge_bb, args });
+                }
+                self.cur_bb = merge_bb;
+                self.env = merged_env;
+                self.terminated = false;
+                Ok(true)
+            }
             AstNode::ExprStmt { expr } => {
-                if matches!(*self.module.arena.get(expr), AstNode::If { .. }) {
+                if matches!(*self.module.arena.get(expr), AstNode::If { .. } | AstNode::Match { .. }) {
                     return self.lower_stmt(expr);
                 }
                 Ok(self.lower_expr(expr)?.is_some())
@@ -1059,6 +1919,32 @@ impl<'a> Lowerer<'a> {
                 .func
                 .push_inst(self.cur_bb, Some(IrType::Bool), InstOp::ConstBool(b))
                 .1),
+            AstNode::NilLit => {
+                let ty = self.expr_type(expr_id);
+                if matches!(
+                    ty,
+                    Type::Rid | Type::RefStruct(_) | Type::ArenaStruct(_) | Type::DynArray(_) | Type::Unknown
+                ) {
+                    Ok(Some(self.emit_const_i64(0)))
+                } else {
+                    Ok(None)
+                }
+            }
+            AstNode::EnumShorthand { name } => {
+                let Type::Enum(eid) = self.expr_type(expr_id) else {
+                    return Ok(None);
+                };
+                let vname = self.module.interner.resolve(name);
+                let Some(tag) = self
+                    .checked
+                    .get_enum(eid)
+                    .and_then(|e| e.variants.iter().find(|v| v.name == vname))
+                    .map(|v| v.tag)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(self.emit_const_i64(i64::from(tag))))
+            }
             AstNode::Ident(sym) => {
                 let name = self.module.interner.resolve(sym);
                 Ok(self.env.get(name).and_then(EnvVal::as_scalar))
@@ -1066,15 +1952,56 @@ impl<'a> Lowerer<'a> {
             AstNode::FieldAccess { object, field } => {
                 let fname = self.module.interner.resolve(field);
                 let obj_ty = self.expr_type(object);
+                if fname == "len" && matches!(obj_ty, Type::DynArray(_) | Type::Map(_, _)) {
+                    let Some(arr) = self.lower_expr(object)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::ArrayLen { arr, slice_meta: None },
+                        )
+                        .1);
+                }
+                if fname == "len" && matches!(obj_ty, Type::Slice(_)) {
+                    let Some(vs) = self.lower_struct_expr(object)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::ArrayLen {
+                                arr: vs[0],
+                                slice_meta: Some(vs[1]),
+                            },
+                        )
+                        .1);
+                }
                 let Some((off, slots)) = self.field_offset(&obj_ty, fname) else {
                     return Ok(None);
                 };
-                // Scalarized local struct field (`item.priority`) -> direct ValId (0 instructions!).
-                if let AstNode::Ident(sym) = *self.module.arena.get(object) {
-                    let oname = self.module.interner.resolve(sym);
-                    if let Some(EnvVal::Struct(vs)) = self.env.get(oname) {
-                        return Ok(vs.get(off as usize).copied());
-                    }
+                if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(expr_id) {
+                    let Some(obj) = self.lower_expr(base_ast)? else {
+                        return Ok(None);
+                    };
+                    let fty = lower_type(self.checked, &self.expr_type(expr_id))
+                        .unwrap_or(IrType::I64);
+                    let inst_op = if is_arena {
+                        InstOp::LoadArenaField { ptr: obj, slot_off: off }
+                    } else {
+                        InstOp::LoadField { obj, slot_off: off }
+                    };
+                    return Ok(self.func.push_inst(self.cur_bb, Some(fty), inst_op).1);
+                }
+                // Scalarized local struct field (`item.priority` or `a.p.y`) -> direct ValId (0 instructions!).
+                if let Some((oname, full_off)) = self.resolve_local_struct_field(expr_id)
+                    && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
+                {
+                    return Ok(vs.get(full_off as usize).copied());
                 }
                 // Array element field (`a[parent].priority`) -> ElemAddr + LoadOff!
                 if let AstNode::Index {
@@ -1134,30 +2061,92 @@ impl<'a> Lowerer<'a> {
                     return Ok(None);
                 }
                 if matches!(op, BinOp::And | BinOp::Or) {
-                    if !self.is_pure_bool_expr(rhs) {
-                        return Ok(None);
-                    }
                     let Some(l) = self.lower_expr(lhs)? else {
                         return Ok(None);
                     };
+                    if self.is_pure_bool_expr(rhs) {
+                        let Some(r) = self.lower_expr(rhs)? else {
+                            return Ok(None);
+                        };
+                        let bit = if op == BinOp::And { BinOp::BitAnd } else { BinOp::BitOr };
+                        return Ok(self
+                            .func
+                            .push_inst(
+                                self.cur_bb,
+                                Some(IrType::Bool),
+                                InstOp::BinOp {
+                                    op: bit,
+                                    lhs: l,
+                                    rhs: r,
+                                    is_float: false,
+                                    is_unsigned: false,
+                                },
+                            )
+                            .1);
+                    }
+                    let rhs_bb = self.func.new_block();
+                    let merge_bb = self.func.new_block();
+                    let res_param = self.func.add_block_param(merge_bb, IrType::Bool);
+                    if op == BinOp::And {
+                        self.func.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: l,
+                                then_bb: rhs_bb,
+                                then_args: Vec::new(),
+                                else_bb: merge_bb,
+                                else_args: vec![l],
+                            },
+                        );
+                    } else {
+                        self.func.set_term(
+                            self.cur_bb,
+                            Terminator::Branch {
+                                cond: l,
+                                then_bb: merge_bb,
+                                then_args: vec![l],
+                                else_bb: rhs_bb,
+                                else_args: Vec::new(),
+                            },
+                        );
+                    }
+                    self.cur_bb = rhs_bb;
                     let Some(r) = self.lower_expr(rhs)? else {
                         return Ok(None);
                     };
-                    let bit = if op == BinOp::And { BinOp::BitAnd } else { BinOp::BitOr };
-                    return Ok(self
+                    self.func.set_term(
+                        self.cur_bb,
+                        Terminator::Jump {
+                            target: merge_bb,
+                            args: vec![r],
+                        },
+                    );
+                    self.cur_bb = merge_bb;
+                    return Ok(Some(res_param));
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne) && self.expr_type(lhs) == Type::Str {
+                    let (Some(lv), Some(rv)) =
+                        (self.lower_struct_expr(lhs)?, self.lower_struct_expr(rhs)?)
+                    else {
+                        return Ok(None);
+                    };
+                    let eq = self
                         .func
                         .push_inst(
                             self.cur_bb,
                             Some(IrType::Bool),
-                            InstOp::BinOp {
-                                op: bit,
-                                lhs: l,
-                                rhs: r,
-                                is_float: false,
-                                is_unsigned: false,
+                            InstOp::CmpEqStr {
+                                lhs: [lv[0], lv[1]],
+                                rhs: [rv[0], rv[1]],
                             },
                         )
-                        .1);
+                        .1
+                        .unwrap();
+                    return Ok(Some(if op == BinOp::Ne {
+                        self.func.push_inst(self.cur_bb, Some(IrType::Bool), InstOp::Not(eq)).1.unwrap()
+                    } else {
+                        eq
+                    }));
                 }
                 let lty = self.expr_type(lhs);
                 // Fold `x + imm8` and `x - imm8` into `AddI64Imm` (huge win for `01_int_loop`, `02_fib`, `05_quicksort`).
@@ -1224,9 +2213,108 @@ impl<'a> Lowerer<'a> {
                     .1)
             }
             AstNode::Index { object, index } => {
+                if matches!(
+                    *self.module.arena.get(index),
+                    AstNode::FullRange
+                        | AstNode::Binary {
+                            op: BinOp::Range | BinOp::RangeInclusive,
+                            ..
+                        }
+                ) {
+                    return Ok(None);
+                }
+                if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
+                    let Some(map) = self.lower_expr(object)? else {
+                        return Ok(None);
+                    };
+                    if key_ty.is_int()
+                        && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
+                    {
+                        let Some(key) = self.lower_expr(index)? else {
+                            return Ok(None);
+                        };
+                        let Some(vt) = lower_type(self.checked, &val_ty) else {
+                            return Ok(None);
+                        };
+                        let found_val = self.func.new_val(IrType::Bool, DEF_PARAM);
+                        let (iid, res) = self.func.push_inst(
+                            self.cur_bb,
+                            Some(vt),
+                            InstOp::MapGet { map, key, found_val },
+                        );
+                        self.func.val_defs[found_val.0 as usize] = iid;
+                        return Ok(res);
+                    }
+                    let Some(kvals) = self.lower_any_vals(index, &key_ty)? else {
+                        return Ok(None);
+                    };
+                    let key_w = self.type_slots(&key_ty);
+                    let idx = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::MapFind {
+                                map,
+                                key_vals: kvals,
+                                is_str: *key_ty == Type::Str,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    let vt = lower_type(self.checked, &val_ty).unwrap_or(IrType::I64);
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(vt),
+                            InstOp::ArrayLoad {
+                                arr: map,
+                                slice_meta: None,
+                                idx,
+                                offset: key_w,
+                                extra_dsts: Vec::new(),
+                            },
+                        )
+                        .1);
+                }
+                if let Type::Slice(elem) = self.expr_type(object) {
+                    if !self.expr_type(index).is_int() {
+                        return Err("array indices and slice endpoints must be integers".into());
+                    }
+                    let Some(sv) = self.lower_struct_expr(object)? else {
+                        return Ok(None);
+                    };
+                    let Some(idx) = self.lower_expr(index)? else {
+                        return Ok(None);
+                    };
+                    let Some(et) = lower_type(self.checked, &elem) else {
+                        return Ok(None);
+                    };
+                    if et.slots() != 1 {
+                        return Ok(None);
+                    }
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(et),
+                            InstOp::ArrayLoad {
+                                arr: sv[0],
+                                slice_meta: Some(sv[1]),
+                                idx,
+                                offset: 0,
+                                extra_dsts: Vec::new(),
+                            },
+                        )
+                        .1);
+                }
                 let Type::DynArray(elem) = self.expr_type(object) else {
                     return Ok(None);
                 };
+                if !self.expr_type(index).is_int() {
+                    return Err("array indices and slice endpoints must be integers".into());
+                }
                 let Some(et) = lower_type(self.checked, &elem) else {
                     return Ok(None);
                 };
@@ -1244,14 +2332,83 @@ impl<'a> Lowerer<'a> {
                     .push_inst(self.cur_bb, Some(et), InstOp::ArrGet1 { arr, idx })
                     .1)
             }
-            AstNode::ArrayLit { elems } if elems.is_empty() => {
+            AstNode::StructLit { fields, .. } => {
+                let ty = self.expr_type(expr_id);
+                let (id, is_arena) = match ty {
+                    Type::RefStruct(id) => (id, false),
+                    Type::ArenaStruct(id) => (id, true),
+                    _ => return Ok(None),
+                };
+                self.lower_allocated_struct(id, is_arena, fields)
+            }
+            AstNode::MapLit { entries } => {
+                let Type::Map(key_ty, val_ty) = self.expr_type(expr_id) else {
+                    return Ok(None);
+                };
+                if key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
+                {
+                    let map = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::ArcHandle),
+                            InstOp::MapNew {
+                                val_slots: 1,
+                                key_kind: 0,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    for &eid in self.module.arena.slice(entries) {
+                        let AstNode::MapEntry { key, value } = *self.module.arena.get(eid) else {
+                            return Ok(None);
+                        };
+                        let Some(k) = self.lower_expr(key)? else {
+                            return Ok(None);
+                        };
+                        let Some(v) = self.lower_expr(value)? else {
+                            return Ok(None);
+                        };
+                        self.func.push_inst(
+                            self.cur_bb,
+                            None,
+                            InstOp::MapInsert { map, key: k, val: v },
+                        );
+                    }
+                    return Ok(Some(map));
+                }
+                let entry_w = self.type_slots(&key_ty) + self.type_slots(&val_ty).max(1);
+                let map = self
+                    .func
+                    .push_inst(
+                        self.cur_bb,
+                        Some(IrType::ArcHandle),
+                        InstOp::ArrayNew { elem_slots: entry_w },
+                    )
+                    .1
+                    .unwrap();
+                for &eid in self.module.arena.slice(entries) {
+                    let AstNode::MapEntry { key, value } = *self.module.arena.get(eid) else {
+                        return Ok(None);
+                    };
+                    let Some(kvals) = self.lower_any_vals(key, &key_ty)? else {
+                        return Ok(None);
+                    };
+                    let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
+                        return Ok(None);
+                    };
+                    self.emit_general_map_insert(map, kvals, vvals, *key_ty == Type::Str);
+                }
+                Ok(Some(map))
+            }
+            AstNode::ArrayLit { elems } => {
                 let Type::DynArray(elem) = self.expr_type(expr_id) else {
                     return Ok(None);
                 };
                 let Some(et) = lower_type(self.checked, &elem) else {
                     return Ok(None);
                 };
-                Ok(self
+                let arr = self
                     .func
                     .push_inst(
                         self.cur_bb,
@@ -1260,7 +2417,32 @@ impl<'a> Lowerer<'a> {
                             elem_slots: et.slots().max(1),
                         },
                     )
-                    .1)
+                    .1
+                    .unwrap();
+                for &eid in self.module.arena.slice(elems) {
+                    let actual = self.expr_type(eid);
+                    if actual != *elem
+                        && !(actual.is_int() && elem.is_int())
+                        && !(actual.is_float() && elem.is_float())
+                    {
+                        return Err(format!(
+                            "expected `{elem}`, found `{actual}` in bytecode expression"
+                        ));
+                    }
+                    let vals = if matches!(*elem, Type::Struct(_)) {
+                        let Some(vs) = self.lower_struct_expr(eid)? else {
+                            return Ok(None);
+                        };
+                        vs
+                    } else {
+                        let Some(v) = self.lower_expr(eid)? else {
+                            return Ok(None);
+                        };
+                        vec![v]
+                    };
+                    self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                }
+                Ok(Some(arr))
             }
             AstNode::Call {
                 callee,
@@ -1288,39 +2470,125 @@ impl<'a> Lowerer<'a> {
                         vec![v]
                     };
                     self.func.push_inst(self.cur_bb, None, InstOp::ArrayPush { arr, vals });
+                    self.writeback_collection_place(object, arr)?;
                     return Ok(Some(self.emit_const_i64(0)));
+                }
+                // `arena_alloc(StructLit)` or `arena_alloc(existing_arena_struct)`
+                if let AstNode::Ident(sym) = *self.module.arena.get(callee)
+                    && self.module.interner.resolve(sym) == "arena_alloc"
+                    && let [arg] = self.module.arena.slice(args)
+                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && let Type::ArenaStruct(id) = self.expr_type(value)
+                {
+                    if let AstNode::StructLit { fields, .. } = *self.module.arena.get(value) {
+                        return self.lower_allocated_struct(id, true, fields);
+                    }
+                    let Some(src_ptr) = self.lower_expr(value)? else {
+                        return Ok(None);
+                    };
+                    let Some(s) = self.checked.get_struct(id) else {
+                        return Ok(None);
+                    };
+                    let total_slots: u8 = s
+                        .fields
+                        .iter()
+                        .fold(0u8, |acc, f| acc.saturating_add(self.type_slots(&f.ty).max(1)))
+                        .max(1);
+                    let dst_ptr = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::ArenaPtr),
+                            InstOp::ArenaAlloc {
+                                size_bytes: u16::from(total_slots) * 8,
+                                align_shift: 3,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    for off in 0..total_slots {
+                        let v = self
+                            .func
+                            .push_inst(
+                                self.cur_bb,
+                                Some(IrType::I64),
+                                InstOp::LoadArenaField {
+                                    ptr: src_ptr,
+                                    slot_off: off,
+                                },
+                            )
+                            .1
+                            .unwrap();
+                        self.func.push_inst(
+                            self.cur_bb,
+                            None,
+                            InstOp::StoreArenaField {
+                                ptr: dst_ptr,
+                                slot_off: off,
+                                val: v,
+                            },
+                        );
+                    }
+                    return Ok(Some(dst_ptr));
+                }
+                // `len(a)` or `a.len()`
+                if let AstNode::Ident(sym) = *self.module.arena.get(callee)
+                    && self.module.interner.resolve(sym) == "len"
+                    && let [arg] = self.module.arena.slice(args)
+                    && let AstNode::CallArg { value, .. } = *self.module.arena.get(*arg)
+                    && matches!(self.expr_type(value), Type::DynArray(_) | Type::Map(_, _))
+                {
+                    let Some(arr) = self.lower_expr(value)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::ArrayLen { arr, slice_meta: None },
+                        )
+                        .1);
+                }
+                if let AstNode::FieldAccess { object, field } = *self.module.arena.get(callee)
+                    && self.module.interner.resolve(field) == "len"
+                    && args.is_empty()
+                    && matches!(self.expr_type(object), Type::DynArray(_) | Type::Map(_, _))
+                {
+                    let Some(arr) = self.lower_expr(object)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::ArrayLen { arr, slice_meta: None },
+                        )
+                        .1);
                 }
                 if let Some(v) = self.try_inline_leaf_call_scalar(expr_id, callee, args)? {
                     return Ok(Some(v));
                 }
-                let AstNode::Ident(sym) = *self.module.arena.get(callee) else {
-                    return Ok(None);
+                let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
+                    let target = match self.module.arena.get(callee) {
+                        AstNode::Ident(name) | AstNode::FieldAccess { field: name, .. } => {
+                            self.module.interner.resolve(*name)
+                        }
+                        _ => "<expression>",
+                    };
+                    return Err(format!("unsupported call to `{target}`"));
                 };
-                let name = self.module.interner.resolve(sym);
-                let Some(finfo) = self
-                    .checked
-                    .functions
-                    .iter()
-                    .find(|f| f.module == self.mod_id && f.name == name && f.receiver_type.is_none())
-                else {
-                    return Ok(None);
-                };
+                let finfo = self.checked.functions[target_fn.0].clone();
                 let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
                     return Ok(None);
                 };
                 if ret_ty.slots() > 1 {
                     return Ok(None);
                 }
-                let mut arg_vals = Vec::new();
-                for &aid in self.module.arena.slice(args) {
-                    let AstNode::CallArg { value, .. } = *self.module.arena.get(aid) else {
-                        return Ok(None);
-                    };
-                    let Some(v) = self.lower_expr(value)? else {
-                        return Ok(None);
-                    };
-                    arg_vals.push(v);
-                }
+                let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+                    return Ok(None);
+                };
                 Ok(self
                     .func
                     .push_inst(
@@ -1329,13 +2597,565 @@ impl<'a> Lowerer<'a> {
                         InstOp::Call {
                             callee: finfo.id,
                             args: arg_vals,
-                            ret_slots: ret_ty.slots().max(1),
+                            extra_rets: Vec::new(),
                         },
                     )
                     .1)
             }
-            _ => Ok(None),
+            AstNode::TrailingBlock { expr, block } => {
+                let Some(val) = self.lower_expr(expr)? else {
+                    return Ok(None);
+                };
+                self.func.push_inst(self.cur_bb, None, InstOp::CtxPush(val));
+                if !self.lower_stmt(block)? {
+                    return Ok(None);
+                }
+                self.func.push_inst(self.cur_bb, Some(IrType::I64), InstOp::CtxPop);
+                Ok(Some(val))
+            }
+            ref node => return Err(format!("unsupported expression {node:?}")),
         }
+    }
+
+    fn lower_counted_for(
+        &mut self,
+        iv_name: String,
+        start_val: ValId,
+        end_val: ValId,
+        cmp_op: CmpOp,
+        body: AstId,
+        elem_load: Option<(String, Type, ValId, Option<ValId>, Option<(Type, String)>)>,
+    ) -> Result<bool, String> {
+        let mut mutated = HashSet::new();
+        self.collect_assigned_vars(body, &mut mutated);
+        let mut loop_vars: Vec<String> = mutated
+            .into_iter()
+            .filter(|k| self.env.contains_key(k) && k != &iv_name)
+            .collect();
+        loop_vars.sort();
+
+        let preheader_bb = self.func.new_block();
+        let header_bb = self.func.new_block();
+        let body_bb = self.func.new_block();
+        let step_bb = self.func.new_block();
+        let exit_bb = self.func.new_block();
+
+        self.func.set_term(
+            self.cur_bb,
+            Terminator::Jump {
+                target: preheader_bb,
+                args: Vec::new(),
+            },
+        );
+
+        let mut init_args = vec![start_val];
+        for k in &loop_vars {
+            match &self.env[k] {
+                EnvVal::Scalar(v) => init_args.push(*v),
+                EnvVal::Struct(vs) => init_args.extend_from_slice(vs),
+            }
+        }
+        self.func.set_term(
+            preheader_bb,
+            Terminator::Jump {
+                target: header_bb,
+                args: init_args,
+            },
+        );
+
+        let iv_param = self.func.add_block_param(header_bb, IrType::I64);
+        let mut header_env = self.env.clone();
+        header_env.insert(iv_name.clone(), EnvVal::Scalar(iv_param));
+        let mut exit_env_vals = Vec::with_capacity(loop_vars.len());
+        for k in &loop_vars {
+            match &self.env[k] {
+                EnvVal::Scalar(v) => {
+                    let ty = self.func.val_types[v.0 as usize];
+                    let hp = self.func.add_block_param(header_bb, ty);
+                    header_env.insert(k.clone(), EnvVal::Scalar(hp));
+                    let ep = self.func.add_block_param(exit_bb, ty);
+                    exit_env_vals.push(EnvVal::Scalar(ep));
+                }
+                EnvVal::Struct(vs) => {
+                    let mut hps = Vec::with_capacity(vs.len());
+                    let mut eps = Vec::with_capacity(vs.len());
+                    for &v in vs {
+                        let ty = self.func.val_types[v.0 as usize];
+                        hps.push(self.func.add_block_param(header_bb, ty));
+                        eps.push(self.func.add_block_param(exit_bb, ty));
+                    }
+                    header_env.insert(k.clone(), EnvVal::Struct(hps));
+                    exit_env_vals.push(EnvVal::Struct(eps));
+                }
+            }
+        }
+
+        let flatten_vars = |env: &HashMap<String, EnvVal>, vars: &[String]| -> Vec<ValId> {
+            let mut out = Vec::new();
+            for k in vars {
+                match &env[k] {
+                    EnvVal::Scalar(v) => out.push(*v),
+                    EnvVal::Struct(vs) => out.extend_from_slice(vs),
+                }
+            }
+            out
+        };
+
+        self.cur_bb = header_bb;
+        self.env = header_env;
+        self.terminated = false;
+        let cond_val = self
+            .func
+            .push_inst(
+                header_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: cmp_op,
+                    lhs: iv_param,
+                    rhs: end_val,
+                },
+            )
+            .1
+            .unwrap();
+        let exit_args = flatten_vars(&self.env, &loop_vars);
+        self.func.set_term(
+            header_bb,
+            Terminator::Branch {
+                cond: cond_val,
+                then_bb: body_bb,
+                then_args: Vec::new(),
+                else_bb: exit_bb,
+                else_args: exit_args,
+            },
+        );
+
+        self.cur_bb = body_bb;
+        self.terminated = false;
+        let mut elem_binding_name = None;
+        let mut map_key_binding = None;
+        if let Some((bname, elem_ty, arr, slice_meta, map_key)) = elem_load {
+            let key_w = map_key.as_ref().map_or(0, |(kt, _)| self.type_slots(kt));
+            if let Some((kt, kname)) = map_key {
+                let kw = self.type_slots(&kt).max(1);
+                let mut extra_dsts = Vec::with_capacity(kw.saturating_sub(1) as usize);
+                for _ in 1..kw {
+                    extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
+                }
+                let (iid, Some(first)) = self.func.push_inst(
+                    body_bb,
+                    Some(IrType::I64),
+                    InstOp::ArrayLoad {
+                        arr,
+                        slice_meta: None,
+                        idx: iv_param,
+                        offset: 0,
+                        extra_dsts: extra_dsts.clone(),
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                for &d in &extra_dsts {
+                    self.func.val_defs[d.0 as usize] = iid;
+                }
+                if kw == 1 {
+                    self.env.insert(kname.clone(), EnvVal::Scalar(first));
+                } else {
+                    let mut vs = vec![first];
+                    vs.extend(extra_dsts);
+                    self.env.insert(kname.clone(), EnvVal::Struct(vs));
+                }
+                map_key_binding = Some(kname);
+            }
+            let slots = self.type_slots(&elem_ty).max(1);
+            if slots == 1 && slice_meta.is_none() && key_w == 0 {
+                let et = lower_type(self.checked, &elem_ty).unwrap_or(IrType::I64);
+                let v = self
+                    .func
+                    .push_inst(body_bb, Some(et), InstOp::ArrGet1 { arr, idx: iv_param })
+                    .1
+                    .unwrap();
+                self.env.insert(bname.clone(), EnvVal::Scalar(v));
+            } else {
+                let mut extra_dsts = Vec::with_capacity(slots.saturating_sub(1) as usize);
+                for _ in 1..slots {
+                    extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
+                }
+                let (iid, Some(first)) = self.func.push_inst(
+                    body_bb,
+                    Some(IrType::I64),
+                    InstOp::ArrayLoad {
+                        arr,
+                        slice_meta,
+                        idx: iv_param,
+                        offset: key_w,
+                        extra_dsts: extra_dsts.clone(),
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                for &d in &extra_dsts {
+                    self.func.val_defs[d.0 as usize] = iid;
+                }
+                if slots == 1 {
+                    self.env.insert(bname.clone(), EnvVal::Scalar(first));
+                } else {
+                    let mut vs = vec![first];
+                    vs.extend(extra_dsts);
+                    self.env.insert(bname.clone(), EnvVal::Struct(vs));
+                }
+            }
+            elem_binding_name = Some(bname);
+        }
+
+        let mut step_params = Vec::with_capacity(loop_vars.len());
+        for k in &loop_vars {
+            match &self.env[k] {
+                EnvVal::Scalar(v) => {
+                    let ty = self.func.val_types[v.0 as usize];
+                    step_params.push(self.func.add_block_param(step_bb, ty));
+                }
+                EnvVal::Struct(vs) => {
+                    for &v in vs {
+                        let ty = self.func.val_types[v.0 as usize];
+                        step_params.push(self.func.add_block_param(step_bb, ty));
+                    }
+                }
+            }
+        }
+
+        self.loops.push(LoopInfo {
+            header_bb: step_bb,
+            exit_bb,
+            loop_vars: loop_vars.clone(),
+        });
+        if !self.lower_stmt(body)? {
+            self.loops.pop();
+            return Ok(false);
+        }
+        self.loops.pop();
+
+        if !self.terminated {
+            let step_args = flatten_vars(&self.env, &loop_vars);
+            self.func.set_term(
+                self.cur_bb,
+                Terminator::Jump {
+                    target: step_bb,
+                    args: step_args,
+                },
+            );
+        }
+        let next_iv = self
+            .func
+            .push_inst(
+                step_bb,
+                Some(IrType::I64),
+                InstOp::AddI64Imm {
+                    lhs: iv_param,
+                    imm: 1,
+                },
+            )
+            .1
+            .unwrap();
+        let mut back_args = vec![next_iv];
+        back_args.extend(step_params);
+        self.func.set_term(
+            step_bb,
+            Terminator::Jump {
+                target: header_bb,
+                args: back_args,
+            },
+        );
+
+        self.cur_bb = exit_bb;
+        self.terminated = false;
+        self.env.remove(&iv_name);
+        if let Some(bn) = elem_binding_name {
+            self.env.remove(&bn);
+        }
+        if let Some(kn) = map_key_binding {
+            self.env.remove(&kn);
+        }
+        for (k, ev) in loop_vars.into_iter().zip(exit_env_vals) {
+            self.env.insert(k, ev);
+        }
+        Ok(true)
+    }
+
+    fn writeback_collection_place(&mut self, place_ast: AstId, handle: ValId) -> Result<(), String> {
+        if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(place_ast) {
+            if let Some(obj) = self.lower_expr(base_ast)? {
+                let op = if is_arena {
+                    InstOp::StoreArenaField { ptr: obj, slot_off: off, val: handle }
+                } else {
+                    InstOp::StoreField { obj, slot_off: off, val: handle }
+                };
+                self.func.push_inst(self.cur_bb, None, op);
+            }
+            return Ok(());
+        }
+        if let AstNode::FieldAccess { object, field } = *self.module.arena.get(place_ast)
+            && let AstNode::Index { object: arr_ast, index: idx_ast } = *self.module.arena.get(object)
+            && matches!(self.expr_type(arr_ast), Type::DynArray(_))
+        {
+            let fname = self.module.interner.resolve(field);
+            let elem_ty = self.expr_type(object);
+            if let Some((off, slots)) = self.field_offset(&elem_ty, fname)
+                && let (Some(arr), Some(idx)) = (self.lower_expr(arr_ast)?, self.lower_expr(idx_ast)?)
+            {
+                let ptr = self
+                    .func
+                    .push_inst(self.cur_bb, Some(IrType::Ptr), InstOp::ElemAddr { arr, idx, stride_slots: slots })
+                    .1
+                    .unwrap();
+                self.func.push_inst(self.cur_bb, None, InstOp::StoreOff { ptr, slot_off: off, val: handle });
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_any_vals(&mut self, expr_id: AstId, ty: &Type) -> Result<Option<Vec<ValId>>, String> {
+        if self.type_slots(ty) > 1 {
+            self.lower_struct_expr(expr_id)
+        } else {
+            Ok(self.lower_expr(expr_id)?.map(|v| vec![v]))
+        }
+    }
+
+    fn emit_general_map_insert(
+        &mut self,
+        map: ValId,
+        key_vals: Vec<ValId>,
+        val_vals: Vec<ValId>,
+        is_str: bool,
+    ) {
+        let key_w = key_vals.len() as u8;
+        let idx = self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::I64),
+                InstOp::MapFind {
+                    map,
+                    key_vals: key_vals.clone(),
+                    is_str,
+                },
+            )
+            .1
+            .unwrap();
+        let neg1 = self.emit_const_i64(-1);
+        let missing = self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::Eq,
+                    lhs: idx,
+                    rhs: neg1,
+                },
+            )
+            .1
+            .unwrap();
+        let push_bb = self.func.new_block();
+        let store_bb = self.func.new_block();
+        let done_bb = self.func.new_block();
+        self.func.set_term(
+            self.cur_bb,
+            Terminator::Branch {
+                cond: missing,
+                then_bb: push_bb,
+                then_args: Vec::new(),
+                else_bb: store_bb,
+                else_args: Vec::new(),
+            },
+        );
+        let mut entry = key_vals;
+        entry.extend_from_slice(&val_vals);
+        self.func
+            .push_inst(push_bb, None, InstOp::ArrayPush { arr: map, vals: entry });
+        self.func.set_term(
+            push_bb,
+            Terminator::Jump {
+                target: done_bb,
+                args: Vec::new(),
+            },
+        );
+        self.func.push_inst(
+            store_bb,
+            None,
+            InstOp::ArrayStore {
+                arr: map,
+                slice_meta: None,
+                idx,
+                offset: key_w,
+                vals: val_vals,
+            },
+        );
+        self.func.set_term(
+            store_bb,
+            Terminator::Jump {
+                target: done_bb,
+                args: Vec::new(),
+            },
+        );
+        self.cur_bb = done_bb;
+    }
+
+    fn lower_allocated_struct(
+        &mut self,
+        id: crate::types::TypeDefId,
+        is_arena: bool,
+        fields: lunaria_syntax::AstRange,
+    ) -> Result<Option<ValId>, String> {
+        let Some(s) = self.checked.get_struct(id) else {
+            return Ok(None);
+        };
+        let mut slot_offsets = Vec::with_capacity(s.fields.len());
+        let mut total_slots = 0u8;
+        for f in &s.fields {
+            let w = lower_type(self.checked, &f.ty).map(|t| t.slots().max(1)).unwrap_or(1);
+            slot_offsets.push((f.name.clone(), total_slots, f.ty.clone(), w));
+            total_slots = total_slots.saturating_add(w);
+        }
+        let size_bytes = u16::from(total_slots.max(1)) * 8;
+        let obj = if is_arena {
+            self.func
+                .push_inst(
+                    self.cur_bb,
+                    Some(IrType::ArenaPtr),
+                    InstOp::ArenaAlloc {
+                        size_bytes,
+                        align_shift: 3,
+                    },
+                )
+                .1
+                .unwrap()
+        } else {
+            self.func
+                .push_inst(
+                    self.cur_bb,
+                    Some(IrType::ArcHandle),
+                    InstOp::ArcAlloc { size_bytes },
+                )
+                .1
+                .unwrap()
+        };
+        let mut inited = vec![false; total_slots as usize];
+        for &fid in self.module.arena.slice(fields) {
+            let AstNode::StructLitField { name, value } = *self.module.arena.get(fid) else {
+                return Ok(None);
+            };
+            let fname = self.module.interner.resolve(name);
+            let Some((_, off, fty, _)) = slot_offsets.iter().find(|(n, _, _, _)| n == fname)
+            else {
+                return Ok(None);
+            };
+            let vals = if matches!(fty, Type::Struct(_)) {
+                let Some(vs) = self.lower_struct_expr(value)? else {
+                    return Ok(None);
+                };
+                vs
+            } else {
+                let Some(v) = self.lower_expr(value)? else {
+                    return Ok(None);
+                };
+                vec![v]
+            };
+            for (i, v) in vals.into_iter().enumerate() {
+                let slot_off = *off + i as u8;
+                inited[slot_off as usize] = true;
+                let op = if is_arena {
+                    InstOp::StoreArenaField {
+                        ptr: obj,
+                        slot_off,
+                        val: v,
+                    }
+                } else {
+                    InstOp::StoreField {
+                        obj,
+                        slot_off,
+                        val: v,
+                    }
+                };
+                self.func.push_inst(self.cur_bb, None, op);
+            }
+        }
+        for (slot_off, was_inited) in inited.into_iter().enumerate() {
+            if !was_inited {
+                let z = self.emit_const_i64(0);
+                let op = if is_arena {
+                    InstOp::StoreArenaField {
+                        ptr: obj,
+                        slot_off: slot_off as u8,
+                        val: z,
+                    }
+                } else {
+                    InstOp::StoreField {
+                        obj,
+                        slot_off: slot_off as u8,
+                        val: z,
+                    }
+                };
+                self.func.push_inst(self.cur_bb, None, op);
+            }
+        }
+        Ok(Some(obj))
+    }
+
+    fn lower_call_args(
+        &mut self,
+        finfo: &crate::checker::FnInfo,
+        callee: AstId,
+        args: lunaria_syntax::AstRange,
+    ) -> Result<Option<Vec<ValId>>, String> {
+        let mut arg_vals = Vec::new();
+        if let Some(ref rty) = finfo.receiver_type
+            && let AstNode::FieldAccess { object, .. } = *self.module.arena.get(callee)
+        {
+            if matches!(rty, Type::Struct(_)) {
+                let Some(vs) = self.lower_struct_expr(object)? else {
+                    return Ok(None);
+                };
+                arg_vals.extend(vs);
+            } else {
+                let Some(v) = self.lower_expr(object)? else {
+                    return Ok(None);
+                };
+                arg_vals.push(v);
+            }
+        }
+        let mut ordered = vec![None; finfo.params.len()];
+        for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
+            let AstNode::CallArg { name, value } = *self.module.arena.get(aid) else {
+                return Ok(None);
+            };
+            let pos = name
+                .and_then(|nsym| {
+                    let nstr = self.module.interner.resolve(nsym);
+                    finfo.params.iter().position(|p| p.name == nstr)
+                })
+                .or(Some(i));
+            if let Some(idx) = pos.filter(|&idx| idx < ordered.len()) {
+                ordered[idx] = Some(value);
+            }
+        }
+        for (param, arg_opt) in finfo.params.iter().zip(ordered) {
+            let Some(aval) = arg_opt else {
+                return Ok(None);
+            };
+            if self.type_slots(&param.ty) > 1 {
+                let Some(vs) = self.lower_struct_expr(aval)? else {
+                    return Ok(None);
+                };
+                arg_vals.extend(vs);
+            } else {
+                let Some(v) = self.lower_expr(aval)? else {
+                    return Ok(None);
+                };
+                arg_vals.push(v);
+            }
+        }
+        Ok(Some(arg_vals))
     }
 
     fn try_inline_leaf_call_scalar(
@@ -1455,6 +3275,17 @@ impl<'a> Lowerer<'a> {
         };
         self.env = saved_env;
         Ok(res)
+    }
+}
+
+fn assign_to_bin(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp::AddAssign => BinOp::Add,
+        AssignOp::SubAssign => BinOp::Sub,
+        AssignOp::MulAssign => BinOp::Mul,
+        AssignOp::DivAssign => BinOp::Div,
+        AssignOp::RemAssign => BinOp::Rem,
+        AssignOp::Assign => unreachable!(),
     }
 }
 
