@@ -175,7 +175,7 @@ JMP_UNLESS_CMP(OP_JMP_UNLESS_LE_I64, op_jmp_unless_le_i64, (int64_t)base[a] <= (
 OP_BEGIN(OP_JMP_BACK, op_jmp_back)
     fuel -= 1;
     if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);
+        TRAP_EXIT(STATUS_TRAP_FUEL);
     }
     int32_t offset = LUNARIA_INSN_E(*pc);
     int64_t target = (int64_t)(pc - ctx->code_base) + (int64_t)offset;
@@ -211,7 +211,7 @@ LOOP_IF_CMP(OP_LOOP_IF_LE_I64, op_loop_if_le_i64, (int64_t)base[a] <= (int64_t)b
 OP_BEGIN(OP_LOOP_IF_LT_I64_CONST, op_loop_if_lt_i64_const)
     fuel -= 1;
     if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);
+        TRAP_EXIT(STATUS_TRAP_FUEL);
     }
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
@@ -233,7 +233,7 @@ OP_END()
 OP_BEGIN(OP_CALL, op_call)
     fuel -= 1;
     if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);
+        TRAP_EXIT(STATUS_TRAP_FUEL);
     }
     uint32_t insn = *pc;
     uint8_t win_off = LUNARIA_INSN_A(insn);
@@ -331,6 +331,7 @@ OP_BEGIN(OP_CALL_HOST, op_call_host)
 
     uint32_t status = ctx->host_fns[fn_id](ctx, ctx->base_offset + (uint32_t)a);
     if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        ctx->pc_idx = (uint32_t)(pc - ctx->code_base);
         ctx->status = status;
         return status;
     }
@@ -400,7 +401,7 @@ OP_BEGIN(OP_ARC_ALLOC, op_arc_alloc)
     uint64_t ptr = 0u;
     uint32_t st = lunaria_rt_arc_alloc(ctx, base[b], &ptr);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     base[a] = ptr;
     DISPATCH_NEXT();
@@ -436,7 +437,7 @@ OP_BEGIN(OP_WEAK_NEW, op_weak_new)
     uint64_t key = 0u;
     uint32_t st = lunaria_rt_weak_new(ctx, base[b], &key);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     base[a] = key;
     DISPATCH_NEXT();
@@ -474,7 +475,7 @@ OP_BEGIN(OP_ARENA_ALLOC, op_arena_alloc)
     uint64_t ptr = 0u;
     uint32_t st = lunaria_rt_arena_alloc(ctx, size, (uint64_t)c, &ptr);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     base[a] = ptr;
     DISPATCH_NEXT();
@@ -1000,7 +1001,7 @@ OP_BEGIN(OP_MAP_NEW, op_map_new)
     REG_CHECK(a >= regs_left);
     uint32_t st = lunaria_rt_map_new(ctx, key_kind, val_slots, &base[a]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()
@@ -1065,7 +1066,7 @@ OP_BEGIN(OP_MAP_INSERT, op_map_insert)
     }
     uint32_t st = lunaria_rt_map_insert_u64(ctx, obj, key, &base[c]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()
@@ -1221,7 +1222,7 @@ OP_BEGIN(OP_STR_CONCAT, op_str_concat)
     REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
     uint32_t st = lunaria_rt_str_concat(ctx, &base[b], &base[c], &base[a]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()
@@ -1232,7 +1233,7 @@ OP_BEGIN(OP_STR_SLICE, op_str_slice)
     REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
     uint32_t st = lunaria_rt_str_slice(ctx, &base[b], base[c], base[c + 1u], &base[a]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()
@@ -1242,7 +1243,7 @@ OP_BEGIN(OP_FMT_NEW, op_fmt_new)
     REG_CHECK(a >= regs_left);
     uint32_t st = lunaria_rt_fmt_new(ctx, &base[a]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()
@@ -1257,7 +1258,7 @@ OP_BEGIN(OP_FMT_PUSH, op_fmt_push)
     REG_CHECK(a >= regs_left || b + (kind == 4u ? 1u : 0u) >= regs_left);
     uint32_t st = lunaria_rt_fmt_push(ctx, base[a], &base[b], kind, spec);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_TO(pc + 2);
 OP_END()
@@ -1268,7 +1269,7 @@ OP_BEGIN(OP_FMT_FINISH, op_fmt_finish)
     REG_CHECK(a + 1u >= regs_left || b >= regs_left);
     uint32_t st = lunaria_rt_fmt_finish(ctx, base[b], &base[a]);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
-        return trap_exit(ctx, pc, base, fuel, st);
+        TRAP_EXIT(st);
     }
     DISPATCH_NEXT();
 OP_END()

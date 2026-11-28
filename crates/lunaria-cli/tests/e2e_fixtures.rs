@@ -535,3 +535,82 @@ fn e2e_lbc_debug_info_strip_and_crc32() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_runtime_stack_trace_debug_and_stripped() {
+    let dir = std::env::temp_dir().join(format!("lunaria_m3_trace_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let helper_path = dir.join("scoring.luna");
+    let main_path = dir.join("main.luna");
+    std::fs::write(
+        &helper_path,
+        "\
+pub fn clamp_score(i: i64) -> i64
+    let a = [10, 20]
+    return a[i]
+end
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_path,
+        "\
+import scoring
+
+pub fn main() -> i64
+    return scoring.clamp_score(5)
+end
+",
+    )
+    .unwrap();
+
+    // 1. Debug build -> human-readable trace with function names, files, and line numbers
+    let dbg_lbc = dir.join("debug.lbc");
+    lunaria_cli::build_file(&lunaria_cli::BuildOptions {
+        input: main_path.clone(),
+        output: Some(dbg_lbc.clone()),
+        json: false,
+        strip: false,
+    })
+    .unwrap();
+    let err = lunaria_cli::run_file(&lunaria_cli::RunOptions {
+        input: dbg_lbc,
+        entry: None,
+        fuel: None,
+        json: false,
+    })
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("runtime trap: TrapOob"), "{text}");
+    assert!(text.contains("scoring.clamp_score"), "{text}");
+    assert!(text.contains("scoring.luna:3"), "{text}");
+    assert!(text.contains("main ("), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&err.to_json()).unwrap();
+    assert_eq!(json["kind"], "trap");
+    assert!(json["frames"].as_array().unwrap().len() >= 2);
+
+    // 2. Stripped build -> fn#N (+0xXXXX) trace without filenames/function names
+    let strip_lbc = dir.join("stripped.lbc");
+    lunaria_cli::build_file(&lunaria_cli::BuildOptions {
+        input: main_path,
+        output: Some(strip_lbc.clone()),
+        json: false,
+        strip: true,
+    })
+    .unwrap();
+    let err_s = lunaria_cli::run_file(&lunaria_cli::RunOptions {
+        input: strip_lbc,
+        entry: None,
+        fuel: None,
+        json: false,
+    })
+    .unwrap_err();
+    let text_s = err_s.to_string();
+    assert!(text_s.contains("runtime trap: TrapOob"), "{text_s}");
+    assert!(text_s.contains("at fn#"), "{text_s}");
+    assert!(!text_s.contains("scoring.luna"), "{text_s}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

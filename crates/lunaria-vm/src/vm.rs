@@ -1,10 +1,12 @@
 //! Safe high-level [`Vm`] wrapper owning registers, call frames, ARC heap, and frame arena.
 
+use std::fmt;
+
 use lunaria_handles::FrameArena;
 
 use crate::{
     arc::ArcHeap,
-    bytecode::Module,
+    bytecode::{DebugInfo, Module},
     context::{
         CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_OOB, VmContext,
         VmStatus, lunaria_vm_run,
@@ -49,11 +51,64 @@ impl Default for VmConfig {
     }
 }
 
+/// A single frame in a runtime [`StackTrace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackFrame {
+    pub fn_id: Option<u32>,
+    pub pc: u32,
+    pub pc_offset_in_fn: u32,
+    pub func_name: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+}
+
+impl fmt::Display for StackFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.func_name, &self.file, self.line) {
+            (Some(name), Some(file), Some(line)) => write!(f, "at {name} ({file}:{line})"),
+            (Some(name), _, _) => write!(f, "at {name} (+0x{:04x})", self.pc_offset_in_fn),
+            (None, Some(file), Some(line)) => {
+                let fid = self.fn_id.unwrap_or(0);
+                write!(f, "at fn#{fid} ({file}:{line})")
+            }
+            (None, _, _) => {
+                if let Some(fid) = self.fn_id {
+                    write!(f, "at fn#{fid} (+0x{:04x})", self.pc_offset_in_fn)
+                } else {
+                    write!(f, "at pc#0x{:04x}", self.pc)
+                }
+            }
+        }
+    }
+}
+
+/// Structured runtime stack trace captured on a VM trap (zero cost on normal execution).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackTrace {
+    pub status: VmStatus,
+    pub frames: Vec<StackFrame>,
+}
+
+impl fmt::Display for StackTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "runtime trap: {:?}", self.status)?;
+        for (i, frame) in self.frames.iter().enumerate() {
+            if i + 1 < self.frames.len() {
+                writeln!(f, "  {frame}")?;
+            } else {
+                write!(f, "  {frame}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// High-level Lunaria virtual machine instance.
 pub struct Vm {
     code: Vec<u32>,
     constants: Vec<u64>,
     func_table: Vec<FuncEntry>,
+    debug: Option<DebugInfo>,
     regs: Vec<u64>,
     frames: Vec<CallFrame>,
     ctx_stack: Vec<u64>,
@@ -99,6 +154,7 @@ impl Vm {
             code,
             constants: module.constants.clone(),
             func_table,
+            debug: module.debug.clone(),
             regs: vec![0_u64; config.regs_cap],
             frames: vec![CallFrame::default(); frames_cap],
             ctx_stack: vec![0_u64; config.ctx_cap],
@@ -159,6 +215,52 @@ impl Vm {
     /// Returns the last VM execution status.
     pub fn status(&self) -> VmStatus {
         self.status
+    }
+
+    /// Captures a structured [`StackTrace`] from the current PC and active call frames.
+    ///
+    /// Only called on trap/error paths; normal VM execution never allocates or queries debug info.
+    pub fn stack_trace(&self) -> StackTrace {
+        let mut frames = Vec::with_capacity(self.frame_count as usize + 1);
+        frames.push(self.frame_for_pc(self.pc_idx));
+        let count = (self.frame_count as usize).min(self.frames.len());
+        for cf in self.frames[..count].iter().rev() {
+            frames.push(self.frame_for_pc(cf.saved_pc.saturating_sub(1)));
+        }
+        StackTrace {
+            status: self.status,
+            frames,
+        }
+    }
+
+    fn frame_for_pc(&self, pc: u32) -> StackFrame {
+        let mut best: Option<(u32, u32)> = None;
+        for (idx, entry) in self.func_table.iter().enumerate() {
+            if entry.entry_pc <= pc && best.is_none_or(|(_, prev_ep)| entry.entry_pc >= prev_ep) {
+                best = Some((idx as u32, entry.entry_pc));
+            }
+        }
+        let (fn_id, pc_offset_in_fn) = match best {
+            Some((id, ep)) => (Some(id), pc.saturating_sub(ep)),
+            None => (None, pc),
+        };
+        let (func_name, file, line) = if let Some(dbg) = &self.debug {
+            let name = fn_id.and_then(|id| dbg.func_name(id as usize)).map(str::to_owned);
+            let (file, line) = dbg
+                .lookup_location(pc)
+                .map_or((None, None), |(f, l)| (Some(f.to_owned()), Some(l)));
+            (name, file, line)
+        } else {
+            (None, None, None)
+        };
+        StackFrame {
+            fn_id,
+            pc,
+            pc_offset_in_fn,
+            func_name,
+            file,
+            line,
+        }
     }
 
     /// Returns the value yielded by the most recent `OP_YIELD`.

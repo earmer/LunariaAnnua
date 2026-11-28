@@ -126,6 +126,7 @@ static LUNARIA_COLD uint32_t lunaria_vm_run_checked(VmContext *ctx) {
 
 #define LUNARIA_FAST_PATH 0
 #define TRAP_OOB() return trap_oob(ctx, pc, base, fuel)
+#define TRAP_EXIT(st) return trap_exit(ctx, pc, base, fuel, (st))
 #define OP_BEGIN(op_enum, fn_name) case op_enum: {
 #define OP_END()                   }
 #define DISPATCH_TO(next_pc)                                                       \
@@ -152,6 +153,7 @@ static LUNARIA_COLD uint32_t lunaria_vm_run_checked(VmContext *ctx) {
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
 #undef TRAP_OOB
+#undef TRAP_EXIT
 #undef LUNARIA_FAST_PATH
 }
 
@@ -220,8 +222,16 @@ static LUNARIA_COLD LUNARIA_PRESERVE_NONE uint32_t trap_oob_fast(OP_SIG) {
     return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
 }
 
+static LUNARIA_COLD uint32_t trap_status_fast(
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel, FastFrame *fp, uint32_t st
+) {
+    sync_fast_to_call_frames(ctx, fp);
+    return trap_exit(ctx, pc, base, fuel, st);
+}
+
 #define LUNARIA_FAST_PATH 1
 #define TRAP_OOB() LUNARIA_MUSTTAIL return trap_oob_fast(ctx, pc, base, fuel, table, fp)
+#define TRAP_EXIT(st) return trap_status_fast(ctx, pc, base, fuel, fp, (st))
 #define OP_BEGIN(op_enum, fn_name) static LUNARIA_PRESERVE_NONE uint32_t fn_name(OP_SIG) {
 #define OP_END()                   }
 
@@ -254,6 +264,7 @@ static LUNARIA_PRESERVE_NONE uint32_t op_invalid(OP_SIG) {
 #undef DISPATCH_TO
 #undef DISPATCH_NEXT
 #undef TRAP_OOB
+#undef TRAP_EXIT
 #undef LUNARIA_FAST_PATH
 
 static const OpHandler k_dispatch_table[256] = {

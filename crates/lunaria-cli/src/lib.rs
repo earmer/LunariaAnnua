@@ -102,6 +102,7 @@ pub enum CliError {
     RuntimeTrap {
         status: VmStatus,
         fuel_remaining: i32,
+        trace: lunaria_vm::StackTrace,
     },
 }
 
@@ -122,10 +123,30 @@ impl CliError {
             Self::RuntimeTrap {
                 status,
                 fuel_remaining,
-            } => serde_json::json!({
-                "status": status_label(*status), "kind": "trap", "fuel_remaining": fuel_remaining,
-            })
-            .to_string(),
+                trace,
+            } => {
+                let frames: Vec<_> = trace
+                    .frames
+                    .iter()
+                    .map(|fr| {
+                        serde_json::json!({
+                            "fn_id": fr.fn_id,
+                            "pc": fr.pc,
+                            "pc_offset_in_fn": fr.pc_offset_in_fn,
+                            "func_name": fr.func_name,
+                            "file": fr.file,
+                            "line": fr.line,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "status": status_label(*status),
+                    "kind": "trap",
+                    "fuel_remaining": fuel_remaining,
+                    "frames": frames,
+                })
+                .to_string()
+            }
         }
     }
 }
@@ -185,11 +206,9 @@ impl fmt::Display for CliError {
             Self::Decode(m) => write!(f, "bytecode decode error: {m}"),
             Self::EntryNotFound(n) => write!(f, "entry function `{n}` not found"),
             Self::RuntimeTrap {
-                status,
-                fuel_remaining,
-            } => {
-                write!(f, "VM trap: {} (fuel_remaining={fuel_remaining})", status_label(*status))
-            }
+                trace,
+                ..
+            } => write!(f, "{trace}"),
         }
     }
 }
@@ -345,6 +364,7 @@ pub fn run_file(opts: &RunOptions) -> Result<RunReport, CliError> {
         return Err(CliError::RuntimeTrap {
             status,
             fuel_remaining: vm.fuel(),
+            trace: vm.stack_trace(),
         });
     }
     let raw_result = vm.reg(0).unwrap_or(0);

@@ -25,7 +25,8 @@ pub use fmt::{
 };
 pub use host::{HostCall, HostClosure, HostEntry, HostRegistry};
 pub use vm::{
-    DEFAULT_CTX_CAP, DEFAULT_FUEL, DEFAULT_REGS_CAP, Vm, VmConfig, host_read_reg, host_write_reg,
+    DEFAULT_CTX_CAP, DEFAULT_FUEL, DEFAULT_REGS_CAP, StackFrame, StackTrace, Vm, VmConfig,
+    host_read_reg, host_write_reg,
 };
 
 #[cfg(test)]
@@ -624,5 +625,71 @@ mod tests {
         assert_eq!(vm.reg(0), Some(10_000));
         assert!(vm.reg(8).unwrap() > 14);
         assert_eq!(vm.arc_live_count(), 0);
+    }
+
+    #[test]
+    fn stack_trace_debug_stripped_fuel_and_host_error() {
+        use crate::bytecode::DebugInfo;
+
+        // fn#0 (pc 0..3): calls fn#1 at pc 1, halts at pc 2
+        // fn#1 (pc 3..6): calls host#0 at pc 3, divides by zero at pc 4, ret at pc 5
+        let mut dbg = DebugInfo::default();
+        dbg.files.push("main.luna".to_owned());
+        dbg.files.push("helper.luna".to_owned());
+        dbg.func_names.push("main".to_owned());
+        dbg.func_names.push("helper.boom".to_owned());
+        dbg.push_line(0, 0, 8);
+        dbg.push_line(1, 0, 9);
+        dbg.push_line(3, 1, 14);
+        dbg.push_line(4, 1, 15);
+
+        let mut module = Module::new(
+            vec![fn_meta(0, 0, 4), fn_meta(3, 0, 4)],
+            vec![],
+            vec![
+                imm(0, 10),
+                abc(Call, 2, 1, 0), // pc 1
+                halt(),             // pc 2
+                ad(CallHost, 0, 0), // pc 3
+                imm(1, 0),          // pc 4
+                abc(DivI64, 0, 0, 1),
+                abc(Ret, 0, 0, 0),
+            ],
+        )
+        .with_host_imports(vec!["fail_host".to_owned()]);
+        module.debug = Some(dbg);
+
+        // 1. Host callback returning Err -> multi-frame debug trace
+        let mut reg = HostRegistry::new();
+        reg.register("fail_host", |_| Err(STATUS_TRAP_OOB));
+        let mut vm = Vm::new(&module);
+        vm.bind_hosts(&reg).unwrap();
+        assert_eq!(vm.run(0), VmStatus::TrapOob);
+        let trace = vm.stack_trace();
+        assert_eq!(trace.frames.len(), 2);
+        let rendered = trace.to_string();
+        assert!(rendered.contains("runtime trap: TrapOob"), "{rendered}");
+        assert!(rendered.contains("at helper.boom (helper.luna:14)"), "{rendered}");
+        assert!(rendered.contains("at main (main.luna:9)"), "{rendered}");
+
+        // 2. Stripped module -> fn#N (+0xXXXX) format
+        let mut stripped = module.clone();
+        stripped.debug = None;
+        let mut vm_s = Vm::new(&stripped);
+        vm_s.bind_hosts(&reg).unwrap();
+        assert_eq!(vm_s.run(0), VmStatus::TrapOob);
+        let rendered_s = vm_s.stack_trace().to_string();
+        assert!(rendered_s.contains("at fn#1 (+0x0000)"), "{rendered_s}");
+        assert!(rendered_s.contains("at fn#0 (+0x0001)"), "{rendered_s}");
+
+        // 3. Fuel trap inside nested call -> multi-frame trace
+        let mut ok_reg = HostRegistry::new();
+        ok_reg.register("fail_host", |_| Ok(()));
+        let mut vm_f = Vm::new(&module);
+        vm_f.bind_hosts(&ok_reg).unwrap();
+        vm_f.set_fuel(1); // traps on OP_CALL at pc 1
+        assert_eq!(vm_f.run(0), VmStatus::TrapFuel);
+        assert_eq!(vm_f.stack_trace().status, VmStatus::TrapFuel);
+        assert_eq!(vm_f.stack_trace().frames[0].line, Some(9));
     }
 }

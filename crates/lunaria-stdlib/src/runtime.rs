@@ -2,7 +2,8 @@
 //! loading `.lbc` into `lunaria-vm::Vm`), and a pluggable `MockModuleCompiler`.
 
 use lunaria_vm::{
-    DecodeError, HostCall, HostRegistry, Instruction, Module, Opcode, Vm, VmConfig, VmStatus,
+    DecodeError, HostCall, HostRegistry, Instruction, Module, Opcode, StackTrace, Vm, VmConfig,
+    VmStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -148,11 +149,12 @@ pub struct LoadedModuleInfo {
 }
 
 /// Result of executing a loaded module in `lunaria-vm::Vm`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionResult {
     pub status: VmStatus,
     pub r0: Option<u64>,
     pub fuel_remaining: i32,
+    pub stack_trace: Option<StackTrace>,
 }
 
 struct LoadedModule {
@@ -243,10 +245,12 @@ impl<C: ModuleCompiler> HotReloadRuntime<C> {
         );
         vm.bind_hosts(&self.hosts).map_err(RuntimeError::UnresolvedHost)?;
         let status = vm.run(entry_pc);
+        let stack_trace = (status != VmStatus::Ok).then(|| vm.stack_trace());
         Ok(ExecutionResult {
             status,
             r0: vm.reg(0),
             fuel_remaining: vm.fuel(),
+            stack_trace,
         })
     }
 
