@@ -43,45 +43,60 @@ cargo run -p lunaria-cli -- run path/to/main.luna
 cargo run -p lunaria-cli -- run path/to/main.luna --fuel 100000 --json
 ```
 
-## Module System
+## Module System & Language Features
 
 - **Multi-file relative `import`**: `import helper` or `import sub.mod` resolves
-  relative `.luna` files from the importing file's directory, type-checks across
-  modules (`pub` visibility, qualified `mod.fn(...)` / `mod.Struct`), and reports
-  missing files or cyclic imports.
-- **Built-in `std.*` namespaces**: `import std.math` and `import std.io` bind
-  directly to standard library host functions.
+  relative `.luna` files from the importing file's directory, enforces `pub`
+  visibility across modules (`pub fn`, `pub struct`, `pub const`), supports
+  qualified `mod.fn(...)` / `mod.Struct` / `mod.CONST`, and reports missing
+  files or cyclic imports.
+- **Built-in `std.*` namespaces**: `import std.math`, `import std.io`, and
+  `import std.fs` bind directly to standard library host functions (fake
+  `std.ui`/`std.fs` stubs have been removed).
 - **Single-`.lbc` linking**: `lunac build` and `lunac run` lower and link all
   reachable user modules into a single `.lbc` `Module` through the SSA IR
   pipeline with namespaced function symbols.
+- **Scalar casts (`expr as T`)**: Explicit casts across scalar numeric types.
+- **Strings (`str`) & compile-time `f"..."` formatting**:
+  - 2-slot `LunaStr` (inline SSO up to 14 bytes; `>14`-byte heap strings are
+    ARC-tracked and reclaimed via SSO-safe `StrRetain`/`StrRelease`).
+  - Core string ops: `s.len()` / `s.len` (byte length `i64`), `a + b`
+    concatenation, and UTF-8-safe `s.slice(start, end)`.
+  - Compile-time `f"..."` formatted strings (plain `"..."` stays strictly
+    literal): `{{`/`}}` escapes, arbitrary inline `{expr}`, and statically
+    validated `{expr:spec}` (width, fill/align `<`/`>`/`^`, zero-pad `0`, float
+    precision `.N`, integer bases `x`/`X`/`b`/`o`, alternate `#`), lowered to a
+    single-buffer builder (`FmtNew`/`FmtPush`/`FmtFinish`) with zero runtime
+    format-string parsing.
 
 ## Stdlib & Host API
 
 ### `.luna` Standard Library Surface
 
-- **`std.math`** (unsuffixed `f64` math operations + `Vec2`):
+- **`std.math`** (unsuffixed ops; `abs`/`min`/`max`/`clamp` statically dispatch on `i64` or `f64`):
   - `pub struct Vec2 { x: f32, y: f32 }`
-  - `pub fn sqrt(x: f64) -> f64`
-  - `pub fn sin(x: f64) -> f64`
-  - `pub fn cos(x: f64) -> f64`
-  - `pub fn tan(x: f64) -> f64`
-  - `pub fn abs(x: f64) -> f64`
-  - `pub fn floor(x: f64) -> f64`
-  - `pub fn ceil(x: f64) -> f64`
-  - `pub fn pow(x: f64, y: f64) -> f64`
-  - `pub fn min(x: f64, y: f64) -> f64`
-  - `pub fn max(x: f64, y: f64) -> f64`
+  - `pub fn abs(x: i64 | f64) -> i64 | f64`
+  - `pub fn min(a: i64 | f64, b: i64 | f64) -> i64 | f64`
+  - `pub fn max(a: i64 | f64, b: i64 | f64) -> i64 | f64`
+  - `pub fn clamp(x: i64 | f64, lo: i64 | f64, hi: i64 | f64) -> i64 | f64`
+  - `pub fn sqrt(x: f64) -> f64`, `sin`, `cos`, `tan`, `floor`, `ceil`, `pow(x: f64, y: f64) -> f64`
 - **`std.io`** (compile-time static type dispatch to internal `std.io.__print_*` / `std.io.__println_*` host symbols):
-  - `pub fn print(v: i64 | f64 | bool | str)`
-  - `pub fn println()` / `pub fn println(v: i64 | f64 | bool | str)`
+  - `pub fn print(v: <any scalar> | str)`
+  - `pub fn println()` / `pub fn println(v: <any scalar> | str)`
+- **`std.fs`** (host-injected VFS via `VfsBackend` — `MemoryVfs` / `LocalFsVfs` — registered with `lunaria_stdlib::register_fs(&mut registry, vfs)`):
+  - `pub fn read_text(path: str) -> str`
+  - `pub fn write_text(path: str, data: str) -> bool`
+  - `pub fn exists(path: str) -> bool`
 - **Custom host functions (`@host fn`)**:
   - Annotate any extern declaration with `@host`:
     ```luna
     @host
     fn host_add(a: i64, b: i64) -> i64
     ```
-  - Lowers directly to `OP_CALL_HOST` referencing `"host_add"` in the `.lbc`
-    `host_imports` table.
+  - Parameter and return types are validated at declaration time (supporting
+    scalars, `bool`, `void`, and 2-slot `str` via `HostCall::arg_str` /
+    `HostCall::ret_str`). Lowers directly to `OP_CALL_HOST` referencing
+    `"host_add"` in the `.lbc` `host_imports` table.
 
 ### Rust Embedding API
 

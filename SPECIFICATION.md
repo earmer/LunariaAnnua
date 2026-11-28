@@ -391,26 +391,34 @@ pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: us
 
 ## 第七章：模块系统、宿主绑定与标准库架构
 
-### 7.1 已实现的模块系统与单 `.lbc` 链接
+### 7.1 已实现的模块系统、字符串与单 `.lbc` 链接
 
-*   **多文件相对 `import`：** `lunaria-compiler` 的模块解析器（`compile_file`）支持从导入文件所在目录解析相对 `.luna` 模块（如 `import helper`、`import sub.mod`），支持跨模块类型检查（`pub` 可见性、`mod.fn(...)` 与 `mod.Struct`）以及缺失文件与循环导入诊断。
-*   **内建 `std.*` 命名空间：** 支持 `import std.math` 与 `import std.io`，编译期直接绑定至宿主符号。
+*   **多文件相对 `import` 与可见性：** `lunaria-compiler` 的模块解析器（`compile_file`）支持从导入文件所在目录解析相对 `.luna` 模块（如 `import helper`、`import sub.mod`），强制执行跨模块 `pub` 可见性（`pub fn`、`pub struct`、`pub const`），支持 `expr as T` 显式标量类型转换，以及缺失文件与循环导入诊断。
+*   **内建 `std.*` 命名空间：** 支持 `import std.math`、`import std.io` 与 `import std.fs`（原假 `std.ui`/`std.fs` 占位桩已移除），编译期直接绑定至宿主符号。
 *   **单 `.lbc` 链接：** `lunac build` 与 `lunac run` 将所有可达的用户模块通过单一 SSA IR 管线统一降级并链接为单个 `.lbc` `Module`（函数名按模块命名空间修饰以防冲突）。
+*   **字符串（`str`）ARC 与编译期 `f"..."` 格式化：**
+    *   2 槽位 `LunaStr`（$\le 14$ 字节内联 SSO；$>14$ 字节堆字符串通过 SSO 安全的 `StrRetain`/`StrRelease` 指令进行 ARC 回收）。
+    *   核心字符串操作：`s.len()` / `s.len`（字节长度 `i64`）、`a + b` 拼接、`s.slice(start, end)` UTF-8 边界安全切片。
+    *   编译期 `f"..."` 格式化字符串（普通 `"..."` 保持纯字面量）：支持 `{{`/`}}` 转义、任意内联 `{expr}` 及编译期类型校验的 `{expr:spec}`（宽度、填充/对齐 `<`/`>`/`^`、补零 `0`、浮点精度 `.N`、整数进制 `x`/`X`/`b`/`o`、替代形式 `#`），降级为单缓冲构建指令序列（`FmtNew`/`FmtPush`/`FmtFinish`），零运行期格式串解析开销。
 
 ### 7.2 已实现的 `.luna` 标准库与 `@host fn` 宿主嵌入 API
 
-*   **`std.math`（无类型后缀的 `f64` 数学函数 + `Vec2`）：**
+*   **`std.math`（无类型后缀；`abs`/`min`/`max`/`clamp` 编译期静态分发 `i64`/`f64`）：**
     *   `pub struct Vec2 { x: f32, y: f32 }`
-    *   `sqrt(x: f64) -> f64`、`sin(x: f64) -> f64`、`cos(x: f64) -> f64`、`tan(x: f64) -> f64`、`abs(x: f64) -> f64`、`floor(x: f64) -> f64`、`ceil(x: f64) -> f64`
-    *   `pow(x: f64, y: f64) -> f64`、`min(x: f64, y: f64) -> f64`、`max(x: f64, y: f64) -> f64`
+    *   `abs(x: i64 | f64)`、`min(a, b)`、`max(a, b)`、`clamp(x, lo, hi)`
+    *   `sqrt(x: f64) -> f64`、`sin`、`cos`、`tan`、`floor`、`ceil`、`pow(x: f64, y: f64) -> f64`
 *   **`std.io`（编译期静态类型分发至内部 `std.io.__print_*` / `std.io.__println_*` 宿主符号）：**
-    *   `pub fn print(v: i64 | f64 | bool | str)`
-    *   `pub fn println()` / `pub fn println(v: i64 | f64 | bool | str)`
+    *   `pub fn print(v: <任意标量> | str)`
+    *   `pub fn println()` / `pub fn println(v: <任意标量> | str)`
+*   **`std.fs`（基于宿主注入的 `VfsBackend` —— `MemoryVfs` / `LocalFsVfs`，通过 `lunaria_stdlib::register_fs` 注册）：**
+    *   `pub fn read_text(path: str) -> str`
+    *   `pub fn write_text(path: str, data: str) -> bool`
+    *   `pub fn exists(path: str) -> bool`
 *   **自定义宿主函数（`@host fn`）：**
-    *   在 `.luna` 中声明 `@host fn name(params...) -> Ret`，编译器直接将其降级为 `OP_CALL_HOST` 并写入 `.lbc` 的 `host_imports` 表。
+    *   在 `.luna` 中声明 `@host fn name(params...) -> Ret`，编译器在声明处校验参数与返回值类型（支持标量、`bool`、`void` 与 2 槽位 `str`），直接降级为 `OP_CALL_HOST` 并写入 `.lbc` 的 `host_imports` 表。
 *   **Rust 宿主嵌入接口：**
-    *   `lunaria_vm::HostRegistry`（`register` / `register_raw`）与类型安全的 `HostCall`（`arg_i64`、`arg_f64`、`arg_str`、`ret_i64`、`ret_f64`），通过 `Vm::bind_hosts(&registry)` 绑定。
-    *   `lunaria_stdlib::register_stdlib(&mut registry)` 注册 `std.math` 与 `std.io` 宿主实现。
+    *   `lunaria_vm::HostRegistry`（`register` / `register_raw`）与类型安全的 `HostCall`（`arg_i64`、`arg_f64`、`arg_str`、`ret_i64`、`ret_f64`、`ret_bool`、`ret_str`），通过 `Vm::bind_hosts(&registry)` 绑定。
+    *   `lunaria_stdlib::register_stdlib(&mut registry)` 注册 `std.math` 与 `std.io`；`lunaria_stdlib::register_fs(&mut registry, vfs)` 注册 `std.fs`。
     *   `lunaria_stdlib::runtime::HotReloadRuntime::with_stdlib(compiler)`（及 `lunaria_cli::new_hot_reload_runtime()`）提供预装标准库与 `register_host_fn` 的热编译运行闭环。
 
 ### 7.3 规划中 / 宿主侧支撑模块（Planned & Host-Side Modules）
