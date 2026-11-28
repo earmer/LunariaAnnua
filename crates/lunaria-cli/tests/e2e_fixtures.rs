@@ -175,3 +175,22 @@ end
     // sqrt(81.0) = 9.0, pow(2.0, 3.0) = 8.0 -> r = 17 -> add_bonus(17, 25) = 42
     assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
 }
+
+#[test]
+fn e2e_fixture_08_multi_file_stdlib_build_and_run() {
+    let entry = fixtures_dir().join("08_host_and_modules/main.luna");
+    let out_lbc = std::env::temp_dir().join("lunaria_cli_e2e_08_host_and_modules.lbc");
+
+    let build = build_file(&BuildOptions {
+        input: entry.clone(),
+        output: Some(out_lbc.clone()),
+        json: false,
+    })
+    .expect("build 08_host_and_modules");
+    assert!(build.status == "ok" && build.bytecode_bytes > 16);
+
+    for input in [entry, out_lbc.clone()] {
+        assert_eq!(default_run(input).result, 50);
+    }
+    let _ = fs::remove_file(&out_lbc);
+}

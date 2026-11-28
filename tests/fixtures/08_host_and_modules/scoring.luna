@@ -1,0 +1,5 @@
+import std.math
+
+pub fn clamp_score(raw: f64, floor_val: f64) -> f64
+    return math.max(math.floor(raw), floor_val)
+end
