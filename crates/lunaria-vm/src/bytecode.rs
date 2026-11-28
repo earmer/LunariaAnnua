@@ -131,6 +131,14 @@ define_opcodes!(
     MapInsert = 0x5A,
     MapGet = 0x5B,
     Cast = 0x5C,
+    StrRetain = 0x5D,
+    StrRelease = 0x5E,
+    StrLen = 0x5F,
+    StrConcat = 0x60,
+    StrSlice = 0x61,
+    FmtNew = 0x62,
+    FmtPush = 0x63,
+    FmtFinish = 0x64,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

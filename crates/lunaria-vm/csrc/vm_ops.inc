@@ -1179,6 +1179,100 @@ OP_BEGIN(OP_CAST, op_cast)
     DISPATCH_NEXT();
 OP_END()
 
+OP_BEGIN(OP_STR_RETAIN, op_str_retain)
+    uint8_t a = LUNARIA_INSN_A(*pc);
+    REG_CHECK(a + 1u >= regs_left);
+    if ((uint8_t)(base[a + 1u] >> 56) == 0xFFu) {
+        ArcHeader *h = (ArcHeader *)(uintptr_t)base[a];
+        if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
+            h->rc += 1u;
+        }
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_STR_RELEASE, op_str_release)
+    uint8_t a = LUNARIA_INSN_A(*pc);
+    REG_CHECK(a + 1u >= regs_left);
+    if ((uint8_t)(base[a + 1u] >> 56) == 0xFFu) {
+        ArcHeader *h = (ArcHeader *)(uintptr_t)base[a];
+        if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
+            if (--h->rc == 0u) {
+                lunaria_rt_arc_drop(ctx, h);
+            }
+        }
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_STR_LEN, op_str_len)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn);
+    REG_CHECK(a >= regs_left || b + 1u >= regs_left);
+    uint64_t hi = base[b + 1u];
+    uint8_t tag = (uint8_t)(hi >> 56);
+    base[a] = (tag == 0xFFu) ? (uint64_t)(uint32_t)hi : (uint64_t)tag;
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_STR_CONCAT, op_str_concat)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
+    REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
+    uint32_t st = lunaria_rt_str_concat(ctx, &base[b], &base[c], &base[a]);
+    if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, st);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_STR_SLICE, op_str_slice)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
+    REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
+    uint32_t st = lunaria_rt_str_slice(ctx, &base[b], base[c], base[c + 1u], &base[a]);
+    if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, st);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_FMT_NEW, op_fmt_new)
+    uint8_t a = LUNARIA_INSN_A(*pc);
+    REG_CHECK(a >= regs_left);
+    uint32_t st = lunaria_rt_fmt_new(ctx, &base[a]);
+    if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, st);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
+OP_BEGIN(OP_FMT_PUSH, op_fmt_push)
+    if (LUNARIA_UNLIKELY(pc + 1 >= CODE_END_PTR)) {
+        TRAP_OOB();
+    }
+    uint32_t insn = *pc;
+    uint32_t spec = pc[1];
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), kind = LUNARIA_INSN_C(insn);
+    REG_CHECK(a >= regs_left || b + (kind == 4u ? 1u : 0u) >= regs_left);
+    uint32_t st = lunaria_rt_fmt_push(ctx, base[a], &base[b], kind, spec);
+    if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, st);
+    }
+    DISPATCH_TO(pc + 2);
+OP_END()
+
+OP_BEGIN(OP_FMT_FINISH, op_fmt_finish)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn);
+    REG_CHECK(a + 1u >= regs_left || b >= regs_left);
+    uint32_t st = lunaria_rt_fmt_finish(ctx, base[b], &base[a]);
+    if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
+        return trap_exit(ctx, pc, base, fuel, st);
+    }
+    DISPATCH_NEXT();
+OP_END()
+
 #undef REG_CHECK
 #undef CODE_END_PTR
 #undef UNUSED_FAST_VARS

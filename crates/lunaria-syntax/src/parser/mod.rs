@@ -73,6 +73,10 @@ const DIAG_MSGS: &[(&str, &str)] = &[
     ("E1061", "expected `do` after `catch` (not `{}`)"),
     ("E1062", "expected enum variant name after `.`"),
     ("E1063", "maximum nesting depth (512) exceeded"),
+    ("E1064", "unmatched `}` in format string (use `}}` for a literal brace)"),
+    ("E1065", "unclosed `{` in format string"),
+    ("E1066", "empty interpolation expression in format string"),
+    ("E1067", "invalid format specifier in format string"),
 ];
 
 pub const MAX_RECURSION_DEPTH: usize = 512;

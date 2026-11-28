@@ -587,6 +587,265 @@ impl<'a> Lowerer<'a> {
                 self.func.val_defs[len_val.0 as usize] = iid;
                 Ok(Some(vec![ptr, len_val]))
             }
+            AstNode::FormatStr {
+                parts,
+            } => {
+                let part_ids: Vec<AstId> = self.module.arena.slice(parts).to_vec();
+                if part_ids.is_empty() {
+                    let len_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                    let (iid, Some(ptr)) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(IrType::I64),
+                        InstOp::LoadStr {
+                            text: String::new(),
+                            len_val,
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.func.val_defs[len_val.0 as usize] = iid;
+                    return Ok(Some(vec![ptr, len_val]));
+                }
+                if part_ids.len() == 1
+                    && let AstNode::StrLit(sym) = *self.module.arena.get(part_ids[0])
+                {
+                    let text = self.module.interner.resolve(sym).to_string();
+                    let len_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                    let (iid, Some(ptr)) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(IrType::I64),
+                        InstOp::LoadStr {
+                            text,
+                            len_val,
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.func.val_defs[len_val.0 as usize] = iid;
+                    return Ok(Some(vec![ptr, len_val]));
+                }
+                let Some(buf) =
+                    self.func.push_inst(self.cur_bb, Some(IrType::Ptr), InstOp::FmtNew).1
+                else {
+                    return Ok(None);
+                };
+                let default_spec = lunaria_vm::FmtSpec::default().pack();
+                for pid in part_ids {
+                    match *self.module.arena.get(pid) {
+                        AstNode::StrLit(sym) => {
+                            let text = self.module.interner.resolve(sym).to_string();
+                            let len_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                            let (iid, Some(ptr)) = self.func.push_inst(
+                                self.cur_bb,
+                                Some(IrType::I64),
+                                InstOp::LoadStr {
+                                    text,
+                                    len_val,
+                                },
+                            ) else {
+                                return Ok(None);
+                            };
+                            self.func.val_defs[len_val.0 as usize] = iid;
+                            self.func.push_inst(
+                                self.cur_bb,
+                                None,
+                                InstOp::FmtPush {
+                                    buf,
+                                    val: ptr,
+                                    val_hi: Some(len_val),
+                                    kind: lunaria_vm::FMT_KIND_STR,
+                                    spec_packed: default_spec,
+                                },
+                            );
+                        }
+                        AstNode::FormatPart {
+                            expr,
+                            spec,
+                        } => {
+                            let ety = self.expr_type(expr);
+                            let vm_spec = lunaria_vm::FmtSpec {
+                                width: spec.width.unwrap_or(0).min(255) as u8,
+                                precision: spec
+                                    .precision
+                                    .map_or(lunaria_vm::FMT_NO_PRECISION, |p| p.min(254) as u8),
+                                fill: spec.fill.map_or(b' ', |c| {
+                                    if c.is_ascii() {
+                                        c as u8
+                                    } else {
+                                        b' '
+                                    }
+                                }),
+                                align: match spec.align {
+                                    None => lunaria_vm::FMT_ALIGN_DEFAULT,
+                                    Some(lunaria_syntax::FormatAlign::Left) => {
+                                        lunaria_vm::FMT_ALIGN_LEFT
+                                    }
+                                    Some(lunaria_syntax::FormatAlign::Right) => {
+                                        lunaria_vm::FMT_ALIGN_RIGHT
+                                    }
+                                    Some(lunaria_syntax::FormatAlign::Center) => {
+                                        lunaria_vm::FMT_ALIGN_CENTER
+                                    }
+                                },
+                                base: match spec.kind {
+                                    None => lunaria_vm::FMT_BASE_DEC,
+                                    Some(lunaria_syntax::FormatKind::HexLower) => {
+                                        lunaria_vm::FMT_BASE_HEX_LOWER
+                                    }
+                                    Some(lunaria_syntax::FormatKind::HexUpper) => {
+                                        lunaria_vm::FMT_BASE_HEX_UPPER
+                                    }
+                                    Some(lunaria_syntax::FormatKind::Binary) => {
+                                        lunaria_vm::FMT_BASE_BIN
+                                    }
+                                    Some(lunaria_syntax::FormatKind::Octal) => {
+                                        lunaria_vm::FMT_BASE_OCT
+                                    }
+                                },
+                                zero_pad: spec.zero_pad,
+                                alternate: spec.alternate,
+                            };
+                            let spec_packed = vm_spec.pack();
+                            if ety == Type::Str {
+                                let Some(sv) = self.lower_struct_expr(expr)? else {
+                                    return Ok(None);
+                                };
+                                self.func.push_inst(
+                                    self.cur_bb,
+                                    None,
+                                    InstOp::FmtPush {
+                                        buf,
+                                        val: sv[0],
+                                        val_hi: Some(sv[1]),
+                                        kind: lunaria_vm::FMT_KIND_STR,
+                                        spec_packed,
+                                    },
+                                );
+                            } else {
+                                let Some(val) = self.lower_expr(expr)? else {
+                                    return Ok(None);
+                                };
+                                let kind = match ety {
+                                    Type::U64 | Type::U8 => lunaria_vm::FMT_KIND_U64,
+                                    Type::F64 | Type::F32 => lunaria_vm::FMT_KIND_F64,
+                                    Type::Bool => lunaria_vm::FMT_KIND_BOOL,
+                                    _ => lunaria_vm::FMT_KIND_I64,
+                                };
+                                self.func.push_inst(
+                                    self.cur_bb,
+                                    None,
+                                    InstOp::FmtPush {
+                                        buf,
+                                        val,
+                                        val_hi: None,
+                                        kind,
+                                        spec_packed,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                let (iid, Some(lo_val)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(IrType::I64),
+                    InstOp::FmtFinish {
+                        buf,
+                        hi_val,
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                self.func.val_defs[hi_val.0 as usize] = iid;
+                Ok(Some(vec![lo_val, hi_val]))
+            }
+            AstNode::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } if self.expr_type(lhs) == Type::Str => {
+                let (Some(lv), Some(rv)) =
+                    (self.lower_struct_expr(lhs)?, self.lower_struct_expr(rhs)?)
+                else {
+                    return Ok(None);
+                };
+                let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                let (iid, Some(lo_val)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(IrType::I64),
+                    InstOp::StrConcat {
+                        lhs: [lv[0], lv[1]],
+                        rhs: [rv[0], rv[1]],
+                        hi_val,
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                self.func.val_defs[hi_val.0 as usize] = iid;
+                Ok(Some(vec![lo_val, hi_val]))
+            }
+            AstNode::Call {
+                callee,
+                args,
+                ..
+            } if matches!(
+                self.module.arena.get(callee),
+                AstNode::FieldAccess { object, field }
+                    if self.module.interner.resolve(*field) == "slice"
+                        && self.expr_type(*object) == Type::Str
+            ) =>
+            {
+                let AstNode::FieldAccess {
+                    object,
+                    ..
+                } = *self.module.arena.get(callee)
+                else {
+                    unreachable!()
+                };
+                let arg_ids: Vec<AstId> = self.module.arena.slice(args).to_vec();
+                if arg_ids.len() != 2 {
+                    return Ok(None);
+                }
+                let Some(sv) = self.lower_struct_expr(object)? else {
+                    return Ok(None);
+                };
+                let AstNode::CallArg {
+                    value: start_ast,
+                    ..
+                } = *self.module.arena.get(arg_ids[0])
+                else {
+                    return Ok(None);
+                };
+                let AstNode::CallArg {
+                    value: end_ast,
+                    ..
+                } = *self.module.arena.get(arg_ids[1])
+                else {
+                    return Ok(None);
+                };
+                let (Some(start), Some(end)) =
+                    (self.lower_expr(start_ast)?, self.lower_expr(end_ast)?)
+                else {
+                    return Ok(None);
+                };
+                let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+                let (iid, Some(lo_val)) = self.func.push_inst(
+                    self.cur_bb,
+                    Some(IrType::I64),
+                    InstOp::StrSlice {
+                        src: [sv[0], sv[1]],
+                        start,
+                        end,
+                        hi_val,
+                    },
+                ) else {
+                    return Ok(None);
+                };
+                self.func.val_defs[hi_val.0 as usize] = iid;
+                Ok(Some(vec![lo_val, hi_val]))
+            }
             AstNode::Ident(sym) => {
                 let name = self.module.interner.resolve(sym);
                 match self.env.get(name) {
@@ -2319,6 +2578,21 @@ impl<'a> Lowerer<'a> {
                         )
                         .1);
                 }
+                if fname == "len" && obj_ty == Type::Str {
+                    let Some(vs) = self.lower_struct_expr(object)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::StrLen {
+                                src: [vs[0], vs[1]],
+                            },
+                        )
+                        .1);
+                }
                 if fname == "len" && matches!(obj_ty, Type::Slice(_)) {
                     let Some(vs) = self.lower_struct_expr(object)? else {
                         return Ok(None);
@@ -2999,6 +3273,28 @@ impl<'a> Lowerer<'a> {
                             InstOp::ArrayLen {
                                 arr,
                                 slice_meta: None,
+                            },
+                        )
+                        .1);
+                }
+                if let AstNode::FieldAccess {
+                    object,
+                    field,
+                } = *self.module.arena.get(callee)
+                    && self.module.interner.resolve(field) == "len"
+                    && args.is_empty()
+                    && self.expr_type(object) == Type::Str
+                {
+                    let Some(vs) = self.lower_struct_expr(object)? else {
+                        return Ok(None);
+                    };
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::I64),
+                            InstOp::StrLen {
+                                src: [vs[0], vs[1]],
                             },
                         )
                         .1);

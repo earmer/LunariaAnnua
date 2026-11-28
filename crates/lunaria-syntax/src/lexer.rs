@@ -77,6 +77,14 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
+    pub(crate) fn swap_range(&mut self, src: &'a [u8], pos: usize) -> (&'a [u8], usize) {
+        let prev = (self.src, self.pos);
+        self.src = src;
+        self.pos = pos;
+        prev
+    }
+
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
@@ -199,6 +207,10 @@ impl<'a> Lexer<'a> {
             }
             b'.' => TokenKind::Dot,
             b'"' => self.lex_string(start, diags),
+            b'f' if self.peek() == Some(b'"') => {
+                self.pos += 1;
+                self.lex_fstring(start, diags)
+            }
             b'0'..=b'9' => self.lex_number(start, b, diags),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(start),
             _ => self.err(diags, start, "E0002", &format!("unexpected character 0x{b:02X}")),
@@ -313,9 +325,73 @@ impl<'a> Lexer<'a> {
         }
         self.err(diags, start, "E0008", "unterminated string literal")
     }
+
+    fn lex_fstring(&mut self, start: u32, diags: &mut Diagnostics) -> TokenKind {
+        let mut brace_depth: usize = 0;
+        let mut in_nested_str = false;
+        while let Some(b) = self.peek() {
+            if in_nested_str {
+                match b {
+                    b'\\' => self.pos += 1 + usize::from(self.src.get(self.pos + 1).is_some()),
+                    b'"' => {
+                        in_nested_str = false;
+                        self.pos += 1;
+                    }
+                    b'\n' => break,
+                    _ => self.pos += 1,
+                }
+                continue;
+            }
+            if brace_depth > 0 {
+                match b {
+                    b'"' => {
+                        in_nested_str = true;
+                        self.pos += 1;
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        self.pos += 1;
+                    }
+                    b'}' => {
+                        brace_depth -= 1;
+                        self.pos += 1;
+                    }
+                    _ => self.pos += 1,
+                }
+                continue;
+            }
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return TokenKind::FStrLit;
+                }
+                b'\\' => {
+                    self.pos += 1 + usize::from(self.src.get(self.pos + 1).is_some());
+                }
+                b'{' => {
+                    if self.src.get(self.pos + 1) == Some(&b'{') {
+                        self.pos += 2;
+                    } else {
+                        brace_depth = 1;
+                        self.pos += 1;
+                    }
+                }
+                b'}' => {
+                    if self.src.get(self.pos + 1) == Some(&b'}') {
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                b'\n' => break,
+                _ => self.pos += 1,
+            }
+        }
+        self.err(diags, start, "E0008", "unterminated format string literal")
+    }
 }
 
-fn unescape_string(bytes: &[u8]) -> Result<String, &'static str> {
+pub(crate) fn unescape_string(bytes: &[u8]) -> Result<String, &'static str> {
     let raw = core::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in string literal")?;
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();

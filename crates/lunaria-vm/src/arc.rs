@@ -858,20 +858,7 @@ impl LunaStr {
     /// Creates a `LunaStr` from a Rust `&str`, storing inline if `<= 14` bytes
     /// or allocating on `heap` otherwise.
     pub fn from_str(s: &str, heap: &mut ArcHeap) -> Self {
-        let bytes = s.as_bytes();
-        let mut raw = [0_u8; 16];
-        if bytes.len() <= SSO_MAX_LEN {
-            raw[..bytes.len()].copy_from_slice(bytes);
-            raw[15] = bytes.len() as u8;
-        } else {
-            let ptr = heap.alloc_bytes(bytes.to_vec());
-            raw[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
-            raw[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            raw[15] = HEAP_STR_TAG;
-        }
-        Self {
-            raw,
-        }
+        Self::try_from_str(s, heap).expect("ARC heap OOM")
     }
 
     pub(crate) fn from_slots(slots: &[u64; 2]) -> Self {

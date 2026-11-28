@@ -1,6 +1,6 @@
 //! Expression and call-site type checking.
 
-use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, Span, UnaryOp};
+use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, FormatSpec, Span, UnaryOp};
 
 use super::{FnId, TypeChecker};
 use crate::types::Type;
@@ -25,6 +25,24 @@ impl<'a> TypeChecker<'a> {
             AstNode::StrLit(sym) => {
                 if m.interner.resolve(sym).len() > lunaria_vm::SSO_MAX_LEN {
                     self.mark_current_alloc();
+                }
+                Type::Str
+            }
+            AstNode::FormatStr {
+                parts,
+            } => {
+                self.mark_current_alloc();
+                for pid in m.arena.slice(parts).to_vec() {
+                    let pnode = self.module(mod_id).arena.get(pid).clone();
+                    let pspan = self.module(mod_id).arena.span(pid);
+                    if let AstNode::FormatPart {
+                        expr,
+                        spec,
+                    } = pnode
+                    {
+                        let ety = self.check_expr(expr, None);
+                        self.validate_format_spec(mod_id, &ety, spec, pspan);
+                    }
                 }
                 Type::Str
             }
@@ -90,6 +108,10 @@ impl<'a> TypeChecker<'a> {
                         Type::Optional(inner) => *inner,
                         _ => rty,
                     },
+                    BinOp::Add if lty == Type::Str && rty == Type::Str => {
+                        self.mark_current_alloc();
+                        Type::Str
+                    }
                     _ => {
                         if lty != Type::Unknown
                             && rty != Type::Unknown
@@ -231,7 +253,9 @@ impl<'a> TypeChecker<'a> {
                             Type::Unknown
                         }
                     }
-                    Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _) if field_name == "len" => {
+                    Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _) | Type::Str
+                        if field_name == "len" =>
+                    {
                         Type::I64
                     }
                     Type::Enum(eid) => {
@@ -459,8 +483,35 @@ impl<'a> TypeChecker<'a> {
         {
             let receiver = self.check_expr(object, None);
             let name = self.sym(mod_id, field);
+            if receiver == Type::Str && name == "slice" {
+                self.mark_current_alloc();
+                if arg_ids.len() != 2 {
+                    self.err(mod_id, "E3002", "wrong argument count for `slice`", span);
+                }
+                for id in arg_ids {
+                    if let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module(mod_id).arena.get(id)
+                    {
+                        let aty = self.check_expr(value, Some(&Type::I64));
+                        if aty != Type::Unknown && !aty.is_int() {
+                            self.err(
+                                mod_id,
+                                "E3014",
+                                format!("`str.slice` expects `i64` bounds, found `{aty}`"),
+                                span,
+                            );
+                        }
+                    }
+                }
+                if let Some(tb) = trailing_block {
+                    self.check_stmt(tb);
+                }
+                return Type::Str;
+            }
             let builtin = match (receiver, name.as_str()) {
-                (Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _), "len") => {
+                (Type::Slice(_) | Type::DynArray(_) | Type::Map(_, _) | Type::Str, "len") => {
                     Some((Type::I64, None))
                 }
                 (Type::DynArray(elem), "push") => {
@@ -743,6 +794,63 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn validate_format_spec(
+        &mut self,
+        mod_id: crate::ModuleId,
+        ty: &Type,
+        spec: FormatSpec,
+        span: Span,
+    ) {
+        if *ty == Type::Unknown {
+            return;
+        }
+        let is_int = ty.is_int();
+        let is_float = ty.is_float();
+        let is_str = *ty == Type::Str;
+        let is_bool = *ty == Type::Bool;
+        if !(is_int || is_float || is_str || is_bool) {
+            self.err(
+                mod_id,
+                "E3014",
+                format!("cannot format value of type `{ty}` in format string"),
+                span,
+            );
+            return;
+        }
+        if spec.kind.is_some() && !is_int {
+            self.err(
+                mod_id,
+                "E3014",
+                format!("integer base format specifier is not valid for type `{ty}`"),
+                span,
+            );
+        }
+        if spec.alternate && !(is_int && spec.kind.is_some()) {
+            self.err(
+                mod_id,
+                "E3014",
+                "alternate format flag `#` requires an integer base specifier (`x`, `X`, `b`, or `o`)",
+                span,
+            );
+        }
+        if spec.precision.is_some() && !is_float {
+            self.err(
+                mod_id,
+                "E3014",
+                format!("float precision specifier `.N` is not valid for type `{ty}`"),
+                span,
+            );
+        }
+        if spec.zero_pad && !(is_int || is_float) {
+            self.err(
+                mod_id,
+                "E3014",
+                format!("zero-pad flag `0` is not valid for type `{ty}`"),
+                span,
+            );
         }
     }
 }

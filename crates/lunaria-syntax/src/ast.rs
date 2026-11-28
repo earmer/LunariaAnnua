@@ -37,6 +37,35 @@ impl AstRange {
     }
 }
 
+/// Format alignment specifier in `f"{expr:...}"`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum FormatAlign {
+    Left,
+    Right,
+    Center,
+}
+
+/// Format presentation kind in `f"{expr:...}"`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum FormatKind {
+    HexLower,
+    HexUpper,
+    Binary,
+    Octal,
+}
+
+/// Parsed compile-time format specifier for an `f"..."` interpolation segment.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct FormatSpec {
+    pub fill: Option<char>,
+    pub align: Option<FormatAlign>,
+    pub alternate: bool,
+    pub zero_pad: bool,
+    pub width: Option<u16>,
+    pub precision: Option<u16>,
+    pub kind: Option<FormatKind>,
+}
+
 /// Compile-time capability annotation (`@no_alloc`, `@readonly_append`, `@transactional`, `@sandbox`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CapabilityKind {
@@ -267,6 +296,13 @@ pub enum AstNode {
     IntLit(i64),
     FloatLit(f64),
     StrLit(Symbol),
+    FormatStr {
+        parts: AstRange,
+    },
+    FormatPart {
+        expr: AstId,
+        spec: FormatSpec,
+    },
     BoolLit(bool),
     NilLit,
     Ident(Symbol),

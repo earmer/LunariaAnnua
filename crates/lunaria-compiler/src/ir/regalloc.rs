@@ -91,6 +91,18 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 | InstOp::LoadStr {
                     len_val,
                     ..
+                }
+                | InstOp::StrConcat {
+                    hi_val: len_val,
+                    ..
+                }
+                | InstOp::StrSlice {
+                    hi_val: len_val,
+                    ..
+                }
+                | InstOp::FmtFinish {
+                    hi_val: len_val,
+                    ..
                 } => record_def(*len_val, pos, &mut start, &mut end),
                 InstOp::MapGet {
                     found_val,

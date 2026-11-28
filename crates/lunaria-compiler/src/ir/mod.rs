@@ -223,6 +223,34 @@ pub enum InstOp {
         lhs: [ValId; 2],
         rhs: [ValId; 2],
     },
+    StrRetain([ValId; 2]),
+    StrRelease([ValId; 2]),
+    StrLen {
+        src: [ValId; 2],
+    },
+    StrConcat {
+        lhs: [ValId; 2],
+        rhs: [ValId; 2],
+        hi_val: ValId,
+    },
+    StrSlice {
+        src: [ValId; 2],
+        start: ValId,
+        end: ValId,
+        hi_val: ValId,
+    },
+    FmtNew,
+    FmtPush {
+        buf: ValId,
+        val: ValId,
+        val_hi: Option<ValId>,
+        kind: u8,
+        spec_packed: u32,
+    },
+    FmtFinish {
+        buf: ValId,
+        hi_val: ValId,
+    },
     CtxPush(ValId),
     CtxPop,
     /// Extracts `(data_ptr, len)` from an array header (0 FFI).
@@ -779,6 +807,58 @@ macro_rules! visit_inst_uses {
                 for v in vals {
                     ($f)(v);
                 }
+            }
+            InstOp::StrRetain(s)
+            | InstOp::StrRelease(s)
+            | InstOp::StrLen {
+                src: s,
+            } => {
+                for v in s {
+                    ($f)(v);
+                }
+            }
+            InstOp::StrConcat {
+                lhs,
+                rhs,
+                ..
+            } => {
+                for v in lhs {
+                    ($f)(v);
+                }
+                for v in rhs {
+                    ($f)(v);
+                }
+            }
+            InstOp::StrSlice {
+                src,
+                start,
+                end,
+                ..
+            } => {
+                for v in src {
+                    ($f)(v);
+                }
+                ($f)(start);
+                ($f)(end);
+            }
+            InstOp::FmtNew => {}
+            InstOp::FmtPush {
+                buf,
+                val,
+                val_hi,
+                ..
+            } => {
+                ($f)(buf);
+                ($f)(val);
+                if let Some(h) = val_hi {
+                    ($f)(h);
+                }
+            }
+            InstOp::FmtFinish {
+                buf,
+                ..
+            } => {
+                ($f)(buf);
             }
         }
     };

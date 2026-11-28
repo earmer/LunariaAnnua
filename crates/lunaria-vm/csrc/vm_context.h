@@ -137,7 +137,15 @@ enum LunariaOpcode {
     OP_MAP_INSERT           = 0x5A,
     OP_MAP_GET              = 0x5B,
     OP_CAST                 = 0x5C,
-    OP_COUNT                = 0x5D
+    OP_STR_RETAIN           = 0x5D,
+    OP_STR_RELEASE          = 0x5E,
+    OP_STR_LEN              = 0x5F,
+    OP_STR_CONCAT           = 0x60,
+    OP_STR_SLICE            = 0x61,
+    OP_FMT_NEW              = 0x62,
+    OP_FMT_PUSH             = 0x63,
+    OP_FMT_FINISH           = 0x64,
+    OP_COUNT                = 0x65
 };
 
 typedef struct VmContext VmContext;
@@ -287,6 +295,11 @@ uint32_t lunaria_rt_map_new(VmContext *ctx, uint8_t key_kind, uint8_t val_width,
 uint32_t lunaria_rt_map_insert_u64(VmContext *ctx, uint64_t obj, uint64_t key, const uint64_t *val);
 uint32_t lunaria_rt_load_str(VmContext *ctx, uint16_t constant, uint64_t *dst);
 uint32_t lunaria_rt_str_eq(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs);
+uint32_t lunaria_rt_str_concat(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs, uint64_t *dst);
+uint32_t lunaria_rt_str_slice(VmContext *ctx, const uint64_t *src, uint64_t lo, uint64_t hi, uint64_t *dst);
+uint32_t lunaria_rt_fmt_new(VmContext *ctx, uint64_t *out_buf);
+uint32_t lunaria_rt_fmt_push(VmContext *ctx, uint64_t buf, const uint64_t *val, uint8_t kind, uint32_t spec);
+uint32_t lunaria_rt_fmt_finish(VmContext *ctx, uint64_t buf, uint64_t *dst);
 uint32_t lunaria_rt_weak_new(VmContext *ctx, uint64_t obj_ptr, uint64_t *out_key);
 uint64_t lunaria_rt_weak_upgrade(VmContext *ctx, uint64_t raw_key);
 uint32_t lunaria_rt_arena_alloc(VmContext *ctx, uint64_t size, uint64_t align_shift, uint64_t *out_ptr);

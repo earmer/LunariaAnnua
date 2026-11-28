@@ -398,6 +398,91 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 3, reg(rhs[1]), 0));
                     ctx.abc(Opcode::CmpEqStr, dst, tmp, tmp + 2);
                 }
+                InstOp::StrRetain(s) => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(s[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(s[1]), 0));
+                    ctx.abc(Opcode::StrRetain, tmp, 0, 0);
+                }
+                InstOp::StrRelease(s) => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(s[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(s[1]), 0));
+                    ctx.abc(Opcode::StrRelease, tmp, 0, 0);
+                }
+                InstOp::StrLen {
+                    src,
+                } => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(src[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(src[1]), 0));
+                    ctx.abc(Opcode::StrLen, dst, tmp, 0);
+                }
+                InstOp::StrConcat {
+                    lhs,
+                    rhs,
+                    hi_val,
+                } => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(6));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(lhs[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(lhs[1]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(rhs[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 3, reg(rhs[1]), 0));
+                    ctx.abc(Opcode::StrConcat, tmp + 4, tmp, tmp + 2);
+                    ctx.abc(Opcode::Mov, dst, tmp + 4, 0);
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 5, 0));
+                }
+                InstOp::StrSlice {
+                    src,
+                    start,
+                    end,
+                    hi_val,
+                } => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(6));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(src[0]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(src[1]), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(*start), 0));
+                    ctx.emit(Instruction::abc(Opcode::Mov, tmp + 3, reg(*end), 0));
+                    ctx.abc(Opcode::StrSlice, tmp + 4, tmp, tmp + 2);
+                    ctx.abc(Opcode::Mov, dst, tmp + 4, 0);
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 5, 0));
+                }
+                InstOp::FmtNew => {
+                    ctx.abc(Opcode::FmtNew, dst, 0, 0);
+                }
+                InstOp::FmtPush {
+                    buf,
+                    val,
+                    val_hi,
+                    kind,
+                    spec_packed,
+                } => {
+                    if let Some(hi) = val_hi {
+                        let tmp = ra.max_stack_size;
+                        max_stack = max_stack.max(tmp.saturating_add(2));
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*val), 0));
+                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*hi), 0));
+                        ctx.abc(Opcode::FmtPush, reg(*buf), tmp, *kind);
+                    } else {
+                        ctx.abc(Opcode::FmtPush, reg(*buf), reg(*val), *kind);
+                    }
+                    ctx.emit(Instruction(*spec_packed));
+                }
+                InstOp::FmtFinish {
+                    buf,
+                    hi_val,
+                } => {
+                    let tmp = ra.max_stack_size;
+                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    ctx.abc(Opcode::FmtFinish, tmp, reg(*buf), 0);
+                    ctx.abc(Opcode::Mov, dst, tmp, 0);
+                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 1, 0));
+                }
                 InstOp::CtxPush(v) => {
                     ctx.emit(Instruction::abc(Opcode::CtxPush, reg(*v), 0, 0));
                 }

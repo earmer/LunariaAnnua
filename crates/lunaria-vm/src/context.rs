@@ -362,6 +362,155 @@ pub unsafe extern "C" fn lunaria_rt_str_eq(
     u32::from(left.as_str(heap).zip(right.as_str(heap)).is_some_and(|(a, b)| a == b))
 }
 
+/// Concatenates two 2-slot `LunaStr` values into a new 2-slot `LunaStr`.
+///
+/// # Safety
+/// `ctx`, `lhs`, `rhs`, and `dst` must be valid pointers for 2-slot registers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_str_concat(
+    ctx: *mut VmContext,
+    lhs: *const [u64; 2],
+    rhs: *const [u64; 2],
+    dst: *mut [u64; 2],
+) -> u32 {
+    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
+        return STATUS_TRAP_OOM;
+    };
+    let (left, right) = unsafe { (LunaStr::from_slots(&*lhs), LunaStr::from_slots(&*rhs)) };
+    let (Some(a), Some(b)) = (left.as_str(heap), right.as_str(heap)) else {
+        return STATUS_TRAP_OOB;
+    };
+    let mut combined = String::new();
+    if combined.try_reserve_exact(a.len() + b.len()).is_err() {
+        return STATUS_TRAP_OOM;
+    }
+    combined.push_str(a);
+    combined.push_str(b);
+    let Some(out) = LunaStr::try_from_str(&combined, heap) else {
+        return STATUS_TRAP_OOM;
+    };
+    unsafe { dst.write(out.slots()) };
+    STATUS_OK
+}
+
+/// Slices a 2-slot `LunaStr` by byte range `[lo..hi)` with UTF-8 char-boundary validation.
+///
+/// # Safety
+/// `ctx`, `src`, and `dst` must be valid pointers for 2-slot registers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_str_slice(
+    ctx: *mut VmContext,
+    src: *const [u64; 2],
+    lo: u64,
+    hi: u64,
+    dst: *mut [u64; 2],
+) -> u32 {
+    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
+        return STATUS_TRAP_OOM;
+    };
+    let s_val = unsafe { LunaStr::from_slots(&*src) };
+    let Some(s) = s_val.as_str(heap) else {
+        return STATUS_TRAP_OOB;
+    };
+    let (Ok(lo), Ok(hi)) = (usize::try_from(lo), usize::try_from(hi)) else {
+        return STATUS_TRAP_OOB;
+    };
+    if lo > hi || hi > s.len() || !s.is_char_boundary(lo) || !s.is_char_boundary(hi) {
+        return STATUS_TRAP_OOB;
+    }
+    let slice = s[lo..hi].to_owned();
+    let Some(out) = LunaStr::try_from_str(&slice, heap) else {
+        return STATUS_TRAP_OOM;
+    };
+    unsafe { dst.write(out.slots()) };
+    STATUS_OK
+}
+
+/// Allocates a temporary `Vec<u8>` string builder for `f"..."` formatting.
+///
+/// # Safety
+/// `ctx` and `out_buf` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_fmt_new(_ctx: *mut VmContext, out_buf: *mut u64) -> u32 {
+    let Some(slot) = (unsafe { out_buf.as_mut() }) else {
+        return STATUS_TRAP_OOB;
+    };
+    let buf = Box::into_raw(Box::new(Vec::<u8>::with_capacity(64)));
+    *slot = buf as usize as u64;
+    STATUS_OK
+}
+
+/// Appends one statically-typed formatted value to a `FmtNew` builder.
+///
+/// # Safety
+/// `ctx` must be valid, `buf` must be a live builder from `lunaria_rt_fmt_new`, and `val` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_fmt_push(
+    ctx: *mut VmContext,
+    buf: u64,
+    val: *const u64,
+    kind: u8,
+    spec_raw: u32,
+) -> u32 {
+    if buf == 0 || val.is_null() {
+        return STATUS_TRAP_OOB;
+    }
+    let out = unsafe { &mut *(buf as usize as *mut Vec<u8>) };
+    let spec = crate::fmt::FmtSpec::unpack(spec_raw);
+    let res = match kind {
+        crate::fmt::FMT_KIND_I64 => crate::fmt::fmt_i64(out, unsafe { *val } as i64, spec),
+        crate::fmt::FMT_KIND_U64 => crate::fmt::fmt_u64(out, unsafe { *val }, spec),
+        crate::fmt::FMT_KIND_F64 => crate::fmt::fmt_f64(out, f64::from_bits(unsafe { *val }), spec),
+        crate::fmt::FMT_KIND_BOOL => crate::fmt::fmt_bool(out, unsafe { *val } != 0, spec),
+        crate::fmt::FMT_KIND_STR => {
+            let Some(heap) =
+                (unsafe { ctx.as_ref().and_then(|c| c.arc_heap.cast::<ArcHeap>().as_ref()) })
+            else {
+                return STATUS_TRAP_OOB;
+            };
+            let slots = unsafe { &*val.cast::<[u64; 2]>() };
+            let lstr = LunaStr::from_slots(slots);
+            let Some(s) = lstr.as_str(heap) else {
+                return STATUS_TRAP_OOB;
+            };
+            crate::fmt::fmt_str(out, s, spec)
+        }
+        _ => return STATUS_TRAP_OOB,
+    };
+    if res.is_some() {
+        STATUS_OK
+    } else {
+        STATUS_TRAP_OOM
+    }
+}
+
+/// Finalizes a `FmtNew` builder into a 2-slot `LunaStr` and frees the temporary buffer.
+///
+/// # Safety
+/// `ctx` and `dst` must be valid, and `buf` must be a live builder from `lunaria_rt_fmt_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lunaria_rt_fmt_finish(
+    ctx: *mut VmContext,
+    buf: u64,
+    dst: *mut [u64; 2],
+) -> u32 {
+    if buf == 0 {
+        return STATUS_TRAP_OOB;
+    }
+    let bytes = unsafe { Box::from_raw(buf as usize as *mut Vec<u8>) };
+    let Ok(s) = std::str::from_utf8(&bytes) else {
+        return STATUS_TRAP_OOB;
+    };
+    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
+        return STATUS_TRAP_OOM;
+    };
+    let Some(out) = LunaStr::try_from_str(s, heap) else {
+        return STATUS_TRAP_OOM;
+    };
+    unsafe { dst.write(out.slots()) };
+    STATUS_OK
+}
+
 /// Creates a `SlotMap` weak reference (`HandleKey`) for a live ARC object.
 ///
 /// # Safety

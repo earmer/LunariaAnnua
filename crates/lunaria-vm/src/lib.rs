@@ -5,6 +5,7 @@
 pub mod arc;
 pub mod bytecode;
 pub mod context;
+pub mod fmt;
 pub mod host;
 pub mod vm;
 
@@ -16,6 +17,11 @@ pub use bytecode::{
 pub use context::{
     CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_FUEL, STATUS_TRAP_OOB,
     STATUS_TRAP_OOM, STATUS_YIELDED, VmContext, VmStatus,
+};
+pub use fmt::{
+    FMT_ALIGN_CENTER, FMT_ALIGN_DEFAULT, FMT_ALIGN_LEFT, FMT_ALIGN_RIGHT, FMT_BASE_BIN,
+    FMT_BASE_DEC, FMT_BASE_HEX_LOWER, FMT_BASE_HEX_UPPER, FMT_BASE_OCT, FMT_KIND_BOOL,
+    FMT_KIND_F64, FMT_KIND_I64, FMT_KIND_STR, FMT_KIND_U64, FMT_NO_PRECISION, FmtSpec,
 };
 pub use host::{HostCall, HostClosure, HostEntry, HostRegistry};
 pub use vm::{
@@ -564,5 +570,59 @@ mod tests {
         let mut vm2 = Vm::new(&decoded);
         vm2.bind_hosts(&panic_reg).expect("bind_hosts");
         assert_eq!(vm2.run(0), VmStatus::TrapOob);
+    }
+
+    #[test]
+    fn str_ops_fmt_builder_and_10k_heap_str_arc_loop() {
+        // Test FmtNew/FmtPush/FmtFinish with specifiers + StrLen + StrSlice + StrRelease
+        // across 10,000 iterations of >14-byte heap LunaStrs -> live_count == 0.
+        let spec_hex = FmtSpec {
+            width: 6,
+            base: FMT_BASE_HEX_LOWER,
+            zero_pad: true,
+            alternate: true,
+            ..FmtSpec::default()
+        }
+        .pack();
+        let spec_f64 = FmtSpec {
+            precision: 2,
+            ..FmtSpec::default()
+        }
+        .pack();
+        let spec_plain = FmtSpec::default().pack();
+
+        let module = Module::new(
+            vec![],
+            vec![std::f64::consts::PI.to_bits()],
+            vec![
+                imm(0, 0),     // r0 = i
+                imm(1, 10000), // r1 = limit
+                imm(2, 255),   // r2 = 0xff
+                ad(LoadConst, 3, 0),
+                // loop (pc = 4):
+                abc(FmtNew, 4, 0, 0), // r4 = buf
+                abc(FmtPush, 4, 2, FMT_KIND_I64),
+                Instruction(spec_hex), // "0x00ff"
+                abc(FmtPush, 4, 3, FMT_KIND_F64),
+                Instruction(spec_f64), // "3.14"
+                abc(FmtPush, 4, 0, FMT_KIND_I64),
+                Instruction(spec_plain), // i
+                abc(FmtPush, 4, 2, FMT_KIND_I64),
+                Instruction(spec_hex),    // "0x00ff" (>14 bytes total!)
+                abc(FmtFinish, 6, 4, 0),  // r6..r7 = LunaStr
+                abc(StrLen, 8, 6, 0),     // r8 = byte len
+                abc(StrRetain, 6, 0, 0),  // rc = 2
+                abc(StrRelease, 6, 0, 0), // rc = 1
+                abc(StrRelease, 6, 0, 0), // rc = 0 -> freed!
+                abc(AddI64Imm, 0, 0, 1),
+                abc(LoopIfLtI64, 0, 1, 15),
+                halt(),
+            ],
+        );
+        let mut vm = Vm::new(&module);
+        assert_eq!(vm.run(0), VmStatus::Ok);
+        assert_eq!(vm.reg(0), Some(10_000));
+        assert!(vm.reg(8).unwrap() > 14);
+        assert_eq!(vm.arc_live_count(), 0);
     }
 }

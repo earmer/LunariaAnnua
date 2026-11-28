@@ -1,5 +1,7 @@
 use super::Parser;
-use crate::ast::{AstId, AstNode};
+use crate::ast::{AstId, AstNode, FormatAlign, FormatKind, FormatSpec};
+use crate::lexer::unescape_string;
+use crate::span::Span;
 use crate::token::{TokenKind, UnaryOp};
 
 impl<'a> Parser<'a> {
@@ -280,6 +282,10 @@ impl<'a> Parser<'a> {
             return self.arena.alloc(node, tok.span);
         }
         match tok.kind {
+            TokenKind::FStrLit => {
+                self.advance();
+                self.parse_fstring(tok.span)
+            }
             TokenKind::KwWeak => {
                 self.advance();
                 let sym = self.lexer.interner_mut().intern("weak");
@@ -327,4 +333,290 @@ impl<'a> Parser<'a> {
             }
         }
     }
+
+    fn parse_sub_expr(&mut self, start: usize, end: usize) -> AstId {
+        let full_src = self.lexer.source();
+        let (old_src, old_pos) = self.lexer.swap_range(&full_src[..end], start);
+        let old_curr = self.curr;
+        let old_peeked = self.peeked;
+        let old_prev = self.prev_span;
+
+        self.curr = self.lexer.next_token(&mut self.diagnostics);
+        self.peeked = None;
+        let expr = self.parse_expr();
+        if self.curr.kind != TokenKind::Eof {
+            let span = self.curr.span;
+            self.diagnostics.error(
+                full_src,
+                "E1067",
+                "unexpected trailing tokens in format expression",
+                span,
+            );
+        }
+
+        self.lexer.swap_range(old_src, old_pos);
+        self.curr = old_curr;
+        self.peeked = old_peeked;
+        self.prev_span = old_prev;
+        expr
+    }
+
+    fn parse_fstring(&mut self, tok_span: Span) -> AstId {
+        let full_src = self.lexer.source();
+        let body_start = tok_span.start as usize + 2; // skip f"
+        let body_end = tok_span.end as usize - 1; // skip closing "
+        let mut parts: Vec<AstId> = Vec::new();
+        let mut lit_buf: Vec<u8> = Vec::new();
+        let mut lit_start = body_start;
+        let mut i = body_start;
+
+        let flush_lit = |parser: &mut Self,
+                         parts: &mut Vec<AstId>,
+                         lit_buf: &mut Vec<u8>,
+                         start: usize,
+                         end: usize| {
+            if lit_buf.is_empty() {
+                return;
+            }
+            let span = Span::new(start as u32, end as u32);
+            match unescape_string(lit_buf) {
+                Ok(s) => {
+                    let sym = parser.lexer.interner_mut().intern(&s);
+                    parts.push(parser.arena.alloc(AstNode::StrLit(sym), span));
+                }
+                Err(msg) => {
+                    parser.diagnostics.error(full_src, "E0007", msg, span);
+                }
+            }
+            lit_buf.clear();
+        };
+
+        while i < body_end {
+            match full_src[i] {
+                b'\\' => {
+                    lit_buf.push(b'\\');
+                    i += 1;
+                    if i < body_end {
+                        lit_buf.push(full_src[i]);
+                        i += 1;
+                    }
+                }
+                b'{' => {
+                    if i + 1 < body_end && full_src[i + 1] == b'{' {
+                        lit_buf.push(b'{');
+                        i += 2;
+                        continue;
+                    }
+                    flush_lit(self, &mut parts, &mut lit_buf, lit_start, i);
+                    let interp_open = i;
+                    i += 1;
+                    let expr_start = i;
+                    let mut depth = 1usize;
+                    let mut in_str = false;
+                    let mut colon_pos: Option<usize> = None;
+                    let mut paren_depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    while i < body_end && depth > 0 {
+                        let b = full_src[i];
+                        if in_str {
+                            if b == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if b == b'"' {
+                                in_str = false;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            b'(' => paren_depth += 1,
+                            b')' => paren_depth = paren_depth.saturating_sub(1),
+                            b'[' => bracket_depth += 1,
+                            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                            b':' if depth == 1
+                                && paren_depth == 0
+                                && bracket_depth == 0
+                                && colon_pos.is_none() =>
+                            {
+                                colon_pos = Some(i);
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if depth != 0 {
+                        self.diagnostics.error(
+                            full_src,
+                            "E1065",
+                            "unclosed `{` in format string",
+                            Span::new(interp_open as u32, body_end as u32),
+                        );
+                        break;
+                    }
+                    let interp_close = i;
+                    i += 1; // skip '}'
+                    let (expr_end, spec) = if let Some(cpos) = colon_pos {
+                        let spec_bytes = &full_src[cpos + 1..interp_close];
+                        let spec_span = Span::new((cpos + 1) as u32, interp_close as u32);
+                        let spec = match core::str::from_utf8(spec_bytes)
+                            .ok()
+                            .and_then(|s| parse_format_spec(s).ok())
+                        {
+                            Some(sp) => sp,
+                            None => {
+                                self.diagnostics.error(
+                                    full_src,
+                                    "E1067",
+                                    "invalid format specifier in format string",
+                                    spec_span,
+                                );
+                                FormatSpec::default()
+                            }
+                        };
+                        (cpos, spec)
+                    } else {
+                        (interp_close, FormatSpec::default())
+                    };
+                    let trimmed =
+                        full_src[expr_start..expr_end].iter().any(|b| !b.is_ascii_whitespace());
+                    let part_span = Span::new(interp_open as u32, (interp_close + 1) as u32);
+                    if !trimmed {
+                        self.diagnostics.error(
+                            full_src,
+                            "E1066",
+                            "empty interpolation expression in format string",
+                            part_span,
+                        );
+                    } else {
+                        let expr = self.parse_sub_expr(expr_start, expr_end);
+                        parts.push(self.arena.alloc(
+                            AstNode::FormatPart {
+                                expr,
+                                spec,
+                            },
+                            part_span,
+                        ));
+                    }
+                    lit_start = i;
+                }
+                b'}' => {
+                    if i + 1 < body_end && full_src[i + 1] == b'}' {
+                        lit_buf.push(b'}');
+                        i += 2;
+                    } else {
+                        self.diagnostics.error(
+                            full_src,
+                            "E1064",
+                            "unmatched `}` in format string (use `}}` for a literal brace)",
+                            Span::new(i as u32, (i + 1) as u32),
+                        );
+                        i += 1;
+                    }
+                }
+                b => {
+                    lit_buf.push(b);
+                    i += 1;
+                }
+            }
+        }
+        flush_lit(self, &mut parts, &mut lit_buf, lit_start, body_end);
+        let range = self.arena.alloc_list(&parts);
+        self.arena.alloc(
+            AstNode::FormatStr {
+                parts: range,
+            },
+            tok_span,
+        )
+    }
+}
+
+fn parse_align(c: char) -> Option<FormatAlign> {
+    match c {
+        '<' => Some(FormatAlign::Left),
+        '>' => Some(FormatAlign::Right),
+        '^' => Some(FormatAlign::Center),
+        _ => None,
+    }
+}
+
+fn parse_format_spec(raw: &str) -> Result<FormatSpec, &'static str> {
+    let mut spec = FormatSpec::default();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut idx = 0;
+
+    // Optional [fill]align
+    if idx + 1 < chars.len()
+        && let Some(align) = parse_align(chars[idx + 1])
+    {
+        spec.fill = Some(chars[idx]);
+        spec.align = Some(align);
+        idx += 2;
+    } else if idx < chars.len()
+        && let Some(align) = parse_align(chars[idx])
+    {
+        spec.align = Some(align);
+        idx += 1;
+    }
+
+    // Optional '#'
+    if idx < chars.len() && chars[idx] == '#' {
+        spec.alternate = true;
+        idx += 1;
+    }
+
+    // Optional '0' zero-pad
+    if idx < chars.len() && chars[idx] == '0' {
+        spec.zero_pad = true;
+        idx += 1;
+    }
+
+    // Optional width
+    let width_start = idx;
+    while idx < chars.len() && chars[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx > width_start {
+        let s: String = chars[width_start..idx].iter().collect();
+        spec.width = Some(s.parse::<u16>().map_err(|_| "format width overflow")?);
+    }
+
+    // Optional '.precision'
+    if idx < chars.len() && chars[idx] == '.' {
+        idx += 1;
+        let prec_start = idx;
+        while idx < chars.len() && chars[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == prec_start {
+            return Err("expected precision digits after `.`");
+        }
+        let s: String = chars[prec_start..idx].iter().collect();
+        spec.precision = Some(s.parse::<u16>().map_err(|_| "format precision overflow")?);
+    }
+
+    // Optional type specifier
+    if idx < chars.len() {
+        spec.kind = Some(match chars[idx] {
+            'x' => FormatKind::HexLower,
+            'X' => FormatKind::HexUpper,
+            'b' => FormatKind::Binary,
+            'o' => FormatKind::Octal,
+            _ => return Err("unknown format type specifier"),
+        });
+        idx += 1;
+    }
+
+    if idx != chars.len() {
+        return Err("unexpected trailing characters in format specifier");
+    }
+    Ok(spec)
 }

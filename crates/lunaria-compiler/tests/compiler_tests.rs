@@ -947,6 +947,112 @@ fn multi_file_imports_transitive_isolation_missing_and_cycles() {
 }
 
 #[test]
+fn m3_str_len_concat_slice_and_fstring_formatting() {
+    let src = r#"
+struct Pt
+    x: i64
+    y: i64
+end
+
+fn double(n: i64) -> i64
+    return n * 2
+end
+
+pub fn main() -> i64
+    let a = "hello"
+    let b = ", lunaria world!"
+    let c = a + b
+    if c.len() != 21 then return 1 end
+    if c.len != 21 then return 2 end
+    if c != "hello, lunaria world!" then return 3 end
+    let sub = c.slice(7, 14)
+    if sub != "lunaria" then return 4 end
+    if sub.len() != 7 then return 5 end
+
+    -- Plain strings remain strictly literal
+    let plain = "{a} + {b}"
+    if plain != "{a} + {b}" then return 6 end
+
+    -- Inline arithmetic, field access, function calls, escaped braces
+    let p = Pt { x = 10, y = 20 }
+    let s1 = f"sum={p.x + p.y}, dbl={double(7)}, braces={{ok}}"
+    if s1 != "sum=30, dbl=14, braces={ok}" then return 7 end
+
+    -- Format specifiers: width, fill/align, zero-pad, float precision, int bases, alternate
+    let s2 = f"{42:05}|{-7:04}|{255:x}|{255:#X}|{10:#b}|{63:#o}"
+    if s2 != "00042|-007|ff|0XFF|0b1010|0o77" then return 8 end
+
+    let pi = 3.1415926
+    let s3 = f"{pi:.2}|{"hi":>5}|{"hi":*<5}|{"hi":_^6}|{true}"
+    if s3 != "3.14|   hi|hi***|__hi__|true" then return 9 end
+
+    return 42
+end
+"#;
+    let out = lunaria_compiler::compile_source("m3_str_fstring", src)
+        .expect("m3 str & fstring should compile");
+    let mut vm = Vm::new(&out.module);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(42));
+    assert_eq!(vm.arc_live_count(), 0, "all >14B LunaStrs must be reclaimed on return");
+}
+
+#[test]
+fn m3_fstring_compile_time_spec_validation_rejects_invalid() {
+    let cases = [
+        // precision on str
+        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:.2}\"\nend\n",
+        // hex base on f64
+        "pub fn main() -> str\n    let x = 3.14\n    return f\"{x:x}\"\nend\n",
+        // alternate '#' without integer base
+        "pub fn main() -> str\n    let n = 42\n    return f\"{n:#}\"\nend\n",
+        // zero-pad on str
+        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:05}\"\nend\n",
+        // unformattable struct type
+        "struct Pt\n    x: i64\nend\npub fn main() -> str\n    let p = Pt { x = 1 }\n    return f\"{p}\"\nend\n",
+    ];
+    for (idx, src) in cases.iter().enumerate() {
+        let err = lunaria_compiler::compile_source("m3_invalid_spec", src)
+            .expect_err(&format!("case {idx} must be rejected at compile time"));
+        assert!(
+            err.diagnostics.items.iter().any(|d| d.code == "E3014"),
+            "case {idx} expected E3014, got: {:?}",
+            err.diagnostics.items
+        );
+    }
+}
+
+#[test]
+fn m3_bounded_memory_10k_heap_str_arc_loop() {
+    let src = r#"
+pub fn main() -> i64
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 10000 do
+        let a = "heap_allocated_prefix_"
+        let b = f"{a}iter={i:05}_suffix"
+        let c = b + "_tail"
+        let d = c.slice(0, 20)
+        total = total + d.len()
+        i = i + 1
+    end
+    return total
+end
+"#;
+    let out = lunaria_compiler::compile_source("m3_10k_heap_str", src)
+        .expect("10k heap str loop should compile");
+    let mut vm = Vm::new(&out.module);
+    vm.set_fuel(i32::MAX);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(200_000));
+    assert_eq!(
+        vm.arc_live_count(),
+        0,
+        "10,000-iteration >14B LunaStr loop must reclaim all heap strings"
+    );
+}
+
+#[test]
 fn milestone1_casts_const_and_visibility() {
     // 1. Numeric casts (i64 <-> f64, i32 sign-ext, u8 mask, f32 rounding, bool)
     let cast_src = r#"

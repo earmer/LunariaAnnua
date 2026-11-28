@@ -62,6 +62,7 @@ pub enum TokenKind {
     IntLit(i64),
     FloatLit(f64),
     StrLit(Symbol),
+    FStrLit,
 
     // Keywords
     KwLet,

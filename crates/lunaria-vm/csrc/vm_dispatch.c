@@ -350,6 +350,14 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_MAP_INSERT] = op_map_insert,
     [OP_MAP_GET] = op_map_get,
     [OP_CAST] = op_cast,
+    [OP_STR_RETAIN] = op_str_retain,
+    [OP_STR_RELEASE] = op_str_release,
+    [OP_STR_LEN] = op_str_len,
+    [OP_STR_CONCAT] = op_str_concat,
+    [OP_STR_SLICE] = op_str_slice,
+    [OP_FMT_NEW] = op_fmt_new,
+    [OP_FMT_PUSH] = op_fmt_push,
+    [OP_FMT_FINISH] = op_fmt_finish,
     [OP_COUNT ... 255]     = op_invalid
 };
 

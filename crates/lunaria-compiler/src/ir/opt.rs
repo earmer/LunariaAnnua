@@ -697,6 +697,7 @@ fn const_i64_of(func: &IrFunc, v: ValId) -> Option<i64> {
 pub fn pass_arc_elision(func: &mut IrFunc) {
     let dom = DomTree::compute(func);
     let mut owned_vals: Vec<(ValId, BlockId)> = Vec::new();
+    let mut owned_strs: Vec<([ValId; 2], BlockId)> = Vec::new();
     let mut borrowed_params: HashSet<ValId> = HashSet::new();
 
     for &(v, ty, owned) in &func.params {
@@ -778,24 +779,54 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                 }
                 _ => {}
             }
-            if let Some(res) = inst.result
-                && func.val_types[res.0 as usize].is_arc()
-                && matches!(
-                    inst.op,
-                    InstOp::ArrayNew { .. }
-                        | InstOp::MapNew { .. }
-                        | InstOp::ArcAlloc { .. }
-                        | InstOp::Call { .. }
-                )
-            {
-                owned_vals.push((res, bb));
+            if let Some(res) = inst.result {
+                if func.val_types[res.0 as usize].is_arc()
+                    && matches!(
+                        inst.op,
+                        InstOp::ArrayNew { .. }
+                            | InstOp::MapNew { .. }
+                            | InstOp::ArcAlloc { .. }
+                            | InstOp::Call { .. }
+                    )
+                {
+                    owned_vals.push((res, bb));
+                }
+                match &inst.op {
+                    InstOp::LoadStr {
+                        text,
+                        len_val,
+                    } if text.len() > lunaria_vm::SSO_MAX_LEN => {
+                        owned_strs.push(([res, *len_val], bb));
+                    }
+                    InstOp::StrConcat {
+                        hi_val,
+                        ..
+                    }
+                    | InstOp::StrSlice {
+                        hi_val,
+                        ..
+                    }
+                    | InstOp::FmtFinish {
+                        hi_val,
+                        ..
+                    } => {
+                        owned_strs.push(([res, *hi_val], bb));
+                    }
+                    InstOp::CallHost {
+                        extra_ret: Some(hi_val),
+                        ..
+                    } => {
+                        owned_strs.push(([res, *hi_val], bb));
+                    }
+                    _ => {}
+                }
             }
             new_insts.push(iid);
         }
         func.blocks[b].insts = new_insts;
     }
 
-    if owned_vals.is_empty() && borrowed_params.is_empty() {
+    if owned_vals.is_empty() && owned_strs.is_empty() && borrowed_params.is_empty() {
         return;
     }
 
@@ -842,6 +873,18 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
             released_locally.insert(ov);
         }
     }
+    let mut released_strs_locally: HashSet<ValId> = HashSet::new();
+    for &(sv, def_bb) in &owned_strs {
+        if copied_vals.contains(&sv[0]) || used_in_term.contains(&sv[0]) {
+            continue;
+        }
+        let only_in_def_bb =
+            use_blocks.get(&sv[0]).is_none_or(|bbs| bbs.iter().all(|&b| b == def_bb));
+        if only_in_def_bb {
+            func.push_inst(def_bb, None, InstOp::StrRelease(sv));
+            released_strs_locally.insert(sv[0]);
+        }
+    }
 
     // 2. Insert Retain (for returned borrowed params) and Release (for non-returned owned vals
     //    whose defining block dominates this Return block and that were not released locally).
@@ -865,6 +908,14 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
                 && dom.dominates(def_bb, bb)
             {
                 func.push_inst(bb, None, InstOp::Release(ov));
+            }
+        }
+        for &(sv, def_bb) in &owned_strs {
+            if !released_strs_locally.contains(&sv[0])
+                && !returned.contains(&sv[0])
+                && dom.dominates(def_bb, bb)
+            {
+                func.push_inst(bb, None, InstOp::StrRelease(sv));
             }
         }
     }

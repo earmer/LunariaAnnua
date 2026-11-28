@@ -8,7 +8,9 @@ pub mod parser;
 pub mod span;
 pub mod token;
 
-pub use ast::{AstArena, AstId, AstNode, AstRange, CapabilityKind};
+pub use ast::{
+    AstArena, AstId, AstNode, AstRange, CapabilityKind, FormatAlign, FormatKind, FormatSpec,
+};
 pub use diagnostic::{Diagnostic, Diagnostics, Severity, line_col_from_offset};
 pub use lexer::Lexer;
 pub use parser::{ParseResult, Parser};
