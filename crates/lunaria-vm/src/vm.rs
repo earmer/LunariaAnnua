@@ -310,6 +310,9 @@ impl Vm {
 
     /// Starts execution at `entry_pc` (resetting call frames and register window).
     pub fn run(&mut self, entry_pc: u32) -> VmStatus {
+        if self.status == VmStatus::Yielded {
+            self.arc_heap.clear();
+        }
         self.pc_idx = entry_pc;
         self.base_offset = 0;
         self.frame_count = 0;
@@ -380,7 +383,7 @@ impl Vm {
         self.yield_reg = ctx.yield_reg;
         self.status = VmStatus::from_u32(raw_status);
         if !matches!(self.status, VmStatus::Ok | VmStatus::Yielded) {
-            self.arc_heap.clear_fmt_builders();
+            self.arc_heap.clear();
         }
         self.status
     }

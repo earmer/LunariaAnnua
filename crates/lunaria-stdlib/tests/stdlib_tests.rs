@@ -59,23 +59,52 @@ fn vfs_memory_and_local_backend() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+struct RealCompiler;
+
+impl ModuleCompiler for RealCompiler {
+    fn compile(&self, source: &str, _caps: &Capabilities) -> Result<Vec<u8>, CompileError> {
+        lunaria_compiler::compile_source("stdlib_test.luna", source)
+            .map(|out| out.bytecode)
+            .map_err(|err| CompileError {
+                diagnostics: err
+                    .diagnostics
+                    .items
+                    .into_iter()
+                    .map(|d| CompileDiagnostic {
+                        line: d.line,
+                        column: d.column,
+                        code: d.code,
+                        message: d.message,
+                    })
+                    .collect(),
+            })
+    }
+}
+
 #[test]
 fn runtime_hot_reload_and_diagnostics() {
-    let mut rt = HotReloadRuntime::new(MockModuleCompiler);
+    let mut rt = HotReloadRuntime::new(RealCompiler);
     let caps = Capabilities {
         max_fuel: 1000,
         max_heap_bytes: 16 * 1024 * 1024,
         guards: vec![Capability::NoAlloc],
     };
-    let info1 = rt.compile_module("lens_a", "return 42", caps.clone()).expect("v1 compile");
+    let v1 = "pub fn main() -> i64\n    return 42\nend\n";
+    let v2 = "pub fn main() -> i64\n    return 77\nend\n";
+    let info1 = rt.compile_module("lens_a", v1, caps.clone()).expect("v1 compile");
     let res1 = rt.execute("lens_a", 0).expect("v1 execute");
-    let info2 = rt.compile_module("lens_a", "return 77", caps.clone()).expect("v2 compile");
+    let info2 = rt.compile_module("lens_a", v2, caps.clone()).expect("v2 compile");
     check_eq!(
         (info1.generation, res1.status, res1.r0) => (1, VmStatus::Ok, Some(42)),
         (info2.generation, rt.execute("lens_a", 0).unwrap().r0) => (2, Some(77)),
     );
-    match rt.compile_module("bad", "ERROR here", caps).unwrap_err() {
-        RuntimeError::Compile(ce) => assert!(ce.to_compact_json().contains("E0002")),
+    let bad = "pub fn main() -> i64\n    return missing_var\nend\n";
+    match rt.compile_module("bad", bad, caps).unwrap_err() {
+        RuntimeError::Compile(ce) => assert!(
+            ce.diagnostics.iter().any(|d| d.code == "E3011"),
+            "expected E3011, got {:?}",
+            ce.diagnostics
+        ),
         other => panic!("expected compile error, got {other:?}"),
     }
     assert!(rt.unload("lens_a") && rt.generation("lens_a").is_none());
@@ -118,9 +147,10 @@ fn stdlib_host_math_io_and_hot_reload_execution() {
     assert!((f64::from_bits(vm.reg(0).unwrap()) - 11.0).abs() < 1e-12);
     assert_eq!(String::from_utf8(buf.lock().unwrap().clone()).unwrap(), "42\n");
 
-    let mut rt = HotReloadRuntime::with_stdlib(MockModuleCompiler);
+    let mut rt = HotReloadRuntime::with_stdlib(RealCompiler);
     rt.register_host_fn("custom.ping", |call| call.ret_i64(7));
-    rt.compile_module("m", "return 9", Capabilities::default()).expect("compile");
+    let src = "@host\nfn custom_ping() -> i64\n    return 0\nend\npub fn main() -> i64\n    return 9\nend\n";
+    rt.compile_module("m", src, Capabilities::default()).expect("compile");
     let res = rt.execute("m", 0).expect("execute");
     assert_eq!((res.status, res.r0), (VmStatus::Ok, Some(9)));
 }

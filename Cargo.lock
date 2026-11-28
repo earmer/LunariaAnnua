@@ -177,6 +177,7 @@ name = "lunaria-stdlib"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "lunaria-compiler",
  "lunaria-ffi",
  "lunaria-vm",
  "serde",

@@ -208,6 +208,26 @@ impl ArcHeap {
         }
     }
 
+    /// Frees all live ARC objects, weak slots, and in-flight `f"..."` builders,
+    /// resetting the heap to empty (called on VM trap and `ArcHeap::drop`).
+    pub fn clear(&mut self) {
+        self.clear_fmt_builders();
+        let mut cur = self.head;
+        while !cur.is_null() {
+            // SAFETY: every node on `self.head` was allocated by `self`.
+            unsafe {
+                let next = (*cur).next;
+                free_arc_object(cur);
+                cur = next;
+            }
+        }
+        self.head = ptr::null_mut();
+        self.live_count = 0;
+        self.allocated_bytes = 0;
+        self.weak_slots = SlotMap::new();
+        self.drop_worklist.clear();
+    }
+
     #[inline]
     fn try_reserve_bytes(&mut self, bytes: usize) -> Option<()> {
         let next = self.allocated_bytes.checked_add(bytes)?;
@@ -834,18 +854,7 @@ impl Default for ArcHeap {
 
 impl Drop for ArcHeap {
     fn drop(&mut self) {
-        self.clear_fmt_builders();
-        let mut cur = self.head;
-        while !cur.is_null() {
-            // SAFETY: every node on `self.head` was allocated by `self`.
-            unsafe {
-                let next = (*cur).next;
-                free_arc_object(cur);
-                cur = next;
-            }
-        }
-        self.head = ptr::null_mut();
-        self.live_count = 0;
+        self.clear();
     }
 }
 

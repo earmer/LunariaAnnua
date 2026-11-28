@@ -251,6 +251,16 @@ pub enum DecodeError {
         expected: u32,
         actual: u32,
     },
+    InvalidFunctionEntryPc {
+        fn_index: usize,
+        entry_pc: u32,
+        code_len: usize,
+    },
+    InvalidDebugFileId {
+        line_index: usize,
+        file_id: u32,
+        files_len: usize,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -266,6 +276,22 @@ impl fmt::Display for DecodeError {
             } => {
                 write!(f, ".lbc CRC32 mismatch: expected 0x{expected:08X}, got 0x{actual:08X}")
             }
+            Self::InvalidFunctionEntryPc {
+                fn_index,
+                entry_pc,
+                code_len,
+            } => write!(
+                f,
+                "function #{fn_index} entry_pc {entry_pc} out of bounds for code_len {code_len}"
+            ),
+            Self::InvalidDebugFileId {
+                line_index,
+                file_id,
+                files_len,
+            } => write!(
+                f,
+                "debug line #{line_index} file_id {file_id} out of bounds for {files_len} file(s)"
+            ),
         }
     }
 }
@@ -494,6 +520,17 @@ impl Module {
         let const_count = r.u32_le()? as usize;
         let code_count = r.u32_le()? as usize;
 
+        let funcs_bytes = func_count.checked_mul(8).ok_or(DecodeError::UnexpectedEof)?;
+        let consts_bytes = const_count.checked_mul(8).ok_or(DecodeError::UnexpectedEof)?;
+        let code_bytes = code_count.checked_mul(4).ok_or(DecodeError::UnexpectedEof)?;
+        let fixed_bytes = funcs_bytes
+            .checked_add(consts_bytes)
+            .and_then(|n| n.checked_add(code_bytes))
+            .ok_or(DecodeError::UnexpectedEof)?;
+        if fixed_bytes > r.0.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+
         let functions = (0..func_count)
             .map(|_| {
                 let entry_pc = r.u32_le()?;
@@ -516,7 +553,10 @@ impl Module {
         let mut host_imports = Vec::new();
         if (flags & LBC_FLAG_HAS_HOST_IMPORTS) != 0 {
             let count = r.u32_le()? as usize;
-            host_imports.reserve(count);
+            if count.checked_mul(4).is_none_or(|n| n > r.0.len()) {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            host_imports.reserve(count.min(1024));
             for _ in 0..count {
                 let len = r.u32_le()? as usize;
                 let (head, tail) = r.0.split_at_checked(len).ok_or(DecodeError::UnexpectedEof)?;
@@ -530,7 +570,10 @@ impl Module {
             let files = r.str_vec()?;
             let func_names = r.str_vec()?;
             let line_count = r.uleb32()? as usize;
-            let mut line_table = Vec::with_capacity(line_count);
+            if line_count.checked_mul(3).is_none_or(|n| n > r.0.len()) {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            let mut line_table = Vec::with_capacity(line_count.min(1024));
             let mut pc = 0_u32;
             let mut line = 0_i64;
             for _ in 0..line_count {
@@ -559,6 +602,27 @@ impl Module {
 
         if !r.0.is_empty() {
             return Err(DecodeError::TrailingBytes);
+        }
+
+        for (fn_index, func) in functions.iter().enumerate() {
+            if (func.entry_pc as usize) >= code.len() {
+                return Err(DecodeError::InvalidFunctionEntryPc {
+                    fn_index,
+                    entry_pc: func.entry_pc,
+                    code_len: code.len(),
+                });
+            }
+        }
+        if let Some(dbg) = &debug {
+            for (line_index, entry) in dbg.line_table.iter().enumerate() {
+                if (entry.file_id as usize) >= dbg.files.len() {
+                    return Err(DecodeError::InvalidDebugFileId {
+                        line_index,
+                        file_id: entry.file_id,
+                        files_len: dbg.files.len(),
+                    });
+                }
+            }
         }
 
         Ok(Self {
@@ -625,7 +689,10 @@ impl<'a> Reader<'a> {
 
     fn str_vec(&mut self) -> Result<Vec<String>, DecodeError> {
         let count = self.u32_le()? as usize;
-        let mut out = Vec::with_capacity(count);
+        if count.checked_mul(4).is_none_or(|n| n > self.0.len()) {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        let mut out = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             let len = self.u32_le()? as usize;
             let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::UnexpectedEof)?;

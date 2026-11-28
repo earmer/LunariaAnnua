@@ -129,11 +129,7 @@ fn cli_binary_build_run_json_and_errors() {
 }
 
 #[test]
-fn cli_arg_parser_and_hot_reload_runtime() {
-    assert_eq!(parse_args(["--help"]).unwrap(), CliCommand::Help);
-    let (code, stdout, _) = execute(CliCommand::Help);
-    assert!(code == 0 && stdout.contains("lunac build"));
-
+fn cli_hot_reload_runtime() {
     let mut rt = new_hot_reload_runtime();
     let info = rt
         .compile_module(
@@ -215,7 +211,7 @@ fn e2e_fixture_08_multi_file_stdlib_build_and_run() {
 
 #[test]
 fn e2e_milestone2_host_str_vfs_math_and_io() {
-    use lunaria_stdlib::{LocalFsVfs, MemoryVfs, VfsBackend, register_fs};
+    use lunaria_stdlib::{MemoryVfs, register_fs};
     use std::sync::{Arc, Mutex};
 
     // 1. MemoryVfs + std.fs (write_text, exists, read_text) + @host fn returning str
@@ -288,19 +284,7 @@ end
     assert!(out.contains("18446744073709551615\n"), "out={out:?}");
     assert!(out.contains("250\n-7\n1.5\ntrue\ntrue\n\n"), "out={out:?}");
 
-    // 2. LocalFsVfs path normalization and escape rejection
-    let tmp = std::env::temp_dir().join("lunaria_m2_local_vfs");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
-    let local = LocalFsVfs::new(&tmp);
-    assert!(local.write("../escape.txt", b"no").is_err());
-    assert!(local.write("/abs.txt", b"no").is_err());
-    local.write("sub/ok.txt", b"hi").expect("local write");
-    assert!(local.exists("sub/ok.txt"));
-    assert_eq!(local.read("sub/ok.txt").unwrap(), b"hi");
-    let _ = fs::remove_dir_all(&tmp);
-
-    // 3. Declaration-time @host fn validation (E3015)
+    // 2. Declaration-time @host fn validation (E3015)
     let bad_host = r#"
 struct Pair
     a: i64

@@ -5,7 +5,6 @@
 pub mod checker;
 pub mod diagnostic;
 pub mod ir;
-pub mod regalloc;
 pub mod resolver;
 pub mod types;
 
@@ -17,7 +16,6 @@ pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo,
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
 pub use ir::generate_module;
 pub use lunaria_syntax::Severity;
-pub use regalloc::{RegAllocator, RegScope};
 pub use resolver::{LoadedModule, ModuleGraph, ModuleResolver};
 pub use types::{ModuleId, StructKind, Type, TypeDefId};
 

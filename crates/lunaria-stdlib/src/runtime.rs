@@ -1,10 +1,7 @@
-//! `std.runtime` — `ModuleCompiler` trait, `HotReloadRuntime` (`compile_module` loop
-//! loading `.lbc` into `lunaria-vm::Vm`), and a pluggable `MockModuleCompiler`.
+//! `std.runtime` — `ModuleCompiler` trait and `HotReloadRuntime` (`compile_module` loop
+//! loading `.lbc` into `lunaria-vm::Vm`).
 
-use lunaria_vm::{
-    DecodeError, HostCall, HostRegistry, Instruction, Module, Opcode, StackTrace, Vm, VmConfig,
-    VmStatus,
-};
+use lunaria_vm::{DecodeError, HostCall, HostRegistry, Module, StackTrace, Vm, VmConfig, VmStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -83,45 +80,6 @@ impl std::error::Error for CompileError {}
 /// Pluggable compiler backend that compiles Lunaria source into `.lbc` bytecode bytes.
 pub trait ModuleCompiler {
     fn compile(&self, source: &str, caps: &Capabilities) -> Result<Vec<u8>, CompileError>;
-}
-
-/// Lightweight mock compiler for tests and standalone stdlib usage.
-///
-/// Recognizes `return <i16>` lines and emits a valid `.lbc` module (`LoadImm r0, <val>; Halt`).
-/// Empty sources or lines containing `ERROR` produce structured [`CompileError`] diagnostics.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MockModuleCompiler;
-
-impl ModuleCompiler for MockModuleCompiler {
-    fn compile(&self, source: &str, _caps: &Capabilities) -> Result<Vec<u8>, CompileError> {
-        let trimmed = source.trim();
-        if trimmed.is_empty() {
-            return Err(CompileError::single(1, 1, "E0001", "empty module source"));
-        }
-        if let Some((idx, _)) = trimmed.lines().enumerate().find(|(_, l)| l.contains("ERROR")) {
-            return Err(CompileError::single(
-                (idx + 1) as u32,
-                1,
-                "E0002",
-                "syntax error marker encountered",
-            ));
-        }
-        let return_val = trimmed
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("return "))
-            .and_then(|rest| rest.trim().parse::<i16>().ok())
-            .unwrap_or(0);
-
-        let module = Module::new(
-            vec![],
-            vec![],
-            vec![
-                Instruction::ad_signed(Opcode::LoadImm, 0, return_val),
-                Instruction::abc(Opcode::Halt, 0, 0, 0),
-            ],
-        );
-        Ok(module.encode())
-    }
 }
 
 /// Errors returned by [`HotReloadRuntime`].
