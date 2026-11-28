@@ -322,7 +322,20 @@ pub struct RegAllocator {
 ### 5.2 资源配额、`.lbc` 完整性校验与信任模型
 
 综合 `Luau` 的中断检查位点与 `Wasm3` 的寄存器传参，Lunaria 采用确定性资源配额与 `.lbc` 完整性校验：
-*   **燃料熔断（`initial_fuel` / `max_fuel`）：** 向后跳转指令 `JMP_BACK`（循环回边）与函数调用 `CALL` 扣减/检查燃料，耗尽时返回 `STATUS_TRAP_FUEL`。顺序执行的基本块（Basic Block）内部 **0 燃料扣减指令**。
+*   **实测加权 `u64` 燃料熔断（`initial_fuel` / `max_fuel`）：** `fuel` 全链路采用 `u64`；`lunac run` 默认 `u64::MAX`（除非显式传入 `--fuel <n>`），宿主嵌入默认 `VmConfig::default().initial_fuel = 1_000_000`。顺序基本块内 **0 燃料扣减指令**：循环回边（`OP_JMP_BACK`、`OP_LOOP_IF_*`）按解码出的循环体指令数一次性扣减（每条简单 ALU 折合 1 fuel），调用与重操作按 Release 实测 `ns/op` 归一化权重扣减（耗尽返回 `STATUS_TRAP_FUEL`）：
+
+| 操作类别 | Release 实测中位数 (ns/op) | 归一化 Fuel 权重 |
+| :--- | ---: | ---: |
+| 简单 ALU / 寄存器 / 分支 | 1.23 ns | `1`（在循环回边按循环体指令数聚合扣减） |
+| `OP_CALL` (+ `OP_RET`) | 4.30 ns | `4` |
+| `OP_MAP_GET` | 4.93 ns | `4` |
+| `OP_CALL_HOST` | 7.13 ns | `6` |
+| `OP_ARC_ALLOC` | 20.82 ns | `17` |
+| `OP_MAP_NEW` | 21.09 ns | `17` |
+| `OP_MAP_INSERT` | 24.12 ns | `20` |
+| `OP_STR_SLICE` | 26.25 ns | `21` |
+| `OP_STR_CONCAT` | 66.01 ns | `54` |
+| `OP_FMT_FINISH` | 80.48 ns | `65` |
 *   **内存上限（`VmConfig`）：** `VmConfig` 强制实施 `max_heap_bytes`（ARC 堆上限，默认 64 MiB）、`arena_max_bytes`（FrameArena 上限，默认 64 MiB）、`regs_cap` 与 `MAX_CALL_DEPTH`；超限时返回 `STATUS_TRAP_OOM` 或 `STATUS_TRAP_OOB`。
 *   **`.lbc` v2 二进制格式、可选 `DebugInfo` 与 CRC32 校验：** `.lbc`（`LBC_VERSION = 2`）头部包含 `LBC_MAGIC`（`"LUNA"`）、版本号与标志位（`LBC_FLAG_HAS_HOST_IMPORTS` 指示 `host_imports` 符号表，`LBC_FLAG_HAS_DEBUG_INFO` 指示可选的 `DebugInfo` 段）。`DebugInfo` 仅存储相对文件路径、模块限定函数名以及 ULEB128 + zigzag RLE/delta 压缩的 PC-to-line 行号表；使用 `lunac build --strip` 时该段完全省略（0 额外字节）。文件末尾统一附加 4 字节 **IEEE 802.3 CRC32** 校验和，由 `Module::decode` 在加载前强制校验。
 *   **零热路径开销的运行期调用栈回溯与 CLI 诊断：** 仅在冷路径 Trap 退出时同步调用帧与故障 PC（热路径 0 额外指令），通过 `Vm::stack_trace()` 返回 `StackTrace`（`Vec<StackFrame>`），`HotReloadRuntime` 在 `status != VmStatus::Ok` 时填充 `ExecutionResult.stack_trace`。`lunac build`/`lunac run` 默认输出带源码片段与 `^~~~` 标记的人类可读诊断与栈追踪（含 `DebugInfo` 时显示 `at mod.fn (file:line)`，strip 后显示 `at fn#N (+0xXXXX)`），并保留 `--json` 输出紧凑 JSON（含结构化 `frames`）。
@@ -422,9 +435,9 @@ pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: us
     *   `lunaria_stdlib::register_stdlib(&mut registry)` 注册 `std.math` 与 `std.io`；`lunaria_stdlib::register_fs(&mut registry, vfs)` 注册 `std.fs`。
     *   `lunaria_stdlib::runtime::HotReloadRuntime::with_stdlib(compiler)`（及 `lunaria_cli::new_hot_reload_runtime()`）提供预装标准库与 `register_host_fn` 的热编译运行闭环。
 
-### 7.3 规划中 / 宿主侧支撑模块（Planned & Host-Side Modules）
+### 7.3 规划中模块（Planned Roadmap）
 
-`crates/lunaria-stdlib` 中已提供部分 Rust 宿主侧数据结构与算法原型（`math.rs`、`bytes.rs`、`ui.rs`、`gfx.rs`、`data.rs`、`runtime.rs`），以下完整 `.luna` 脚本侧高层 API 属于**后续路线图规划**，尚未全部暴露给 `.luna` 编译器：
+`crates/lunaria-stdlib` 当前聚焦于实际接入的 `vfs.rs`（`VfsBackend`、`MemoryVfs`、`LocalFsVfs`、`VfsError`）、`host.rs`、`math.rs` 与 `runtime.rs`（早期的未调用纯 Rust 占位模块 `bytes.rs`/`ui.rs`/`data.rs`/`gfx.rs` 已清理）。以下高层 `.luna` 脚本侧 API 属于**后续路线图规划**：
 
 1.  **`std.math` 扩展 & `std.bytes`（规划中）：** `Vec3/4`、`Rect`、`Mat4`、`Spring2D` 二阶弹簧阻尼求解器，以及基于 `bytemuck` 校验的 `bytes.cast_struct(T, slice)`。
 2.  **`std.ui`（规划中）：** 基于 `CTX_PUSH / CTX_POP` 与 `Frame Arena` 的完整声明式组件树、`ui.match_lod` 语义缩放路由与 `ui.Portal` Z 轴叠加层。
@@ -445,5 +458,5 @@ pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: us
 | **`lunaria-syntax`** | 零分配词法分析器、Odin 风格单趟解析器、扁平 AST Arena 与紧凑 JSON 诊断 |
 | **`lunaria-compiler`** | 多文件 `resolver`、类型与能力检查器（`checker/`）、单一 SSA IR 管线（`ir/{mod,module,lower,opt,regalloc,emit}.rs`）与统一 ARC 消除/释放 |
 | **`lunaria-ffi`** | `bytemuck::Pod` `StructLayoutSchema`、GPU `UniformPacking`（`TightC`/`Metal`/`Std140`）、64B POD `LunariaUiStyle` + `taffy` 布局桥接、`extern "C"` 导出 |
-| **`lunaria-stdlib`** | `std.math` / `std.io` 宿主绑定、`HotReloadRuntime` 热编译运行时，以及 `math`/`bytes`/`ui`/`gfx`/`data` 宿主侧支撑模块 |
+| **`lunaria-stdlib`** | `host.rs`（`std.math` / `std.io` / `std.fs` 宿主绑定）、`vfs.rs`（`VfsBackend` / `MemoryVfs` / `LocalFsVfs` / `VfsError`）、`math.rs` 与 `runtime.rs`（`HotReloadRuntime`） |
 | **`lunaria-cli`** | `lunac` 命令行工具（`lunac build`、`lunac run`）与 `LunariaCompiler` 热编译适配 |

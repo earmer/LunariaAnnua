@@ -31,7 +31,7 @@ crates/
   lunaria-syntax/    Zero-allocation lexer, Odin-style single-pass parser, flat AST arena, JSON diagnostics
   lunaria-compiler/  Multi-file resolver, type/capability checker, single SSA IR pipeline (lower/opt/regalloc/emit) + unified ARC elision/release
   lunaria-ffi/       bytemuck::Pod StructLayoutSchema, GPU UniformPacking (TightC/Metal/Std140), 64B LunariaUiStyle + Taffy bridge, C ABI
-  lunaria-stdlib/    Host bindings for std.math / std.io, HotReloadRuntime, plus Rust-side math/bytes/ui/gfx/data support modules
+  lunaria-stdlib/    Host bindings (`host.rs` for `std.math`/`std.io`/`std.fs`), VFS (`vfs.rs`: `VfsBackend`/`MemoryVfs`/`LocalFsVfs`), `math.rs`, and `HotReloadRuntime` (`runtime.rs`)
   lunaria-cli/       `lunac` CLI (`lunac build`, `lunac run`) and HotReloadRuntime wiring
 ```
 
@@ -142,10 +142,16 @@ before `vm.run(entry_pc)`.
   `StackTrace` (`Vec<StackFrame>`) constructed strictly on cold trap exits
   (zero instructions added to VM hot paths), and `HotReloadRuntime` populates
   `ExecutionResult.stack_trace` when `status != VmStatus::Ok`.
-- **Resource limits**: `VmConfig` enforces `initial_fuel` (decremented on
-  `JMP_BACK` and `CALL`), `max_heap_bytes` (ARC heap cap, default 64 MiB),
-  `arena_max_bytes` (FrameArena cap, default 64 MiB), `regs_cap`, and
-  `MAX_CALL_DEPTH`.
+- **Resource limits & measured `u64` fuel**: `fuel` is `u64` everywhere.
+  `lunac run` defaults to `u64::MAX` (unlimited unless `--fuel <n>` is passed);
+  embedders default to `VmConfig::default().initial_fuel = 1_000_000`.
+  Back-edges charge the loop-body instruction count (1 fuel/ALU op aggregated
+  on back-edges, zero per-ALU overhead), while calls and heavy ops
+  (`OP_CALL`/`OP_MAP_GET`/`OP_CALL_HOST`/`OP_ARC_ALLOC`/`OP_MAP_NEW`/
+  `OP_MAP_INSERT`/`OP_STR_SLICE`/`OP_STR_CONCAT`/`OP_FMT_FINISH`) charge
+  measured ns/op weights. `VmConfig` also enforces `max_heap_bytes` (ARC heap
+  cap, default 64 MiB), `arena_max_bytes` (FrameArena cap, default 64 MiB),
+  `regs_cap`, and `MAX_CALL_DEPTH`.
 - **Static lifecycle guards**: The compiler checks `@no_alloc`,
   `@readonly_append`, and `@transactional` annotations, plus FrameArena POD
   isolation.
