@@ -172,12 +172,20 @@ JMP_UNLESS_CMP(OP_JMP_UNLESS_EQ, op_jmp_unless_eq, base[a] == base[b])
 JMP_UNLESS_CMP(OP_JMP_UNLESS_LT_I64, op_jmp_unless_lt_i64, (int64_t)base[a] < (int64_t)base[b])
 JMP_UNLESS_CMP(OP_JMP_UNLESS_LE_I64, op_jmp_unless_le_i64, (int64_t)base[a] <= (int64_t)base[b])
 
+#define CHARGE_FUEL(cost)                                                          \
+    do {                                                                           \
+        uint64_t _c = (uint64_t)(cost);                                            \
+        if (LUNARIA_UNLIKELY(fuel < _c)) {                                         \
+            fuel = 0u;                                                             \
+            TRAP_EXIT(STATUS_TRAP_FUEL);                                           \
+        }                                                                          \
+        fuel -= _c;                                                                \
+    } while (0)
+
 OP_BEGIN(OP_JMP_BACK, op_jmp_back)
-    fuel -= 1;
-    if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        TRAP_EXIT(STATUS_TRAP_FUEL);
-    }
     int32_t offset = LUNARIA_INSN_E(*pc);
+    uint64_t loop_cost = (offset < 0) ? (uint64_t)(-(int64_t)offset) : 1u;
+    CHARGE_FUEL(loop_cost);
     int64_t target = (int64_t)(pc - ctx->code_base) + (int64_t)offset;
     if (LUNARIA_UNLIKELY(!pc_in_bounds(ctx, target))) {
         TRAP_OOB();
@@ -187,16 +195,13 @@ OP_END()
 
 #define LOOP_IF_CMP(op_enum, fn_name, cmp)                                        \
     OP_BEGIN(op_enum, fn_name)                                                     \
-    fuel -= 1;                                                                     \
-    if (LUNARIA_UNLIKELY(fuel <= 0)) {                                             \
-        return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);                   \
-    }                                                                              \
     uint32_t insn = *pc;                                                           \
+    uint8_t distance = LUNARIA_INSN_C(insn);                                       \
+    CHARGE_FUEL(distance > 0u ? (uint64_t)distance : 1u);                          \
     uint8_t a = LUNARIA_INSN_A(insn);                                              \
     uint8_t b = LUNARIA_INSN_B(insn);                                              \
     REG_CHECK(a >= regs_left || b >= regs_left);                                   \
     if (cmp) {                                                                     \
-        uint8_t distance = LUNARIA_INSN_C(insn);                                   \
         if (LUNARIA_UNLIKELY(pc - ctx->code_base < distance)) {                    \
             TRAP_OOB();                                  \
         }                                                                          \
@@ -209,11 +214,9 @@ LOOP_IF_CMP(OP_LOOP_IF_LT_I64, op_loop_if_lt_i64, (int64_t)base[a] < (int64_t)ba
 LOOP_IF_CMP(OP_LOOP_IF_LE_I64, op_loop_if_le_i64, (int64_t)base[a] <= (int64_t)base[b])
 
 OP_BEGIN(OP_LOOP_IF_LT_I64_CONST, op_loop_if_lt_i64_const)
-    fuel -= 1;
-    if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        TRAP_EXIT(STATUS_TRAP_FUEL);
-    }
     uint32_t insn = *pc;
+    uint8_t distance = LUNARIA_INSN_C(insn);
+    CHARGE_FUEL(distance > 0u ? (uint64_t)distance : 1u);
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
     REG_CHECK(a >= regs_left);
@@ -221,7 +224,6 @@ OP_BEGIN(OP_LOOP_IF_LT_I64_CONST, op_loop_if_lt_i64_const)
         TRAP_OOB();
     }
     if ((int64_t)base[a] < (int64_t)ctx->consts_base[b]) {
-        uint8_t distance = LUNARIA_INSN_C(insn);
         if (LUNARIA_UNLIKELY(pc - ctx->code_base < distance)) {
             TRAP_OOB();
         }
@@ -231,10 +233,7 @@ OP_BEGIN(OP_LOOP_IF_LT_I64_CONST, op_loop_if_lt_i64_const)
 OP_END()
 
 OP_BEGIN(OP_CALL, op_call)
-    fuel -= 1;
-    if (LUNARIA_UNLIKELY(fuel <= 0)) {
-        TRAP_EXIT(STATUS_TRAP_FUEL);
-    }
+    CHARGE_FUEL(FUEL_COST_CALL);
     uint32_t insn = *pc;
     uint8_t win_off = LUNARIA_INSN_A(insn);
     uint8_t func_id = LUNARIA_INSN_B(insn);
@@ -311,6 +310,7 @@ OP_BEGIN(OP_RET, op_ret)
 OP_END()
 
 OP_BEGIN(OP_CALL_HOST, op_call_host)
+    CHARGE_FUEL(FUEL_COST_CALL_HOST);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint16_t fn_id = LUNARIA_INSN_D(insn);
@@ -394,6 +394,7 @@ OP_BEGIN(OP_CTX_POP, op_ctx_pop)
 OP_END()
 
 OP_BEGIN(OP_ARC_ALLOC, op_arc_alloc)
+    CHARGE_FUEL(FUEL_COST_ARC_ALLOC);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
@@ -751,10 +752,7 @@ OP_BEGIN(OP_MAP_FIND, op_map_find)
     }
     uint64_t result = UINT64_MAX;
     for (uint32_t i = 0; i < len; i++) {
-        fuel -= 1;
-        if (LUNARIA_UNLIKELY(fuel <= 0)) {
-            return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_FUEL);
-        }
+        CHARGE_FUEL(1u);
         const uint64_t *entry = buffer.slots + (size_t)i * buffer.width;
         if (str_key ? lunaria_rt_str_eq(ctx, entry, &base[c]) : *entry == base[c]) {
             result = i;
@@ -996,6 +994,7 @@ OP_BEGIN(OP_RELEASE, op_release)
 OP_END()
 
 OP_BEGIN(OP_MAP_NEW, op_map_new)
+    CHARGE_FUEL(FUEL_COST_MAP_NEW);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), val_slots = LUNARIA_INSN_B(insn), key_kind = LUNARIA_INSN_C(insn);
     REG_CHECK(a >= regs_left);
@@ -1007,6 +1006,7 @@ OP_BEGIN(OP_MAP_NEW, op_map_new)
 OP_END()
 
 OP_BEGIN(OP_MAP_INSERT, op_map_insert)
+    CHARGE_FUEL(FUEL_COST_MAP_INSERT);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
     REG_CHECK(a >= regs_left || b >= regs_left || c >= regs_left);
@@ -1072,6 +1072,7 @@ OP_BEGIN(OP_MAP_INSERT, op_map_insert)
 OP_END()
 
 OP_BEGIN(OP_MAP_GET, op_map_get)
+    CHARGE_FUEL(FUEL_COST_MAP_GET);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
     REG_CHECK(a + 1u >= regs_left || b >= regs_left || c >= regs_left);
@@ -1217,6 +1218,7 @@ OP_BEGIN(OP_STR_LEN, op_str_len)
 OP_END()
 
 OP_BEGIN(OP_STR_CONCAT, op_str_concat)
+    CHARGE_FUEL(FUEL_COST_STR_CONCAT);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
     REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
@@ -1228,6 +1230,7 @@ OP_BEGIN(OP_STR_CONCAT, op_str_concat)
 OP_END()
 
 OP_BEGIN(OP_STR_SLICE, op_str_slice)
+    CHARGE_FUEL(FUEL_COST_STR_SLICE);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
     REG_CHECK(a + 1u >= regs_left || b + 1u >= regs_left || c + 1u >= regs_left);
@@ -1264,6 +1267,7 @@ OP_BEGIN(OP_FMT_PUSH, op_fmt_push)
 OP_END()
 
 OP_BEGIN(OP_FMT_FINISH, op_fmt_finish)
+    CHARGE_FUEL(FUEL_COST_FMT_FINISH);
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn);
     REG_CHECK(a + 1u >= regs_left || b >= regs_left);

@@ -236,6 +236,7 @@ struct VmContext {
     FrameArena      *frame_arena;
     uint64_t        *ctx_stack;
     uint64_t         yield_value;
+    uint64_t         fuel;
     uint32_t         code_len;
     uint32_t         pc_idx;
     uint32_t         regs_cap;
@@ -243,13 +244,37 @@ struct VmContext {
     uint32_t         consts_len;
     uint32_t         frames_cap;
     uint32_t         frame_count;
-    int32_t          fuel;
     uint32_t         status;
     uint32_t         yield_reg;
     uint32_t         host_fns_len;
     uint32_t         func_table_len;
     uint32_t         ctx_cap;
     uint32_t         ctx_len;
+    uint32_t         _pad;
+};
+
+/* Measured fuel weights (release median ns/op on Apple Silicon, normalized to 1.23 ns/op ALU baseline):
+ *   ALU / register / branch :  1.23 ns ->  1 (charged on back-edges as loop-body instruction count)
+ *   OP_CALL (+ OP_RET)      :  4.30 ns ->  4
+ *   OP_MAP_GET              :  4.93 ns ->  4
+ *   OP_CALL_HOST            :  7.13 ns ->  6
+ *   OP_ARC_ALLOC            : 20.82 ns -> 17
+ *   OP_MAP_NEW              : 21.09 ns -> 17
+ *   OP_MAP_INSERT           : 24.12 ns -> 20
+ *   OP_STR_SLICE            : 26.25 ns -> 21
+ *   OP_STR_CONCAT           : 66.01 ns -> 54
+ *   OP_FMT_FINISH           : 80.48 ns -> 65
+ */
+enum {
+    FUEL_COST_CALL       = 4u,
+    FUEL_COST_MAP_GET    = 4u,
+    FUEL_COST_CALL_HOST  = 6u,
+    FUEL_COST_ARC_ALLOC  = 17u,
+    FUEL_COST_MAP_NEW    = 17u,
+    FUEL_COST_MAP_INSERT = 20u,
+    FUEL_COST_STR_SLICE  = 21u,
+    FUEL_COST_STR_CONCAT = 54u,
+    FUEL_COST_FMT_FINISH = 65u,
 };
 
 /* Layout verification against Rust #[repr(C)] definitions */
@@ -275,11 +300,15 @@ _Static_assert(
     "VmContext.yield_value offset"
 );
 _Static_assert(
-    offsetof(VmContext, code_len) == 9 * sizeof(void *) + 8,
+    offsetof(VmContext, fuel) == 9 * sizeof(void *) + 8,
+    "VmContext.fuel offset"
+);
+_Static_assert(
+    offsetof(VmContext, code_len) == 9 * sizeof(void *) + 16,
     "VmContext.code_len offset"
 );
 _Static_assert(
-    sizeof(VmContext) == 9 * sizeof(void *) + 8 + 14 * sizeof(uint32_t),
+    sizeof(VmContext) == 9 * sizeof(void *) + 16 + 14 * sizeof(uint32_t),
     "VmContext total size"
 );
 

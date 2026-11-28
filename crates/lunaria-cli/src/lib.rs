@@ -71,7 +71,7 @@ pub struct BuildReport {
 pub struct RunOptions {
     pub input: PathBuf,
     pub entry: Option<String>,
-    pub fuel: Option<i32>,
+    pub fuel: Option<u64>,
     pub json: bool,
 }
 
@@ -81,7 +81,7 @@ pub struct RunReport {
     pub status: String,
     pub result: i64,
     pub raw_result: u64,
-    pub fuel_remaining: i32,
+    pub fuel_remaining: u64,
 }
 
 /// Parsed CLI command.
@@ -101,7 +101,7 @@ pub enum CliError {
     EntryNotFound(String),
     RuntimeTrap {
         status: VmStatus,
-        fuel_remaining: i32,
+        fuel_remaining: u64,
         trace: lunaria_vm::StackTrace,
     },
 }
@@ -259,11 +259,8 @@ fn parse_subcommand(
             "--fuel" if sub == "run" => {
                 let raw = it.next().ok_or("missing integer after `--fuel`")?;
                 let n = raw
-                    .parse::<i32>()
-                    .map_err(|_| format!("invalid `--fuel` value `{raw}` (expected i32)"))?;
-                if n < 0 {
-                    return Err(format!("`--fuel` must be non-negative, got {n}"));
-                }
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--fuel` value `{raw}` (expected u64)"))?;
                 fuel = Some(n);
             }
             f if f.starts_with('-') => return Err(format!("unknown flag `{f}` for `lunac {sub}`")),
@@ -344,10 +341,10 @@ pub fn run_file(opts: &RunOptions) -> Result<RunReport, CliError> {
         (out.module, pc)
     };
 
-    let mut config = VmConfig::default();
-    if let Some(fuel) = opts.fuel {
-        config.initial_fuel = fuel;
-    }
+    let config = VmConfig {
+        initial_fuel: opts.fuel.unwrap_or(u64::MAX),
+        ..VmConfig::default()
+    };
     let mut vm = Vm::with_config(&module, config);
     if !module.host_imports.is_empty() {
         let mut hosts = lunaria_vm::HostRegistry::new();

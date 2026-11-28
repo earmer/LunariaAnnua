@@ -22,8 +22,8 @@ pub const DEFAULT_REGS_CAP: usize = 4096;
 /// Default context stack capacity (`CTX_PUSH` / `CTX_POP`).
 pub const DEFAULT_CTX_CAP: usize = 256;
 
-/// Default loop/call fuel budget.
-pub const DEFAULT_FUEL: i32 = 100_000;
+/// Default loop/call fuel budget for embedders (`lunac run` defaults to `u64::MAX`).
+pub const DEFAULT_FUEL: u64 = 1_000_000;
 
 /// Configuration for constructing a [`Vm`].
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +34,7 @@ pub struct VmConfig {
     pub arena_capacity: usize,
     pub arena_max_bytes: usize,
     pub max_heap_bytes: usize,
-    pub initial_fuel: i32,
+    pub initial_fuel: u64,
 }
 
 impl Default for VmConfig {
@@ -121,7 +121,7 @@ pub struct Vm {
     base_offset: u32,
     frame_count: u32,
     ctx_len: u32,
-    fuel: i32,
+    fuel: u64,
     status: VmStatus,
     yield_value: u64,
     yield_reg: u32,
@@ -203,12 +203,12 @@ impl Vm {
     }
 
     /// Sets the remaining fuel budget.
-    pub fn set_fuel(&mut self, fuel: i32) {
+    pub fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
     }
 
     /// Returns the remaining fuel budget.
-    pub fn fuel(&self) -> i32 {
+    pub fn fuel(&self) -> u64 {
         self.fuel
     }
 
@@ -363,6 +363,7 @@ impl Vm {
             func_table_len: self.func_table.len() as u32,
             ctx_cap: self.ctx_stack.len() as u32,
             ctx_len: self.ctx_len,
+            _pad: 0,
         };
 
         let _closures_guard = ActiveClosuresGuard::enter(&self.host_closures);

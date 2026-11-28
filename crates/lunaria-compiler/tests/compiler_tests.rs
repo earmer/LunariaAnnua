@@ -1042,7 +1042,7 @@ end
     let out = lunaria_compiler::compile_source("m3_10k_heap_str", src)
         .expect("10k heap str loop should compile");
     let mut vm = Vm::new(&out.module);
-    vm.set_fuel(i32::MAX);
+    vm.set_fuel(u64::MAX);
     assert_eq!(vm.run(0), VmStatus::Ok);
     assert_eq!(vm.reg(0), Some(200_000));
     assert_eq!(

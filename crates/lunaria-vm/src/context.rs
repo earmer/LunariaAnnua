@@ -75,6 +75,7 @@ pub struct VmContext {
     pub frame_arena: *mut c_void,
     pub ctx_stack: *mut u64,
     pub yield_value: u64,
+    pub fuel: u64,
     pub code_len: u32,
     pub pc_idx: u32,
     pub regs_cap: u32,
@@ -82,13 +83,13 @@ pub struct VmContext {
     pub consts_len: u32,
     pub frames_cap: u32,
     pub frame_count: u32,
-    pub fuel: i32,
     pub status: u32,
     pub yield_reg: u32,
     pub host_fns_len: u32,
     pub func_table_len: u32,
     pub ctx_cap: u32,
     pub ctx_len: u32,
+    pub _pad: u32,
 }
 
 const _: () = {
@@ -105,8 +106,9 @@ const _: () = {
     let ptr_size = std::mem::size_of::<*const u8>();
     assert!(offset_of!(VmContext, code_base) == 0);
     assert!(offset_of!(VmContext, yield_value) == 9 * ptr_size);
-    assert!(offset_of!(VmContext, code_len) == 9 * ptr_size + 8);
-    assert!(std::mem::size_of::<VmContext>() == 9 * ptr_size + 8 + 14 * 4);
+    assert!(offset_of!(VmContext, fuel) == 9 * ptr_size + 8);
+    assert!(offset_of!(VmContext, code_len) == 9 * ptr_size + 16);
+    assert!(std::mem::size_of::<VmContext>() == 9 * ptr_size + 16 + 14 * 4);
 };
 
 unsafe extern "C" {

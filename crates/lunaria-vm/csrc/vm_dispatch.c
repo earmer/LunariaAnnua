@@ -41,7 +41,7 @@ static inline uint32_t trap_exit(
     VmContext *ctx,
     const uint32_t *pc,
     uint64_t *base,
-    int32_t fuel,
+    uint64_t fuel,
     uint32_t status
 ) {
     ctx->pc_idx = (uint32_t)(pc - ctx->code_base);
@@ -52,7 +52,7 @@ static inline uint32_t trap_exit(
 }
 
 static LUNARIA_COLD uint32_t trap_oob(
-    VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel
 ) {
     return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
 }
@@ -120,7 +120,7 @@ static inline int validate_entry_ctx(VmContext *ctx) {
 static LUNARIA_COLD uint32_t lunaria_vm_run_checked(VmContext *ctx) {
     const uint32_t *pc = ctx->code_base + ctx->pc_idx;
     uint64_t *base = ctx->regs_base + ctx->base_offset;
-    int32_t fuel = ctx->fuel;
+    uint64_t fuel = ctx->fuel;
     const uint32_t *code_end = ctx->code_base + ctx->code_len;
     uint32_t regs_left = ctx->regs_cap - ctx->base_offset;
 
@@ -179,9 +179,9 @@ _Static_assert(sizeof(FastFrame) == sizeof(CallFrame), "FastFrame must match Cal
    so every u8 register index + u8 width is in-bounds with ZERO per-op reg checks!
    A sentinel 0xFF at code_base[code_len] guarantees fallthrough traps with ZERO pc checks! */
 typedef uint32_t (LUNARIA_PRESERVE_NONE *OpHandler)(
-    VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel,
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel,
     const void *table, FastFrame *fp);
-#define OP_SIG VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel, \
+#define OP_SIG VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel, \
                const void *table, FastFrame *fp
 
 static const OpHandler k_dispatch_table[256];
@@ -223,7 +223,7 @@ static LUNARIA_COLD LUNARIA_PRESERVE_NONE uint32_t trap_oob_fast(OP_SIG) {
 }
 
 static LUNARIA_COLD uint32_t trap_status_fast(
-    VmContext *ctx, const uint32_t *pc, uint64_t *base, int32_t fuel, FastFrame *fp, uint32_t st
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel, FastFrame *fp, uint32_t st
 ) {
     sync_fast_to_call_frames(ctx, fp);
     return trap_exit(ctx, pc, base, fuel, st);
@@ -381,7 +381,7 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
     }
     const uint32_t *pc = ctx->code_base + ctx->pc_idx;
     uint64_t *base = ctx->regs_base + ctx->base_offset;
-    int32_t fuel = ctx->fuel;
+    uint64_t fuel = ctx->fuel;
     FastFrame *fp = (ctx->frame_count == 0u)
         ? (FastFrame *)ctx->frames_base
         : rebuild_fast_from_call_frames(ctx);

@@ -224,7 +224,7 @@ mod tests {
     fn conditional_backedge_charges_fuel_before_fallthrough() {
         let code = vec![abc(LoopIfLtI64, 0, 1, 0), halt()];
         let mut vm = Vm::new(&Module::new(vec![], vec![], code));
-        vm.set_fuel(1);
+        vm.set_fuel(0);
         assert_eq!(vm.run(0), VmStatus::TrapFuel);
         assert_eq!(vm.fuel(), 0);
         vm.set_fuel(2);

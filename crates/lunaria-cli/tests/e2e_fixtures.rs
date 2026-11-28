@@ -537,6 +537,76 @@ fn e2e_lbc_debug_info_strip_and_crc32() {
 }
 
 #[test]
+fn e2e_u64_fuel_default_unlimited_and_weighted_costs() {
+    // 1. `lunac run` executes benches/c_vs_luna/05_quicksort.luna cleanly WITHOUT --fuel
+    let quicksort =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benches/c_vs_luna/05_quicksort.luna");
+    let rep = default_run(quicksort.clone());
+    assert_eq!(rep.status, "OK");
+    assert!(rep.fuel_remaining > u64::MAX - 100_000_000);
+
+    // 2. Explicit --fuel traps with TrapFuel and captures a stack trace
+    let err = run_file(&RunOptions {
+        input: quicksort,
+        entry: None,
+        fuel: Some(50),
+        json: false,
+    })
+    .expect_err("tiny fuel budget must trap");
+    match err {
+        CliError::RuntimeTrap {
+            status,
+            fuel_remaining,
+            trace,
+        } => {
+            assert_eq!(status, lunaria_vm::VmStatus::TrapFuel);
+            assert_eq!(fuel_remaining, 0);
+            assert!(!trace.frames.is_empty(), "trap must include stack trace");
+        }
+        other => panic!("expected RuntimeTrap(TrapFuel), got {other:?}"),
+    }
+
+    // 3. Heavy ops (str concat / map alloc) consume proportionally more fuel than a simple int loop
+    let simple_src = r#"
+pub fn main() -> i64
+    var i: i64 = 0
+    var s: i64 = 0
+    while i < 100 do
+        s = s + i
+        i = i + 1
+    end
+    return s
+end
+"#;
+    let heavy_src = r#"
+pub fn main() -> i64
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 100 do
+        let s = "hello_lunaria_" + "world_12345678"
+        total = total + s.len()
+        i = i + 1
+    end
+    return total
+end
+"#;
+    let simple_out = lunaria_compiler::compile_source("simple_fuel", simple_src).unwrap();
+    let heavy_out = lunaria_compiler::compile_source("heavy_fuel", heavy_src).unwrap();
+    let mut vm_s = lunaria_vm::Vm::new(&simple_out.module);
+    let mut vm_h = lunaria_vm::Vm::new(&heavy_out.module);
+    vm_s.set_fuel(1_000_000);
+    vm_h.set_fuel(1_000_000);
+    assert_eq!(vm_s.run(0), lunaria_vm::VmStatus::Ok);
+    assert_eq!(vm_h.run(0), lunaria_vm::VmStatus::Ok);
+    let simple_used = 1_000_000 - vm_s.fuel();
+    let heavy_used = 1_000_000 - vm_h.fuel();
+    assert!(
+        heavy_used > simple_used * 5,
+        "expected heavy str-concat loop ({heavy_used}) to consume >5x simple int loop ({simple_used})"
+    );
+}
+
+#[test]
 fn e2e_runtime_stack_trace_debug_and_stripped() {
     let dir = std::env::temp_dir().join(format!("lunaria_m3_trace_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

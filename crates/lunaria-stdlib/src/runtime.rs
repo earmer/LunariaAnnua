@@ -19,7 +19,7 @@ pub enum Capability {
 /// Resource limits and static guards supplied to [`HotReloadRuntime::compile_module`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    pub max_fuel: i32,
+    pub max_fuel: u64,
     pub max_heap_bytes: usize,
     pub guards: Vec<Capability>,
 }
@@ -153,7 +153,7 @@ pub struct LoadedModuleInfo {
 pub struct ExecutionResult {
     pub status: VmStatus,
     pub r0: Option<u64>,
-    pub fuel_remaining: i32,
+    pub fuel_remaining: u64,
     pub stack_trace: Option<StackTrace>,
 }
 
