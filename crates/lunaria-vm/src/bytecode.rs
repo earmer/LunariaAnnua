@@ -302,13 +302,15 @@ impl Module {
     /// Header layout:
     /// - `[0..4]`: Magic `0x4C554E41` big-endian (`"LUNA"`)
     /// - `[4..6]`: Version `u16` LE
-    /// - `[6..8]`: Flags `u16` LE (reserved, 0)
+    /// - `[6..8]`: Flags `u16` LE (`LBC_FLAG_HAS_HOST_IMPORTS = 1 << 0`)
     /// - `[8..12]`: Function count `u32` LE
     /// - `[12..16]`: Constant count `u32` LE
     /// - `[16..20]`: Instruction count `u32` LE
     /// - Functions: `count * (entry_pc: u32 LE, num_params: u8, max_stack_size: u8, pad: [u8; 2])`
     /// - Constants: `count * u64 LE`
     /// - Code: `count * u32 LE`
+    /// - Optional `host_imports` (when `LBC_FLAG_HAS_HOST_IMPORTS` is set): `count: u32 LE`, followed by `count` length-prefixed UTF-8 strings (`len: u32 LE`, `bytes`)
+    /// - Trailing checksum: IEEE 802.3 CRC32 (`u32` LE) over all preceding bytes
     pub fn encode(&self) -> Vec<u8> {
         let flags = if self.host_imports.is_empty() {
             0_u16
