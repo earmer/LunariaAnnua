@@ -116,6 +116,12 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                         record_def(d, pos, &mut start, &mut end);
                     }
                 }
+                InstOp::CallHost {
+                    extra_ret: Some(d),
+                    ..
+                } => {
+                    record_def(*d, pos, &mut start, &mut end);
+                }
                 _ => {}
             }
             pos += 1;

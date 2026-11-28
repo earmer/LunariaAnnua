@@ -210,3 +210,113 @@ fn e2e_fixture_08_multi_file_stdlib_build_and_run() {
     }
     let _ = fs::remove_file(&out_lbc);
 }
+
+#[test]
+fn e2e_milestone2_host_str_vfs_math_and_io() {
+    use lunaria_stdlib::{LocalFsVfs, MemoryVfs, VfsBackend, register_fs};
+    use std::sync::{Arc, Mutex};
+
+    // 1. MemoryVfs + std.fs (write_text, exists, read_text) + @host fn returning str
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let vfs = Arc::new(MemoryVfs::new());
+    let mut rt = lunaria_stdlib::runtime::HotReloadRuntime::new(lunaria_cli::LunariaCompiler);
+    lunaria_stdlib::register_stdlib_with_writer(rt.hosts_mut(), buf.clone());
+    register_fs(rt.hosts_mut(), vfs.clone());
+    rt.register_host_fn("make_greeting", |call| {
+        let name = call.arg_str(0)?;
+        call.ret_str(&format!("Hello from host, {name}!"))
+    });
+
+    let src = r#"
+import std.fs
+import std.math
+import std.io
+
+@host
+fn make_greeting(name: str) -> str
+    return ""
+end
+
+pub fn main() -> i64
+    let g = make_greeting("LunariaAnnua")
+    let wrote = fs.write_text("notes/hello.txt", g)
+    let ex = fs.exists("notes/hello.txt")
+    let back = fs.read_text("notes/hello.txt")
+    io.println(back)
+
+    let a_i = math.abs(-42)
+    let m_i = math.min(10, 3)
+    let x_i = math.max(10, 3)
+    let c_i = math.clamp(99, 0, 50)
+    let c_f = math.clamp(1.5, 0.0, 1.0)
+    let min_int: i64 = -9223372036854775807 - 1
+    let abs_min = math.abs(min_int)
+    let nan_val = math.sqrt(-1.0)
+    let clamped_nan = math.clamp(nan_val, 0.0, 1.0)
+    var nan_check: i64 = 0
+    if clamped_nan != clamped_nan then
+        nan_check = 1
+    end
+
+    let u: u64 = (-1) as u64
+    let b8: u8 = 250 as u8
+    let i32v: i32 = -7 as i32
+    let f32v: f32 = 1.5 as f32
+    io.println(u)
+    io.println(b8)
+    io.println(i32v)
+    io.println(f32v)
+    io.println(wrote)
+    io.println(ex)
+    io.println()
+
+    if back == "Hello from host, LunariaAnnua!" and abs_min == min_int and c_f == 1.0 then
+        return a_i + m_i + x_i + c_i + nan_check
+    end
+    return -1
+end
+"#;
+    rt.compile_module("m2", src, Capabilities::default()).expect("compile m2");
+    let res = rt.execute("m2", 0).expect("execute m2");
+    assert_eq!(res.status, lunaria_vm::VmStatus::Ok);
+    // 42 + 3 + 10 + 50 + 1 = 106
+    assert_eq!(res.r0, Some(106));
+    let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(out.contains("Hello from host, LunariaAnnua!\n"), "out={out:?}");
+    assert!(out.contains("18446744073709551615\n"), "out={out:?}");
+    assert!(out.contains("250\n-7\n1.5\ntrue\ntrue\n\n"), "out={out:?}");
+
+    // 2. LocalFsVfs path normalization and escape rejection
+    let tmp = std::env::temp_dir().join("lunaria_m2_local_vfs");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let local = LocalFsVfs::new(&tmp);
+    assert!(local.write("../escape.txt", b"no").is_err());
+    assert!(local.write("/abs.txt", b"no").is_err());
+    local.write("sub/ok.txt", b"hi").expect("local write");
+    assert!(local.exists("sub/ok.txt"));
+    assert_eq!(local.read("sub/ok.txt").unwrap(), b"hi");
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 3. Declaration-time @host fn validation (E3015)
+    let bad_host = r#"
+struct Pair
+    a: i64
+    b: i64
+end
+@host
+fn bad_host_ret() -> Pair
+    return Pair{ a = 1, b = 2 }
+end
+pub fn main() -> i64
+    return 0
+end
+"#;
+    let err = lunaria_compiler::compile_source("bad_host.luna", bad_host)
+        .expect_err("unsupported @host return type must fail at declaration time");
+    assert!(
+        err.diagnostics.items.iter().any(|d| d.code == "E3015"),
+        "expected E3015, got {:?}",
+        err.diagnostics.items
+    );
+}

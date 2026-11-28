@@ -829,6 +829,33 @@ const _: () = assert!(std::mem::size_of::<LunaStr>() == 16);
 
 impl LunaStr {
     /// Creates a `LunaStr` from a Rust `&str`, storing inline if `<= 14` bytes
+    /// or allocating on `heap` otherwise. Returns `None` on heap OOM.
+    pub fn try_from_str(s: &str, heap: &mut ArcHeap) -> Option<Self> {
+        let bytes = s.as_bytes();
+        let mut raw = [0_u8; 16];
+        if bytes.len() <= SSO_MAX_LEN {
+            raw[..bytes.len()].copy_from_slice(bytes);
+            raw[15] = bytes.len() as u8;
+        } else {
+            let ptr = heap.try_alloc_bytes_raw(bytes.len(), false)?;
+            // SAFETY: `ptr` was just allocated with `bytes.len()` payload bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    ptr.cast::<u8>().add(std::mem::size_of::<ArcBytes>()),
+                    bytes.len(),
+                );
+            }
+            raw[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
+            raw[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            raw[15] = HEAP_STR_TAG;
+        }
+        Some(Self {
+            raw,
+        })
+    }
+
+    /// Creates a `LunaStr` from a Rust `&str`, storing inline if `<= 14` bytes
     /// or allocating on `heap` otherwise.
     pub fn from_str(s: &str, heap: &mut ArcHeap) -> Self {
         let bytes = s.as_bytes();

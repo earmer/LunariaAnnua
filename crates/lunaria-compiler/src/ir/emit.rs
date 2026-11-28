@@ -581,9 +581,15 @@ pub fn emit_function(
                 InstOp::CallHost {
                     name,
                     args,
+                    extra_ret,
                 } => {
                     let arg_base = ra.max_stack_size;
-                    let slots = args.len().max(1) as u8;
+                    let ret_slots = if extra_ret.is_some() {
+                        2
+                    } else {
+                        1
+                    };
+                    let slots = args.len().max(ret_slots) as u8;
                     let needed = arg_base
                         .checked_add(slots)
                         .ok_or_else(|| "host call arguments exceed 255 registers".to_string())?;
@@ -601,6 +607,12 @@ pub fn emit_function(
                     ctx.emit(Instruction::ad(Opcode::CallHost, arg_base, hid));
                     if inst.result.is_some() && dst != arg_base {
                         ctx.abc(Opcode::Mov, dst, arg_base, 0);
+                    }
+                    if let Some(er) = extra_ret {
+                        let er_reg = reg(*er);
+                        if er_reg != arg_base + 1 {
+                            ctx.abc(Opcode::Mov, er_reg, arg_base + 1, 0);
+                        }
                     }
                 }
                 InstOp::Retain(v) => {
@@ -973,6 +985,13 @@ fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max
         }
         CmpOp::EqF64 => {
             ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
+        }
+        CmpOp::NeF64 => {
+            let z = *max_stack;
+            *max_stack = max_stack.saturating_add(1);
+            ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
+            ctx.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
+            ctx.abc(Opcode::CmpEq, dst, dst, z);
         }
         CmpOp::LtF64 => {
             ctx.abc(Opcode::CmpLtF64, dst, lhs, rhs);

@@ -258,7 +258,7 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let fn_name = self.sym(mod_id, name);
-        let caps = m
+        let caps: Vec<CapabilityKind> = m
             .arena
             .slice(caps)
             .iter()
@@ -277,7 +277,7 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         });
         let param_ids = self.module(mod_id).arena.slice(params).to_vec();
-        let params = param_ids
+        let params: Vec<ParamInfo> = param_ids
             .into_iter()
             .filter_map(|pid| {
                 let AstNode::Param {
@@ -295,6 +295,44 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         let ret = ret_type.map_or(Type::Unit, |tid| self.resolve_type(mod_id, tid));
+        let is_host = caps.iter().any(|c| {
+            matches!(c, CapabilityKind::Custom(sym) if self.module(mod_id).interner.resolve(*sym) == "host")
+        });
+        if is_host {
+            let is_valid_host_param = |t: &Type| {
+                matches!(
+                    t,
+                    Type::I64
+                        | Type::U64
+                        | Type::I32
+                        | Type::U8
+                        | Type::F64
+                        | Type::F32
+                        | Type::Bool
+                        | Type::Str
+                        | Type::Rid
+                )
+            };
+            let is_valid_host_ret = |t: &Type| matches!(t, Type::Unit) || is_valid_host_param(t);
+            for p in &params {
+                if !is_valid_host_param(&p.ty) {
+                    self.err(
+                        mod_id,
+                        "E3015",
+                        format!("unsupported parameter type `{}` for `@host fn {fn_name}`", p.ty),
+                        span,
+                    );
+                }
+            }
+            if !is_valid_host_ret(&ret) {
+                self.err(
+                    mod_id,
+                    "E3015",
+                    format!("unsupported return type `{ret}` for `@host fn {fn_name}`"),
+                    span,
+                );
+            }
+        }
         let fn_id = FnId(self.program.functions.len());
         let is_host_io = m.is_builtin && matches!(m.name.as_str(), "std.fs" | "std.io");
         self.program.functions.push(FnInfo {

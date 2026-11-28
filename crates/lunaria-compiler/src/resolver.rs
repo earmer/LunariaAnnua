@@ -292,6 +292,9 @@ end
 pub fn max(x: f64, y: f64) -> f64
     return 0.0
 end
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64
+    return 0.0
+end
 "#,
         ),
         "std.fs" => Some(

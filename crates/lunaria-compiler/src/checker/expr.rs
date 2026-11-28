@@ -495,6 +495,54 @@ impl<'a> TypeChecker<'a> {
             let f = self.program.functions[fid.0].clone();
             let target_mod = self.module(f.module);
             if target_mod.is_builtin
+                && target_mod.name == "std.math"
+                && matches!(f.name.as_str(), "abs" | "min" | "max" | "clamp")
+            {
+                self.program.call_targets.insert((mod_id, call_id), fid);
+                self.record_call_edge(fid);
+                let expected_argc = match f.name.as_str() {
+                    "abs" => 1,
+                    "min" | "max" => 2,
+                    "clamp" => 3,
+                    _ => unreachable!(),
+                };
+                if arg_ids.len() != expected_argc {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("wrong argument count for `std.math.{}`", f.name),
+                        span,
+                    );
+                    return Type::F64;
+                }
+                let mut arg_tys = Vec::with_capacity(expected_argc);
+                for &aid in &arg_ids {
+                    if let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module(mod_id).arena.get(aid)
+                    {
+                        arg_tys.push(self.check_expr(value, None));
+                    }
+                }
+                let first = arg_tys.first().cloned().unwrap_or(Type::F64);
+                let valid =
+                    matches!(first, Type::I64 | Type::F64) && arg_tys.iter().all(|t| t == &first);
+                if !valid {
+                    self.err(
+                        mod_id,
+                        "E3014",
+                        format!("`std.math.{}` requires matching `i64` or `f64` arguments", f.name),
+                        span,
+                    );
+                    return Type::F64;
+                }
+                if let Some(tb) = trailing_block {
+                    self.check_stmt(tb);
+                }
+                return first;
+            }
+            if target_mod.is_builtin
                 && target_mod.name == "std.io"
                 && matches!(f.name.as_str(), "print" | "println")
             {
@@ -521,7 +569,17 @@ impl<'a> TypeChecker<'a> {
                     } = *self.module(mod_id).arena.get(aid)
                 {
                     let arg_ty = self.check_expr(value, None);
-                    if !matches!(arg_ty, Type::I64 | Type::F64 | Type::Bool | Type::Str) {
+                    if !matches!(
+                        arg_ty,
+                        Type::I64
+                            | Type::U64
+                            | Type::I32
+                            | Type::U8
+                            | Type::F64
+                            | Type::F32
+                            | Type::Bool
+                            | Type::Str
+                    ) {
                         self.err(
                             mod_id,
                             "E3001",

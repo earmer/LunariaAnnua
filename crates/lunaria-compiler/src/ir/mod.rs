@@ -88,6 +88,7 @@ pub enum CmpOp {
     LtU64,
     LeU64,
     EqF64,
+    NeF64,
     LtF64,
     LeF64,
 }
@@ -103,7 +104,8 @@ impl CmpOp {
             Self::GeI64 => Self::LtI64,
             Self::LtU64 => Self::LeU64, // approximate; only used when exact
             Self::LeU64 => Self::LtU64,
-            Self::EqF64 => Self::EqF64,
+            Self::EqF64 => Self::NeF64,
+            Self::NeF64 => Self::EqF64,
             Self::LtF64 => Self::LeF64,
             Self::LeF64 => Self::LtF64,
         }
@@ -322,6 +324,7 @@ pub enum InstOp {
     CallHost {
         name: String,
         args: Vec<ValId>,
+        extra_ret: Option<ValId>,
     },
 
     // --- Borrow-by-Default ARC (inserted by Pass 4) ---

@@ -782,6 +782,31 @@ impl<'a> Lowerer<'a> {
                     self.cur_bb = merge_bb;
                     return Ok(Some(out));
                 }
+                if let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id))
+                    && let Some(host_name) = host_import_name(self.graph, self.checked, target_fn)
+                {
+                    let finfo = self.checked.functions[target_fn.0].clone();
+                    if !matches!(finfo.ret, Type::Str) {
+                        return Ok(None);
+                    }
+                    let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+                        return Ok(None);
+                    };
+                    let extra_ret = self.func.new_val(IrType::I64, DEF_PARAM);
+                    let (iid, Some(first_val)) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(IrType::I64),
+                        InstOp::CallHost {
+                            name: host_name,
+                            args: arg_vals,
+                            extra_ret: Some(extra_ret),
+                        },
+                    ) else {
+                        return Ok(None);
+                    };
+                    self.func.val_defs[extra_ret.0 as usize] = iid;
+                    return Ok(Some(vec![first_val, extra_ret]));
+                }
                 if let Some(vs) = self.try_inline_leaf_call_struct(expr_id, callee, args)? {
                     return Ok(Some(vs));
                 }
@@ -3020,8 +3045,9 @@ impl<'a> Lowerer<'a> {
                             {
                                 let arg_ty = self.expr_type(value);
                                 let suffix = match arg_ty {
-                                    Type::I64 => "i64",
-                                    Type::F64 => "f64",
+                                    Type::I64 | Type::I32 => "i64",
+                                    Type::U64 | Type::U8 => "u64",
+                                    Type::F64 | Type::F32 => "f64",
                                     Type::Bool => "bool",
                                     Type::Str => "str",
                                     _ => {
@@ -3047,9 +3073,58 @@ impl<'a> Lowerer<'a> {
                             InstOp::CallHost {
                                 name: host_name,
                                 args: arg_vals,
+                                extra_ret: None,
                             },
                         );
                         return Ok(Some(self.emit_const_i64(0)));
+                    }
+                    if target_mod.is_builtin
+                        && target_mod.name == "std.math"
+                        && matches!(finfo.name.as_str(), "abs" | "min" | "max" | "clamp")
+                    {
+                        let call_ty = self.expr_type(expr_id);
+                        let host_name = match (finfo.name.as_str(), &call_ty) {
+                            ("abs", Type::I64) => "std.math.__abs_i64".to_string(),
+                            ("min", Type::I64) => "std.math.__min_i64".to_string(),
+                            ("max", Type::I64) => "std.math.__max_i64".to_string(),
+                            ("clamp", Type::I64) => "std.math.__clamp_i64".to_string(),
+                            ("clamp", Type::F64) => "std.math.__clamp_f64".to_string(),
+                            (n, Type::F64) => format!("std.math.{n}"),
+                            _ => {
+                                return Err(format!(
+                                    "unsupported type `{call_ty}` for `std.math.{}`",
+                                    finfo.name
+                                ));
+                            }
+                        };
+                        let mut arg_vals = Vec::new();
+                        for &aid in self.module.arena.slice(args) {
+                            if let AstNode::CallArg {
+                                value,
+                                ..
+                            } = *self.module.arena.get(aid)
+                            {
+                                let Some(v) = self.lower_expr(value)? else {
+                                    return Ok(None);
+                                };
+                                arg_vals.push(v);
+                            }
+                        }
+                        let ret_ir = if call_ty == Type::I64 {
+                            IrType::I64
+                        } else {
+                            IrType::F64
+                        };
+                        let (_, val) = self.func.push_inst(
+                            self.cur_bb,
+                            Some(ret_ir),
+                            InstOp::CallHost {
+                                name: host_name,
+                                args: arg_vals,
+                                extra_ret: None,
+                            },
+                        );
+                        return Ok(val);
                     }
                     if let Some(host_name) = host_import_name(self.graph, self.checked, target_fn) {
                         let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
@@ -3069,6 +3144,7 @@ impl<'a> Lowerer<'a> {
                             InstOp::CallHost {
                                 name: host_name,
                                 args: arg_vals,
+                                extra_ret: None,
                             },
                         );
                         return Ok(Some(val.unwrap_or_else(|| self.emit_const_i64(0))));
@@ -3919,7 +3995,15 @@ fn to_cmp_op(
             l,
             r,
         )),
-        BinOp::Ne => Some((CmpOp::Ne, l, r)),
+        BinOp::Ne => Some((
+            if is_float {
+                CmpOp::NeF64
+            } else {
+                CmpOp::Ne
+            },
+            l,
+            r,
+        )),
         BinOp::Lt => Some((
             if is_float {
                 CmpOp::LtF64

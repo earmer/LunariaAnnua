@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     arc::{ArcHeap, LunaStr},
-    context::{HostFn, STATUS_OK, STATUS_TRAP_OOB, VmContext},
+    context::{HostFn, STATUS_OK, STATUS_TRAP_OOB, STATUS_TRAP_OOM, VmContext},
     vm::{host_read_reg, host_write_reg},
 };
 
@@ -26,6 +26,18 @@ impl<'a> HostCall<'a> {
         let slot = self.base_offset.checked_add(idx).ok_or(STATUS_TRAP_OOB)?;
         // SAFETY: `self.ctx` is valid for the duration of the host call.
         Ok(unsafe { host_read_reg(self.ctx, slot)? as i64 })
+    }
+
+    /// Reads argument slot `idx` as `u64`.
+    pub fn arg_u64(&self, idx: u32) -> Result<u64, u32> {
+        let slot = self.base_offset.checked_add(idx).ok_or(STATUS_TRAP_OOB)?;
+        // SAFETY: `self.ctx` is valid for the duration of the host call.
+        unsafe { host_read_reg(self.ctx, slot) }
+    }
+
+    /// Reads argument slot `idx` as `bool`.
+    pub fn arg_bool(&self, idx: u32) -> Result<bool, u32> {
+        Ok(self.arg_u64(idx)? != 0)
     }
 
     /// Reads argument slot `idx` as `f64`.
@@ -58,10 +70,40 @@ impl<'a> HostCall<'a> {
         unsafe { host_write_reg(self.ctx, self.base_offset, value as u64) }
     }
 
+    /// Writes a `u64` return value into slot 0 of the host call window.
+    pub fn ret_u64(&mut self, value: u64) -> Result<(), u32> {
+        // SAFETY: `self.ctx` is valid for the duration of the host call.
+        unsafe { host_write_reg(self.ctx, self.base_offset, value) }
+    }
+
+    /// Writes a `bool` return value into slot 0 of the host call window.
+    pub fn ret_bool(&mut self, value: bool) -> Result<(), u32> {
+        self.ret_u64(u64::from(value))
+    }
+
     /// Writes an `f64` return value into slot 0 of the host call window.
     pub fn ret_f64(&mut self, value: f64) -> Result<(), u32> {
         // SAFETY: `self.ctx` is valid for the duration of the host call.
         unsafe { host_write_reg(self.ctx, self.base_offset, value.to_bits()) }
+    }
+
+    /// Allocates (if `> 14` bytes) and writes a 2-slot `LunaStr` return value into slots 0..2.
+    pub fn ret_str(&mut self, value: &str) -> Result<(), u32> {
+        // SAFETY: `self.ctx` and `arc_heap` are valid for the duration of the host call.
+        let heap = unsafe {
+            self.ctx
+                .as_mut()
+                .and_then(|c| c.arc_heap.cast::<ArcHeap>().as_mut())
+                .ok_or(STATUS_TRAP_OOB)?
+        };
+        let lstr = LunaStr::try_from_str(value, heap).ok_or(STATUS_TRAP_OOM)?;
+        let slots = lstr.slots();
+        let s1 = self.base_offset.checked_add(1).ok_or(STATUS_TRAP_OOB)?;
+        // SAFETY: `self.ctx` is valid for the duration of the host call.
+        unsafe {
+            host_write_reg(self.ctx, self.base_offset, slots[0])?;
+            host_write_reg(self.ctx, s1, slots[1])
+        }
     }
 }
 
