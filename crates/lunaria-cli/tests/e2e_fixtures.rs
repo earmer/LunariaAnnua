@@ -180,9 +180,14 @@ end
     assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
 
     // Verify suffixed names and unsupported argument types are rejected at compile time.
-    let bad_suffixed =
+    let bad_suffixed_io =
         "import std.io\npub fn main() -> i64\n    io.println_f64(1.0)\n    return 0\nend\n";
-    assert!(rt.compile_module("bad_suffix", bad_suffixed, Capabilities::default()).is_err());
+    assert!(rt.compile_module("bad_suffix_io", bad_suffixed_io, Capabilities::default()).is_err());
+    let bad_suffixed_math =
+        "import std.math\npub fn main() -> f32\n    return math.abs_f32(-1.0)\nend\n";
+    assert!(
+        rt.compile_module("bad_suffix_math", bad_suffixed_math, Capabilities::default()).is_err()
+    );
     let bad_type = "import std.io\nstruct S\n    x: i64\nend\npub fn main() -> i64\n    io.println(S{ x = 1 })\n    return 0\nend\n";
     assert!(rt.compile_module("bad_type", bad_type, Capabilities::default()).is_err());
 }

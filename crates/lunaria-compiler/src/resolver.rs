@@ -262,13 +262,6 @@ pub struct Vec2
     y: f32
 end
 
-pub fn abs_f32(x: f32) -> f32
-    if x < 0.0 then
-        return 0.0 - x
-    end
-    return x
-end
-
 pub fn sqrt(x: f64) -> f64
     return 0.0
 end
