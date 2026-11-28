@@ -3,8 +3,8 @@
 use lunaria_syntax::{AstId, AstNode, AstRange, CapabilityKind, Span};
 
 use super::{
-    EnumInfo, FieldInfo, FnId, FnInfo, InterfaceInfo, ParamInfo, StructInfo, TypeChecker,
-    VariantInfo,
+    ConstInfo, EnumInfo, FieldInfo, FnId, FnInfo, InterfaceInfo, ParamInfo, StructInfo,
+    TypeChecker, VariantInfo,
 };
 use crate::resolver::LoadedModule;
 use crate::types::{ModuleId, StructKind, Type, TypeDefId};
@@ -84,6 +84,9 @@ impl<'a> TypeChecker<'a> {
                     AstNode::FnDecl {
                         ..
                     } => self.collect_fn_decl(mod_id, item_id),
+                    AstNode::ConstDecl {
+                        ..
+                    } => self.collect_const_decl(mod_id, item_id),
                     _ => {}
                 }
             }
@@ -316,6 +319,43 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn collect_const_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
+        let m = self.module(mod_id);
+        let span = m.arena.span(item_id);
+        let AstNode::ConstDecl {
+            is_pub,
+            name,
+            ty,
+            init,
+        } = *m.arena.get(item_id)
+        else {
+            return;
+        };
+        let name_str = self.sym(mod_id, name);
+        let Some(init_id) = init else {
+            self.err(mod_id, "E3010", format!("const `{name_str}` requires an initializer"), span);
+            return;
+        };
+        let declared_ty = ty.map(|tid| self.resolve_type(mod_id, tid));
+        let prev_mod = self.current_module;
+        self.current_module = mod_id;
+        let inferred_ty = self.check_expr(init_id, declared_ty.as_ref());
+        self.current_module = prev_mod;
+        let final_ty = declared_ty.unwrap_or(inferred_ty);
+        self.program.module_consts.insert(
+            (mod_id, name_str.clone()),
+            ConstInfo {
+                module: mod_id,
+                ast_id: item_id,
+                init: init_id,
+                name: name_str,
+                is_pub,
+                ty: final_ty,
+                span,
+            },
+        );
+    }
+
     pub(super) fn resolve_type(&mut self, mod_id: ModuleId, ty_id: AstId) -> Type {
         let m = self.module(mod_id);
         let node = m.arena.get(ty_id).clone();
@@ -400,11 +440,14 @@ impl<'a> TypeChecker<'a> {
         }
         if segs.len() == 2
             && let Some(&target_mod) = self.module(mod_id).imports.get(&segs[0])
-            && let Some(ty) = self.program.module_types.get(&(target_mod, segs[1].clone()))
+            && let Some(ty) = self.program.module_types.get(&(target_mod, segs[1].clone())).cloned()
         {
-            return ty.clone();
+            self.check_type_visibility(mod_id, &ty, span);
+            return ty;
         }
-        Type::BuiltinNamed(segs.join("."))
+        let joined = segs.join(".");
+        self.err(mod_id, "E3001", format!("unknown type `{joined}`"), span);
+        Type::Error
     }
 }
 

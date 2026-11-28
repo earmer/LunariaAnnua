@@ -272,6 +272,11 @@ pub fn run_file(opts: &RunOptions) -> Result<RunReport, CliError> {
     if !module.host_imports.is_empty() {
         let mut hosts = lunaria_vm::HostRegistry::new();
         lunaria_stdlib::register_stdlib(&mut hosts);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        lunaria_stdlib::register_fs(
+            &mut hosts,
+            std::sync::Arc::new(lunaria_stdlib::LocalFsVfs::new(cwd)),
+        );
         vm.bind_hosts(&hosts).map_err(CliError::Io)?;
     }
     let status = vm.run(entry_pc);

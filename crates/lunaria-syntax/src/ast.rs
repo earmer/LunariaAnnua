@@ -191,6 +191,12 @@ pub enum AstNode {
         params: AstRange,
         ret_type: Option<AstId>,
     },
+    ConstDecl {
+        is_pub: bool,
+        name: Symbol,
+        ty: Option<AstId>,
+        init: Option<AstId>,
+    },
 
     // Types
     TypeNamed {

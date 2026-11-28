@@ -41,6 +41,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwStruct => self.parse_struct_decl(is_pub, false, caps),
             TokenKind::KwEnum => self.parse_enum_decl(is_pub),
             TokenKind::KwInterface => self.parse_interface_decl(is_pub),
+            TokenKind::KwConst => self.parse_const_decl(is_pub),
             _ => {
                 if is_pub || is_inline || !caps.is_empty() {
                     let span = self.curr.span;
@@ -294,6 +295,25 @@ impl<'a> Parser<'a> {
                 is_pub,
                 name,
                 methods,
+            },
+        )
+    }
+
+    fn parse_const_decl(&mut self, is_pub: bool) -> AstId {
+        let start = self.curr.span;
+        self.advance(); // consume `const`
+        let Some((name, _)) = self.expect_ident("E1025") else {
+            return self.arena.alloc(AstNode::Error, start);
+        };
+        let ty = self.eat(TokenKind::Colon).then(|| self.parse_type());
+        let init = self.eat(TokenKind::Eq).then(|| self.parse_expr());
+        self.alloc_from(
+            start,
+            AstNode::ConstDecl {
+                is_pub,
+                name,
+                ty,
+                init,
             },
         )
     }

@@ -491,6 +491,72 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    fn lower_scalar_cast(
+        &mut self,
+        val: ValId,
+        src: &Type,
+        dst: &Type,
+    ) -> Result<Option<ValId>, String> {
+        let Some(dst_ir) = lower_type(self.checked, dst) else {
+            return Ok(None);
+        };
+        // CastKind codes matching `OP_CAST` in `csrc/vm_ops.inc`:
+        // 0=I64->F64, 1=U64->F64, 2=F64->I64, 3=F64->U64,
+        // 4=TruncI32, 5=TruncU8, 6=F64->F32, 7=Int->Bool, 8=F64->Bool
+        let emit = |this: &mut Self, v: ValId, ty: IrType, kind: u8| -> ValId {
+            this.func
+                .push_inst(
+                    this.cur_bb,
+                    Some(ty),
+                    InstOp::Cast {
+                        val: v,
+                        kind,
+                    },
+                )
+                .1
+                .unwrap()
+        };
+        let is_signed_int = |t: &Type| matches!(t, Type::I64 | Type::I32);
+        let is_unsigned_int = |t: &Type| matches!(t, Type::U64 | Type::U8 | Type::Bool);
+        let is_any_int = |t: &Type| is_signed_int(t) || is_unsigned_int(t);
+        let is_float = |t: &Type| matches!(t, Type::F64 | Type::F32);
+
+        let res = match (src, dst) {
+            (s, d) if s == d => val,
+            (s, Type::F64) if is_signed_int(s) => emit(self, val, IrType::F64, 0),
+            (s, Type::F64) if is_unsigned_int(s) => emit(self, val, IrType::F64, 1),
+            (s, Type::F32) if is_signed_int(s) => {
+                let f = emit(self, val, IrType::F64, 0);
+                emit(self, f, IrType::F64, 6)
+            }
+            (s, Type::F32) if is_unsigned_int(s) => {
+                let f = emit(self, val, IrType::F64, 1);
+                emit(self, f, IrType::F64, 6)
+            }
+            (Type::F64, Type::F32) => emit(self, val, IrType::F64, 6),
+            (Type::F32, Type::F64) => val,
+            (s, Type::I64) if is_float(s) => emit(self, val, IrType::I64, 2),
+            (s, Type::U64) if is_float(s) => emit(self, val, IrType::U64, 3),
+            (s, Type::I32) if is_float(s) => {
+                let i = emit(self, val, IrType::I64, 2);
+                emit(self, i, IrType::I64, 4)
+            }
+            (s, Type::U8) if is_float(s) => {
+                let u = emit(self, val, IrType::U64, 3);
+                emit(self, u, IrType::U64, 5)
+            }
+            (s, Type::I32) if is_any_int(s) => emit(self, val, IrType::I64, 4),
+            (s, Type::U8) if is_any_int(s) => emit(self, val, IrType::U64, 5),
+            (s, Type::I64 | Type::U64) if is_any_int(s) => {
+                self.func.push_inst(self.cur_bb, Some(dst_ir), InstOp::Copy(val)).1.unwrap()
+            }
+            (s, Type::Bool) if is_any_int(s) => emit(self, val, IrType::Bool, 7),
+            (s, Type::Bool) if is_float(s) => emit(self, val, IrType::Bool, 8),
+            _ => return Ok(None),
+        };
+        Ok(Some(res))
+    }
+
     fn lower_struct_expr(&mut self, expr_id: AstId) -> Result<Option<Vec<ValId>>, String> {
         match *self.module.arena.get(expr_id) {
             AstNode::NilLit => {
@@ -2172,7 +2238,26 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::Ident(sym) => {
                 let name = self.module.interner.resolve(sym);
-                Ok(self.env.get(name).and_then(EnvVal::as_scalar))
+                if let Some(v) = self.env.get(name).and_then(EnvVal::as_scalar) {
+                    return Ok(Some(v));
+                }
+                if let Some(cinfo) =
+                    self.checked.module_consts.get(&(self.mod_id, name.to_string()))
+                {
+                    return self.lower_expr(cinfo.init);
+                }
+                Ok(None)
+            }
+            AstNode::Cast {
+                expr,
+                ..
+            } => {
+                let Some(val) = self.lower_expr(expr)? else {
+                    return Ok(None);
+                };
+                let src_ty = self.expr_type(expr);
+                let dst_ty = self.expr_type(expr_id);
+                self.lower_scalar_cast(val, &src_ty, &dst_ty)
             }
             AstNode::FieldAccess {
                 object,
@@ -2180,6 +2265,19 @@ impl<'a> Lowerer<'a> {
             } => {
                 let fname = self.module.interner.resolve(field);
                 let obj_ty = self.expr_type(object);
+                if let Type::Module(target_mod) = obj_ty
+                    && let Some(cinfo) =
+                        self.checked.module_consts.get(&(target_mod, fname.to_string()))
+                {
+                    let saved_mod = self.mod_id;
+                    let saved_module = self.module;
+                    self.mod_id = target_mod;
+                    self.module = self.graph.get(target_mod);
+                    let res = self.lower_expr(cinfo.init);
+                    self.mod_id = saved_mod;
+                    self.module = saved_module;
+                    return res;
+                }
                 if fname == "len" && matches!(obj_ty, Type::DynArray(_) | Type::Map(_, _)) {
                     let Some(arr) = self.lower_expr(object)? else {
                         return Ok(None);
@@ -3785,7 +3883,7 @@ fn host_import_name(graph: &ModuleGraph, checked: &CheckedProgram, fid: FnId) ->
             (
                 "std.math",
                 "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "pow" | "min" | "max",
-            )
+            ) | ("std.fs", "read_text" | "write_text" | "exists")
         )
     {
         return Some(format!("{}.{}", m.name, f.name));

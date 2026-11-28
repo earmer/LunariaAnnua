@@ -7,6 +7,8 @@ use std::{
 
 use lunaria_vm::HostRegistry;
 
+use crate::gfx::VfsBackend;
+
 /// Registers `std.math.*` and `std.io.*` (writing to stdout) into `reg`.
 pub fn register_stdlib(reg: &mut HostRegistry) {
     register_math(reg);
@@ -17,6 +19,23 @@ pub fn register_stdlib(reg: &mut HostRegistry) {
 pub fn register_stdlib_with_writer(reg: &mut HostRegistry, writer: Arc<Mutex<dyn Write + Send>>) {
     register_math(reg);
     register_io(reg, Some(writer));
+}
+
+/// Registers `std.fs.*` host functions backed by the injected [`VfsBackend`].
+pub fn register_fs(reg: &mut HostRegistry, vfs: Arc<dyn VfsBackend>) {
+    let vfs_write = vfs.clone();
+    reg.register("std.fs.write_text", move |call| {
+        let path = call.arg_str(0)?;
+        let data = call.arg_str(2)?;
+        let ok = vfs_write.write(&path, data.as_bytes()).is_ok();
+        call.ret_i64(i64::from(ok))
+    });
+
+    let vfs_exists = vfs;
+    reg.register("std.fs.exists", move |call| {
+        let path = call.arg_str(0)?;
+        call.ret_i64(i64::from(vfs_exists.exists(&path)))
+    });
 }
 
 fn register_math(reg: &mut HostRegistry) {

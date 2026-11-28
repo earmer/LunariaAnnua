@@ -136,7 +136,8 @@ enum LunariaOpcode {
     OP_MAP_NEW              = 0x59,
     OP_MAP_INSERT           = 0x5A,
     OP_MAP_GET              = 0x5B,
-    OP_COUNT                = 0x5C
+    OP_CAST                 = 0x5C,
+    OP_COUNT                = 0x5D
 };
 
 typedef struct VmContext VmContext;

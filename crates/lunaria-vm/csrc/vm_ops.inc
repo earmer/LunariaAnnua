@@ -1113,6 +1113,72 @@ OP_BEGIN(OP_MAP_GET, op_map_get)
     DISPATCH_NEXT();
 OP_END()
 
+OP_BEGIN(OP_CAST, op_cast)
+    uint32_t insn = *pc;
+    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), kind = LUNARIA_INSN_C(insn);
+    REG_CHECK(a >= regs_left || b >= regs_left);
+    uint64_t raw = base[b];
+    uint64_t out = raw;
+    switch (kind) {
+        case 0u: { /* I64 -> F64 */
+            out = f64_to_bits((double)(int64_t)raw);
+            break;
+        }
+        case 1u: { /* U64 -> F64 */
+            out = f64_to_bits((double)raw);
+            break;
+        }
+        case 2u: { /* F64 -> I64 (saturating, no C UB) */
+            double d = bits_to_f64(raw);
+            if (d != d) {
+                out = 0u;
+            } else if (d >= 9223372036854775808.0) {
+                out = (uint64_t)INT64_MAX;
+            } else if (d <= -9223372036854775808.0) {
+                out = (uint64_t)INT64_MIN;
+            } else {
+                out = (uint64_t)(int64_t)d;
+            }
+            break;
+        }
+        case 3u: { /* F64 -> U64 (saturating, no C UB) */
+            double d = bits_to_f64(raw);
+            if (d != d || d <= 0.0) {
+                out = 0u;
+            } else if (d >= 18446744073709551616.0) {
+                out = UINT64_MAX;
+            } else {
+                out = (uint64_t)d;
+            }
+            break;
+        }
+        case 4u: { /* TruncI32 (sign-extend 32 -> 64) */
+            out = (uint64_t)(int64_t)(int32_t)(uint32_t)raw;
+            break;
+        }
+        case 5u: { /* TruncU8 */
+            out = raw & 0xFFu;
+            break;
+        }
+        case 6u: { /* F64 -> F32 (round to float32 precision) */
+            out = f64_to_bits((double)(float)bits_to_f64(raw));
+            break;
+        }
+        case 7u: { /* Int -> Bool */
+            out = (raw != 0u) ? 1u : 0u;
+            break;
+        }
+        case 8u: { /* F64 -> Bool */
+            out = (bits_to_f64(raw) != 0.0) ? 1u : 0u;
+            break;
+        }
+        default:
+            TRAP_OOB();
+    }
+    base[a] = out;
+    DISPATCH_NEXT();
+OP_END()
+
 #undef REG_CHECK
 #undef CODE_END_PTR
 #undef UNUSED_FAST_VARS

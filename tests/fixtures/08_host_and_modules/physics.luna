@@ -1,8 +1,8 @@
 import std.math
 
 pub struct Vec2
-    x: f64
-    y: f64
+    pub x: f64
+    pub y: f64
 end
 
 pub fn distance(a: Vec2, b: Vec2) -> f64

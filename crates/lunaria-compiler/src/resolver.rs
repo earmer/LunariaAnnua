@@ -258,8 +258,8 @@ fn builtin_module_source(name: &str) -> Option<&'static str> {
         "std.math" => Some(
             r#"
 pub struct Vec2
-    x: f32
-    y: f32
+    pub x: f32
+    pub y: f32
 end
 
 pub fn sqrt(x: f64) -> f64
@@ -294,69 +294,18 @@ pub fn max(x: f64, y: f64) -> f64
 end
 "#,
         ),
-        "std.ui" => Some(
-            r#"
-pub struct SlotNode
-    id: i64
-end
-
-pub enum PortalMode
-    CloudPopup
-    Modal
-    Overlay
-end
-
-pub enum ImageFit
-    Cover
-    Contain
-    Fill
-end
-
-pub fn Portal(mode: PortalMode) -> SlotNode
-    return SlotNode{ id = 1 }
-end
-
-pub fn Column(gap: i64) -> SlotNode
-    return SlotNode{ id = 2 }
-end
-
-pub fn Row(gap: i64) -> SlotNode
-    return SlotNode{ id = 3 }
-end
-
-pub fn Text(text: str) -> SlotNode
-    return SlotNode{ id = 4 }
-end
-
-pub fn Badge(label: str) -> SlotNode
-    return SlotNode{ id = 5 }
-end
-
-pub fn ProgressBar(value: f32) -> SlotNode
-    return SlotNode{ id = 6 }
-end
-
-pub fn Image(texture: RID, fit: ImageFit) -> SlotNode
-    return SlotNode{ id = 7 }
-end
-
-pub fn Spacer() -> SlotNode
-    return SlotNode{ id = 8 }
-end
-
-pub fn FallbackError(message: str) -> SlotNode
-    return SlotNode{ id = 9 }
-end
-"#,
-        ),
         "std.fs" => Some(
             r#"
-pub fn read_file(path: str) -> str
+pub fn read_text(path: str) -> str
     return ""
 end
 
-pub fn write_file(path: str, data: str) -> bool
-    return true
+pub fn write_text(path: str, data: str) -> bool
+    return false
+end
+
+pub fn exists(path: str) -> bool
+    return false
 end
 "#,
         ),

@@ -44,4 +44,5 @@ pub mod math;
 pub mod runtime;
 pub mod ui;
 
-pub use host::{register_stdlib, register_stdlib_with_writer};
+pub use gfx::{LocalFsVfs, MemoryVfs, VfsBackend, VfsError};
+pub use host::{register_fs, register_stdlib, register_stdlib_with_writer};

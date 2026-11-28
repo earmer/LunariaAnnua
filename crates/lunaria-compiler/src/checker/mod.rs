@@ -99,6 +99,18 @@ impl FnInfo {
     }
 }
 
+/// Top-level `const` declaration metadata.
+#[derive(Clone, Debug)]
+pub struct ConstInfo {
+    pub module: ModuleId,
+    pub ast_id: AstId,
+    pub init: AstId,
+    pub name: String,
+    pub is_pub: bool,
+    pub ty: Type,
+    pub span: Span,
+}
+
 /// Type-checked program metadata produced by [`check_program`].
 #[derive(Debug, Default)]
 pub struct CheckedProgram {
@@ -114,6 +126,8 @@ pub struct CheckedProgram {
     pub module_types: HashMap<(ModuleId, String), Type>,
     /// Per-module top-level function symbols: `(ModuleId, name) -> FnId`.
     pub module_fns: HashMap<(ModuleId, String), FnId>,
+    /// Per-module top-level `const` declarations: `(ModuleId, name) -> ConstInfo`.
+    pub module_consts: HashMap<(ModuleId, String), ConstInfo>,
     /// Receiver methods: `(Type, method_name) -> FnId`.
     pub methods: HashMap<(Type, String), FnId>,
 }
@@ -211,6 +225,63 @@ impl<'a> TypeChecker<'a> {
     ) {
         if !is_pub && target_mod != mod_id {
             self.err(mod_id, "E3004", format!("function `{name}` is private"), span);
+        }
+    }
+
+    pub(super) fn check_type_visibility(&mut self, mod_id: ModuleId, ty: &Type, span: Span) {
+        let (target_mod, is_pub, kind, name) = match *ty {
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => {
+                if let Some(info) = self.program.get_struct(id) {
+                    (id.module, info.is_pub, "struct", info.name.clone())
+                } else {
+                    return;
+                }
+            }
+            Type::Enum(id) => {
+                if let Some(info) = self.program.get_enum(id) {
+                    (id.module, info.is_pub, "enum", info.name.clone())
+                } else {
+                    return;
+                }
+            }
+            Type::Interface(id) => {
+                if let Some(info) = self.program.interfaces.iter().find(|i| i.id == id) {
+                    (id.module, info.is_pub, "interface", info.name.clone())
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        if !is_pub && target_mod != mod_id {
+            self.err(mod_id, "E3004", format!("{kind} `{name}` is private"), span);
+        }
+    }
+
+    pub(super) fn check_field_visibility(
+        &mut self,
+        mod_id: ModuleId,
+        struct_ty: &Type,
+        field_name: &str,
+        span: Span,
+    ) {
+        let id = match *struct_ty {
+            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => id,
+            _ => return,
+        };
+        if id.module == mod_id {
+            return;
+        }
+        if let Some(info) = self.program.get_struct(id)
+            && let Some(f) = info.fields.iter().find(|f| f.name == field_name)
+            && !f.is_pub
+        {
+            self.err(
+                mod_id,
+                "E3004",
+                format!("field `{field_name}` of struct `{}` is private", info.name),
+                span,
+            );
         }
     }
 

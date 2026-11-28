@@ -241,8 +241,8 @@ end
 import math_utils
 
 pub struct Point2D
-    x: f32
-    y: f32
+    pub x: f32
+    pub y: f32
 end
 
 pub ref struct Particle
@@ -391,7 +391,7 @@ end
             r#"
 import std.fs
 fn helper() -> str
-    return fs.read_file("secret.txt")
+    return fs.read_text("secret.txt")
 end
 @sandbox
 fn untrusted() -> str
@@ -942,6 +942,93 @@ fn multi_file_imports_transitive_isolation_missing_and_cycles() {
         "expected E2002, got {:?}",
         err.diagnostics.items
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn milestone1_casts_const_and_visibility() {
+    // 1. Numeric casts (i64 <-> f64, i32 sign-ext, u8 mask, f32 rounding, bool)
+    let cast_src = r#"
+pub fn main() -> i64
+    let a: i64 = 42
+    let f: f64 = a as f64
+    let b: i64 = (f + 0.9) as i64
+    let m: u8 = (257 as u8)
+    let s: i32 = (4294967295 as i32)
+    let ok: bool = (5 as bool)
+    let flag: i64 = ok as i64
+    return b + (m as i64) + (s as i64) + flag
+end
+"#;
+    let out = compile_source("cast_test.luna", cast_src).expect("casts compile");
+    let mut vm = Vm::new(&out.module);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    // 42 + 1 + (-1) + 1 = 43
+    assert_eq!(vm.reg(0), Some(43));
+
+    // 2. Top-level pub const + cross-module visibility + unknown alias.MissingType -> E3001
+    let base = std::env::temp_dir().join("lunaria_m1_vis_test");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(
+        base.join("defs.luna"),
+        r#"
+pub const BASE: i64 = 100
+const SECRET: i64 = 7
+pub struct Boxed
+    pub val: i64
+    hidden: i64
+end
+struct PrivateStruct
+    pub x: i64
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("ok_main.luna"),
+        r#"
+import defs
+const LOCAL: i64 = 23
+pub fn main() -> i64
+    return defs.BASE + LOCAL
+end
+"#,
+    )
+    .unwrap();
+    let out = lunaria_compiler::compile_file(&base.join("ok_main.luna")).expect("pub const works");
+    let mut vm = Vm::new(&out.module);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(123));
+
+    // Private const, private struct, and unknown alias.MissingType must fail
+    std::fs::write(
+        base.join("bad_priv_const.luna"),
+        "import defs\npub fn main() -> i64\n    return defs.SECRET\nend\n",
+    )
+    .unwrap();
+    let err = lunaria_compiler::compile_file(&base.join("bad_priv_const.luna"))
+        .expect_err("private const must fail");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3004"));
+
+    std::fs::write(
+        base.join("bad_priv_struct.luna"),
+        "import defs\npub fn main(p: defs.PrivateStruct) -> i64\n    return p.x\nend\n",
+    )
+    .unwrap();
+    let err = lunaria_compiler::compile_file(&base.join("bad_priv_struct.luna"))
+        .expect_err("private struct must fail");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3004"));
+
+    std::fs::write(
+        base.join("bad_missing_type.luna"),
+        "import defs\npub fn main(p: defs.DoesNotExist) -> i64\n    return 0\nend\n",
+    )
+    .unwrap();
+    let err = lunaria_compiler::compile_file(&base.join("bad_missing_type.luna"))
+        .expect_err("unknown alias.MissingType must fail");
+    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3001"));
 
     let _ = std::fs::remove_dir_all(&base);
 }

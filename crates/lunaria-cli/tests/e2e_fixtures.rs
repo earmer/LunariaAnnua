@@ -46,16 +46,16 @@ fn e2e_basics_and_collections_fixtures() {
 
 #[test]
 fn e2e_unsupported_fixture_constructs_are_compile_errors() {
-    for (fixture, message) in [
-        ("02_structs_and_enums.luna", "unsupported match pattern"),
-        ("04_errors_and_optionals.luna", "unsupported call to `err`"),
-        ("05_closures_and_arc.luna", "unsupported expression Closure"),
-        ("06_declarative_ui_and_capabilities.luna", "unsupported expression Catch"),
+    for (fixture, code, message) in [
+        ("02_structs_and_enums.luna", "E4001", "unsupported match pattern"),
+        ("04_errors_and_optionals.luna", "E4001", "unsupported call to `err`"),
+        ("05_closures_and_arc.luna", "E4001", "unsupported expression Closure"),
+        ("06_declarative_ui_and_capabilities.luna", "E2001", "unresolved import `std.ui`"),
     ] {
         let error = lunaria_compiler::compile_file(&fixtures_dir().join(fixture))
             .expect_err("fixture must report unsupported codegen");
         let diagnostics = error.to_json().unwrap();
-        assert!(diagnostics.contains("E4001") && diagnostics.contains(message), "{diagnostics}");
+        assert!(diagnostics.contains(code) && diagnostics.contains(message), "{diagnostics}");
     }
 }
 

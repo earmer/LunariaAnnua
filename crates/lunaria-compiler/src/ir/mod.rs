@@ -135,6 +135,10 @@ pub enum InstOp {
     },
     BitNot(ValId),
     Not(ValId),
+    Cast {
+        val: ValId,
+        kind: u8,
+    },
     Cmp {
         op: CmpOp,
         lhs: ValId,
@@ -554,6 +558,10 @@ macro_rules! visit_inst_uses {
             }
             | InstOp::BitNot(v)
             | InstOp::Not(v)
+            | InstOp::Cast {
+                val: v,
+                ..
+            }
             | InstOp::FieldGet {
                 base: v,
                 ..

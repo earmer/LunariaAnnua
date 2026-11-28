@@ -204,6 +204,12 @@ pub fn emit_function(
                     ctx.emit(Instruction::ad_signed(Opcode::LoadImm, tmp, 0));
                     ctx.emit(Instruction::abc(Opcode::CmpEq, dst, reg(*v), tmp));
                 }
+                InstOp::Cast {
+                    val,
+                    kind,
+                } => {
+                    ctx.emit(Instruction::abc(Opcode::Cast, dst, reg(*val), *kind));
+                }
                 InstOp::Cmp {
                     op,
                     lhs,

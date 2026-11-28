@@ -45,6 +45,12 @@ impl<'a> TypeChecker<'a> {
                             .map(|&fid| self.fn_signature_type(fid))
                     })
                     .or_else(|| self.program.module_types.get(&(mod_id, name.clone())).cloned())
+                    .or_else(|| {
+                        self.program
+                            .module_consts
+                            .get(&(mod_id, name.clone()))
+                            .map(|c| c.ty.clone())
+                    })
                 {
                     ty
                 } else {
@@ -114,6 +120,7 @@ impl<'a> TypeChecker<'a> {
                 fields,
             } => {
                 let sty = ty.map_or(Type::Unknown, |tid| self.check_expr(tid, None));
+                self.check_type_visibility(mod_id, &sty, span);
                 if matches!(sty, Type::RefStruct(_)) {
                     self.mark_current_alloc();
                 }
@@ -123,8 +130,10 @@ impl<'a> TypeChecker<'a> {
                         value,
                     } = *m.arena.get(fid)
                     {
-                        let f_expected =
-                            self.lookup_struct_field_type(&sty, m.interner.resolve(fname));
+                        let fname_str = self.sym(mod_id, fname);
+                        let fspan = self.module(mod_id).arena.span(fid);
+                        self.check_field_visibility(mod_id, &sty, &fname_str, fspan);
+                        let f_expected = self.lookup_struct_field_type(&sty, &fname_str);
                         let _ = self.check_expr(value, f_expected.as_ref());
                     }
                 }
@@ -195,7 +204,23 @@ impl<'a> TypeChecker<'a> {
                             .get(&(target_mod, field_name.clone()))
                             .cloned()
                         {
+                            self.check_type_visibility(mod_id, &ty, span);
                             ty
+                        } else if let Some(cinfo) = self
+                            .program
+                            .module_consts
+                            .get(&(target_mod, field_name.clone()))
+                            .cloned()
+                        {
+                            if !cinfo.is_pub && target_mod != mod_id {
+                                self.err(
+                                    mod_id,
+                                    "E3004",
+                                    format!("const `{field_name}` is private"),
+                                    span,
+                                );
+                            }
+                            cinfo.ty
                         } else {
                             self.err(
                                 mod_id,
@@ -245,6 +270,7 @@ impl<'a> TypeChecker<'a> {
                     Type::Unknown => Type::Unknown,
                     other => {
                         if let Some(ft) = self.lookup_struct_field_type(&other, &field_name) {
+                            self.check_field_visibility(mod_id, &other, &field_name, span);
                             ft
                         } else if let Some(&fid) =
                             self.program.methods.get(&(other.clone(), field_name.clone()))

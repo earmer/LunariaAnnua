@@ -4,8 +4,8 @@
 import math_utils
 
 pub struct Point2D
-    x: f32
-    y: f32
+    pub x: f32
+    pub y: f32
 end
 
 pub ref struct Particle
