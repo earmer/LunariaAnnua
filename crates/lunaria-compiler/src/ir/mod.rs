@@ -16,12 +16,48 @@ pub mod module;
 pub mod opt;
 pub mod regalloc;
 
-pub use module::generate_module;
+pub use module::{generate_module, generate_module_spanned};
 
-use lunaria_syntax::BinOp;
+use lunaria_syntax::{BinOp, Span};
 
 use crate::checker::FnId;
-use crate::types::TypeDefId;
+use crate::types::{ModuleId, TypeDefId};
+
+/// Error produced during SSA IR lowering, register allocation, or bytecode emission,
+/// carrying the offending module and source span when available.
+#[derive(Clone, Debug)]
+pub struct LowerError {
+    pub module: Option<ModuleId>,
+    pub span: Option<Span>,
+    pub message: String,
+}
+
+impl LowerError {
+    /// Creates an error anchored to a specific module and source span.
+    pub fn at(module: ModuleId, span: Span, message: impl Into<String>) -> Self {
+        Self {
+            module: Some(module),
+            span: Some(span),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for LowerError {
+    fn from(message: String) -> Self {
+        Self {
+            module: None,
+            span: None,
+            message,
+        }
+    }
+}
+
+impl From<&str> for LowerError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
 
 /// SSA value identifier (index into `IrFunc::val_types` / `val_defs`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]

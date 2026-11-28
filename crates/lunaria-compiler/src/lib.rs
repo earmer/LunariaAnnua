@@ -16,6 +16,7 @@ use lunaria_vm::Module;
 pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo, check_program};
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
 pub use ir::generate_module;
+pub use lunaria_syntax::Severity;
 pub use regalloc::{RegAllocator, RegScope};
 pub use resolver::{LoadedModule, ModuleGraph, ModuleResolver};
 pub use types::{ModuleId, StructKind, Type, TypeDefId};
@@ -85,14 +86,10 @@ fn compile_graph(
         });
     }
 
-    let module = generate_module(&graph, &checked).map_err(|msg| {
-        diags.error(
-            &graph.get(graph.entry).path,
-            b"",
-            "E4001",
-            msg,
-            lunaria_syntax::Span::new(0, 0),
-        );
+    let module = ir::generate_module_spanned(&graph, &checked).map_err(|err| {
+        let m = graph.get(err.module.unwrap_or(graph.entry));
+        let span = err.span.unwrap_or_else(|| lunaria_syntax::Span::new(0, 0));
+        diags.error(&m.path, m.source.as_bytes(), "E4001", err.message, span);
         CompileError {
             diagnostics: diags.clone(),
         }

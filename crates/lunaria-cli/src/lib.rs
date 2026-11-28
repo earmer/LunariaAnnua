@@ -1,11 +1,12 @@
 //! `lunaria-cli` — library and `lunac` binary for compiling (`.luna` -> `.lbc`)
 //! and executing Lunaria Annua programs on `lunaria-vm`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lunaria_compiler::{CompileError, CompileOutput, compile_file, compile_source};
+use lunaria_compiler::{CompileError, CompileOutput, Severity, compile_file, compile_source};
 use lunaria_stdlib::runtime::{
     Capabilities, CompileDiagnostic as StdCompileDiagnostic, CompileError as StdCompileError,
     HotReloadRuntime, ModuleCompiler,
@@ -125,10 +126,57 @@ impl CliError {
     }
 }
 
+/// Formats compiler diagnostics in human-readable form with source snippets and carets.
+pub fn format_compile_error(err: &CompileError) -> String {
+    let mut source_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut out = Vec::with_capacity(err.diagnostics.items.len());
+    for d in &err.diagnostics.items {
+        let sev = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let src_opt = source_cache.entry(d.file.clone()).or_insert_with(|| {
+            if d.file.starts_with('<') {
+                None
+            } else {
+                fs::read_to_string(&d.file).ok()
+            }
+        });
+        let source_line = src_opt.as_deref().and_then(|src| {
+            (d.line >= 1).then(|| src.lines().nth((d.line - 1) as usize)).flatten()
+        });
+        if let Some(line_text) = source_line {
+            let line_num = d.line.to_string();
+            let pad = " ".repeat(line_num.len());
+            let line_chars = line_text.chars().count();
+            let col_0 = (d.column.saturating_sub(1) as usize).min(line_chars);
+            let span_bytes = d.span.end.saturating_sub(d.span.start) as usize;
+            let max_width = line_chars.saturating_sub(col_0).max(1);
+            let width = span_bytes.clamp(1, max_width);
+            let caret_pad = " ".repeat(col_0);
+            let mut underline = String::with_capacity(width);
+            underline.push('^');
+            for _ in 1..width {
+                underline.push('~');
+            }
+            out.push(format!(
+                "{sev}[{}]: {}\n{pad}--> {}:{}:{}\n{pad} |\n{line_num} | {line_text}\n{pad} | {caret_pad}{underline}",
+                d.code, d.message, d.file, d.line, d.column
+            ));
+        } else {
+            out.push(format!(
+                "{sev}[{}]: {}\n --> {}:{}:{}",
+                d.code, d.message, d.file, d.line, d.column
+            ));
+        }
+    }
+    out.join("\n")
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Compile(_) => write!(f, "{}", self.to_json()),
+            Self::Compile(e) => write!(f, "{}", format_compile_error(e)),
             Self::Io(m) => write!(f, "I/O error: {m}"),
             Self::Decode(m) => write!(f, "bytecode decode error: {m}"),
             Self::EntryNotFound(n) => write!(f, "entry function `{n}` not found"),
@@ -340,7 +388,7 @@ fn finish<T: Serialize>(
             (0, format!("{s}\n"), String::new())
         }
         Err(e) => {
-            let s = if json || matches!(e, CliError::Compile(_)) {
+            let s = if json {
                 e.to_json()
             } else {
                 e.to_string()

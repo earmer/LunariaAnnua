@@ -320,3 +320,119 @@ end
         err.diagnostics.items
     );
 }
+
+#[test]
+fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
+    let dir = std::env::temp_dir().join("lunaria_cli_diag_spans_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Multi-file lowering error (E4001) in an imported module — must report imported file + exact line/col.
+    let helper_e4001 = dir.join("helper_lower.luna");
+    let entry_e4001 = dir.join("entry_lower.luna");
+    fs::write(
+        &helper_e4001,
+        "pub fn bad_lower() -> i64\n    let x: i64 = 1\n    let y = weak(x)\n    return 0\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        &entry_e4001,
+        "import helper_lower\npub fn main() -> i64\n    return helper_lower.bad_lower()\nend\n",
+    )
+    .unwrap();
+    let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
+        input: entry_e4001.clone(),
+        output: None,
+        json: false,
+    }));
+    assert_eq!(code, 1);
+    assert!(err_human.contains("error[E4001]:"), "human={err_human}");
+    assert!(err_human.contains("helper_lower.luna:3:"), "human={err_human}");
+    assert!(err_human.contains("3 |     let y = weak(x)"), "human={err_human}");
+    assert!(err_human.contains('^'), "human={err_human}");
+
+    let (code_j, _out_j, err_json_str) = execute(CliCommand::Build(BuildOptions {
+        input: entry_e4001.clone(),
+        output: None,
+        json: true,
+    }));
+    assert_eq!(code_j, 1);
+    let err_json: serde_json::Value = serde_json::from_str(&err_json_str).expect("valid json");
+    let item = &err_json["items"][0];
+    assert_eq!(item["code"], "E4001");
+    assert!(item["file"].as_str().unwrap().ends_with("helper_lower.luna"));
+    assert_eq!(item["line"], 3);
+
+    // 2. Multi-file checker error (E3001) in an imported module.
+    let helper_chk = dir.join("helper_chk.luna");
+    let entry_chk = dir.join("entry_chk.luna");
+    fs::write(
+        &helper_chk,
+        "pub fn broken() -> i64\n    let a: NoSuchType = 1\n    return 0\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        &entry_chk,
+        "import helper_chk\npub fn main() -> i64\n    return helper_chk.broken()\nend\n",
+    )
+    .unwrap();
+    let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
+        input: entry_chk.clone(),
+        output: None,
+        json: false,
+    }));
+    assert_eq!(code, 1);
+    assert!(err_human.contains("error[E3001]:"), "human={err_human}");
+    assert!(err_human.contains("helper_chk.luna:2:"), "human={err_human}");
+    assert!(err_human.contains("2 |     let a: NoSuchType = 1"), "human={err_human}");
+
+    // 3. Multi-file parser error in an imported module.
+    let helper_parse = dir.join("helper_parse.luna");
+    let entry_parse = dir.join("entry_parse.luna");
+    fs::write(&helper_parse, "pub fn ok() -> i64\n    let x = (\n    return 0\nend\n").unwrap();
+    fs::write(
+        &entry_parse,
+        "import helper_parse\npub fn main() -> i64\n    return helper_parse.ok()\nend\n",
+    )
+    .unwrap();
+    let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
+        input: entry_parse.clone(),
+        output: None,
+        json: false,
+    }));
+    assert_eq!(code, 1);
+    assert!(err_human.contains("helper_parse.luna:"), "human={err_human}");
+    assert!(err_human.contains("--> "), "human={err_human}");
+
+    // 4. Multi-file lexer error (unterminated string) in an imported module.
+    let helper_lex = dir.join("helper_lex.luna");
+    let entry_lex = dir.join("entry_lex.luna");
+    fs::write(
+        &helper_lex,
+        "pub fn bad_lex() -> i64\n    let s = \"unterminated\n    return 0\nend\n",
+    )
+    .unwrap();
+    fs::write(
+        &entry_lex,
+        "import helper_lex\npub fn main() -> i64\n    return helper_lex.bad_lex()\nend\n",
+    )
+    .unwrap();
+    let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
+        input: entry_lex.clone(),
+        output: None,
+        json: false,
+    }));
+    assert_eq!(code, 1);
+    assert!(err_human.contains("helper_lex.luna:2:"), "human={err_human}");
+    assert!(err_human.contains("2 |     let s = \"unterminated"), "human={err_human}");
+
+    // 5. Missing-source (<memory>) graceful fallback in format_compile_error.
+    let mem_err =
+        lunaria_compiler::compile_source("mem", "pub fn main() -> NoType\n    return 0\nend\n")
+            .expect_err("expected compile error");
+    let rendered = lunaria_cli::format_compile_error(&mem_err);
+    assert!(rendered.contains("error[E3001]:"), "rendered={rendered}");
+    assert!(rendered.contains("--> <memory>:1:"), "rendered={rendered}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

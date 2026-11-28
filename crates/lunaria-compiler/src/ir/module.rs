@@ -5,11 +5,20 @@ use std::collections::HashMap;
 use lunaria_vm::{FunctionMeta, Instruction, Module, Opcode};
 
 use crate::checker::{CheckedProgram, FnId};
-use crate::ir::{emit, lower, opt, regalloc};
+use crate::ir::{LowerError, emit, lower, opt, regalloc};
 use crate::resolver::ModuleGraph;
 
 /// Compiles a checked multi-file program into a `lunaria_vm::Module` ready for execution or `.lbc` encoding.
 pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<Module, String> {
+    generate_module_spanned(graph, checked).map_err(|e| e.message)
+}
+
+/// Compiles a checked multi-file program into a `lunaria_vm::Module`, preserving
+/// the offending module and source span on lowering/codegen errors.
+pub fn generate_module_spanned(
+    graph: &ModuleGraph,
+    checked: &CheckedProgram,
+) -> Result<Module, LowerError> {
     let mut code = Vec::new();
     let mut constants = Vec::new();
     let mut const_map = HashMap::new();
@@ -56,12 +65,18 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
     // Compile each function body through the unified SSA IR pipeline.
     for i in 0..checked.functions.len() {
         let fn_id = FnId(i);
+        let finfo = &checked.functions[i];
         let entry_pc = code.len() as u32;
         let Some(mut ir_func) = lower::lower_function(graph, checked, fn_id)? else {
-            return Err(format!("unsupported construct in `{}`", checked.functions[i].name));
+            return Err(LowerError::at(
+                finfo.module,
+                finfo.span,
+                format!("unsupported construct in `{}`", finfo.name),
+            ));
         };
         opt::optimize(&mut ir_func);
-        let ra = regalloc::allocate_regs(&ir_func)?;
+        let ra = regalloc::allocate_regs(&ir_func)
+            .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
         let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots().max(1)).sum();
         let mut emit_ctx = emit::EmitContext {
             code: &mut code,
@@ -71,7 +86,8 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
             host_imports: &mut host_imports,
             host_import_map: &mut host_import_map,
         };
-        let max_stack = emit::emit_function(&mut emit_ctx, &ir_func, &ra)?;
+        let max_stack = emit::emit_function(&mut emit_ctx, &ir_func, &ra)
+            .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
         let vm_idx = fn_vm_index[&fn_id];
         functions[vm_idx] = FunctionMeta {
             entry_pc,

@@ -11,24 +11,28 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, UnaryOp};
+use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, UnaryOp};
 
-use super::{BlockId, CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, Terminator, ValId};
+use super::{BlockId, CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, LowerError, Terminator, ValId};
 use crate::checker::{CheckedProgram, FnId};
 use crate::resolver::{LoadedModule, ModuleGraph};
 use crate::types::{ModuleId, Type};
 
 /// Lowers `fn_id` to `IrFunc`, or returns `Ok(None)` if it uses a construct
-/// handled by the fallback codegen.
+/// not supported by the SSA IR lowerer.
 pub fn lower_function(
     graph: &ModuleGraph,
     checked: &CheckedProgram,
     fn_id: FnId,
-) -> Result<Option<IrFunc>, String> {
+) -> Result<Option<IrFunc>, LowerError> {
     for s in &checked.structs {
         let total = struct_total_slots(checked, s.id, 0);
         if total > 255 {
-            return Err(format!("struct `{}` exceeds the 255-slot limit ({total} slots)", s.name));
+            return Err(LowerError::at(
+                s.id.module,
+                s.span,
+                format!("struct `{}` exceeds the 255-slot limit ({total} slots)", s.name),
+            ));
         }
     }
     let f = &checked.functions[fn_id.0];
@@ -74,6 +78,7 @@ pub fn lower_function(
         checked,
         module,
         mod_id: f.module,
+        current_span: f.span,
         func,
         cur_bb: entry,
         env,
@@ -81,8 +86,15 @@ pub fn lower_function(
         loops: Vec::new(),
     };
 
-    if !lowerer.lower_stmt(body)? {
-        return Ok(None);
+    let lowered = lowerer
+        .lower_stmt(body)
+        .map_err(|msg| LowerError::at(lowerer.mod_id, lowerer.current_span, msg))?;
+    if !lowered {
+        return Err(LowerError::at(
+            lowerer.mod_id,
+            lowerer.current_span,
+            format!("unsupported construct in `{}`", f.name),
+        ));
     }
 
     if !lowerer.terminated {
@@ -248,6 +260,7 @@ struct Lowerer<'a> {
     checked: &'a CheckedProgram,
     module: &'a LoadedModule,
     mod_id: ModuleId,
+    current_span: Span,
     func: IrFunc,
     cur_bb: BlockId,
     env: HashMap<String, EnvVal>,
@@ -558,6 +571,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_struct_expr(&mut self, expr_id: AstId) -> Result<Option<Vec<ValId>>, String> {
+        self.current_span = self.module.arena.span(expr_id);
         match *self.module.arena.get(expr_id) {
             AstNode::NilLit => {
                 let ty = self.expr_type(expr_id);
@@ -1321,6 +1335,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt(&mut self, stmt_id: AstId) -> Result<bool, String> {
+        self.current_span = self.module.arena.span(stmt_id);
         if self.terminated {
             return Ok(true);
         }
@@ -2479,6 +2494,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, expr_id: AstId) -> Result<Option<ValId>, String> {
+        self.current_span = self.module.arena.span(expr_id);
         match *self.module.arena.get(expr_id) {
             AstNode::IntLit(v) => Ok(Some(self.emit_const_i64(v))),
             AstNode::FloatLit(v) => Ok(self
