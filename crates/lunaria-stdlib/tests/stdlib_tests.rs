@@ -1,7 +1,4 @@
-use bytemuck::{Pod, Zeroable};
-use lunaria_ffi::{FieldSpec, PackingRule, StructLayoutSchema, UniformPacking};
-use lunaria_handles::FrameArena;
-use lunaria_stdlib::{bytes::*, data::*, gfx::*, math::*, runtime::*, ui::*};
+use lunaria_stdlib::{math::*, runtime::*, vfs::*};
 use lunaria_vm::VmStatus;
 
 macro_rules! check_eq {
@@ -39,181 +36,27 @@ fn math_vectors_rect_mat4_and_spring() {
     assert!(spring.is_settled() && spring.position == Vec2::new(100.0, -50.0));
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-struct PacketHeader {
-    magic: u32,
-    version: u16,
-    flags: u16,
-}
-
 #[test]
-fn bytes_zero_copy_casting_and_validation() {
-    let hdr = PacketHeader {
-        magic: 0x4C55_4E41,
-        version: 1,
-        flags: 7,
-    };
-    let raw = as_bytes(&hdr);
-    let mut padded = [0_u8; 16];
-    padded[1..9].copy_from_slice(raw);
-    let mut buf = [PacketHeader::zeroed()];
-    cast_struct_mut::<PacketHeader>(bytemuck::bytes_of_mut(&mut buf[0])).unwrap().magic = 42;
-    let arr = [hdr, hdr];
-    let slice_bytes = slice_as_bytes(&arr);
-    check_eq!(
-        (raw.len(), cast_struct::<PacketHeader>(raw)) => (8, Ok(&hdr)),
-        cast_struct::<PacketHeader>(&raw[..4]) => Err(BytesError::SizeMismatch { expected: 8, actual: 4 }),
-        cast_struct::<PacketHeader>(&padded[1..9]) => Err(BytesError::AlignmentMismatch { required_align: 4 }),
-        cast_struct_copy::<PacketHeader>(&padded[1..9]) => Ok(hdr),
-        buf[0].magic => 42,
-        cast_slice::<PacketHeader>(slice_bytes) => Ok(arr.as_slice()),
-    );
-    assert!(matches!(
-        cast_slice::<PacketHeader>(&slice_bytes[..5]),
-        Err(BytesError::InvalidSliceLength { .. })
-    ));
-}
+fn vfs_memory_and_local_backend() {
+    let mut mem = MemoryVfs::new();
+    mem.insert("notes/a.txt", b"hello".to_vec());
+    assert!(mem.exists("notes/a.txt"));
+    assert_eq!(mem.read("notes/a.txt").unwrap(), b"hello");
+    assert_eq!(mem.list("notes/"), vec!["notes/a.txt".to_owned()]);
+    assert!(matches!(mem.read("notes/missing.txt"), Err(VfsError::NotFound(_))));
+    assert_eq!(mem.remove("notes/a.txt"), Some(b"hello".to_vec()));
+    assert!(!mem.exists("notes/a.txt"));
 
-#[test]
-fn ui_declarative_builders_lod_and_taffy_layout() {
-    let t = LodThresholds::default();
-    for (z, lvl) in [
-        (0.1, LodLevel::Anchor),
-        (0.5, LodLevel::Capsule),
-        (1.0, LodLevel::Cluster),
-        (2.0, LodLevel::Workbench),
-    ] {
-        assert_eq!(match_lod(z, t), lvl);
-    }
-
-    let tree = Column::build()
-        .size(400.0, 300.0)
-        .padding(10.0)
-        .gap(8.0)
-        .child(
-            Row::build()
-                .size(380.0, 40.0)
-                .gap(10.0)
-                .child(SlotNode::text("Header").size(100.0, 40.0))
-                .child(SlotNode::text("Actions").size(80.0, 40.0)),
-        )
-        .child(BentoGrid::build(3, true).size(380.0, 120.0))
-        .child(GravityCluster::build(1.2, 0.8).size(380.0, 80.0))
-        .child(
-            Portal::build(PortalMode::EdgeDrawer {
-                edge: DrawerEdge::Right,
-            })
-            .size(120.0, 300.0),
-        );
-
-    let layout = tree.compute_layout(400.0, 300.0).expect("taffy layout");
-    check_eq!(
-        layout.len() => 7,
-        layout.root().unwrap().rect => Rect::new(0.0, 0.0, 400.0, 300.0),
-        layout.nodes[1].rect => Rect::new(10.0, 10.0, 380.0, 40.0),
-        layout.nodes[3].rect => Rect::new(110.0, 0.0, 80.0, 40.0),
-    );
-}
-
-#[test]
-fn gfx_command_buffer_vfs_resource_loader_and_shader_cache() {
-    let mut vfs = MemoryVfs::new();
-    vfs.insert("textures/halo.png", b"PNGDATA".to_vec());
-    assert!(vfs.exists("textures/halo.png") && vfs.list("textures/") == ["textures/halo.png"]);
-
-    let mut loader = ResourceLoader::new(vfs);
-    let (rid_ok, rid_missing) =
-        (loader.request("textures/halo.png"), loader.request("textures/missing.png"));
-    check_eq!(
-        loader.state(rid_ok) => Some(&ResourceState::Pending),
-        loader.poll_all() => 2,
-        loader.state(rid_ok) => Some(&ResourceState::Ready(b"PNGDATA".to_vec())),
-    );
-    assert!(matches!(loader.state(rid_missing), Some(ResourceState::Failed(_))));
-    assert!(loader.release(rid_ok) && loader.state(rid_ok).is_none());
-
-    let mut cache = ShaderCache::new();
-    let mut packing = UniformPacking::new(PackingRule::Std140);
-    packing.place("time", 1);
-    packing.place("center", 2);
-    let sksl = "uniform float time; uniform vec2 center; half4 main(float2 p) { return half4(1); }";
-    let s1 = cache.compile_or_get(sksl, packing.clone());
-    assert_eq!((s1, cache.len()), (cache.compile_or_get(sksl, packing), 1));
-    let spec = |n: &str, size, align| FieldSpec {
-        name: n.into(),
-        size,
-        align,
-    };
-    let schema =
-        StructLayoutSchema::build("HaloUniforms", &[spec("time", 4, 4), spec("center", 8, 8)])
-            .unwrap();
-    assert!(cache.validate_uniforms(s1, &schema));
-
-    let mut rcb = RenderCommandBuffer::new();
-    rcb.clear_screen(Vec4::new(0.0, 0.0, 0.0, 1.0));
-    rcb.push_clip(Rect::new(0.0, 0.0, 800.0, 600.0));
-    rcb.draw_rect(Rect::new(10.0, 10.0, 50.0, 50.0), Vec4::ONE, 8.0);
-    rcb.draw_shader_pod(s1, Rect::new(0.0, 0.0, 100.0, 100.0), &Vec2::new(1.0, 2.0));
-    rcb.pop_clip();
-    assert_eq!(rcb.len(), 5);
-
-    let mut flushed = Vec::new();
-    rcb.flush(|cmds| flushed.extend_from_slice(cmds));
-    assert!(flushed.len() == 5 && rcb.is_empty());
-    assert!(matches!(flushed[3], RenderCommand::DrawShader { shader_id, .. } if shader_id == s1));
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-struct NodeRow {
-    id: u64,
-    x: f32,
-    y: f32,
-}
-
-#[test]
-fn data_backend_arena_cold_cluster_and_timeline() {
-    let mut backend = MemoryDataBackend::new();
-    let rows = [
-        NodeRow {
-            id: 1,
-            x: 10.0,
-            y: 20.0,
-        },
-        NodeRow {
-            id: 2,
-            x: 30.0,
-            y: 40.0,
-        },
-    ];
-    backend.insert_slice("nodes", &rows);
-    let arena = FrameArena::with_capacity(4096);
-    let item = |id, age_days, weight| ColdItem {
-        id,
-        age_days,
-        weight,
-    };
-    let items = [item(1, 1.0, 1.0), item(2, 90.0, 2.0), item(3, 180.0, 3.0)];
-    let (pick_a, pick_b) =
-        (roll_cold_cluster(&items, 12345, 30.0, 2), roll_cold_cluster(&items, 12345, 30.0, 2));
-    assert!(pick_a == pick_b && pick_a.len() == 2 && pick_a[0] != pick_a[1]);
-
-    let mut tl = Timeline::new(0_i32);
-    tl.commit(10, "step1", 100);
-    tl.commit(25, "step2", 200);
-    check_eq!(
-        backend.query_into_arena::<NodeRow>("nodes", &arena) => Ok(rows.as_slice()),
-        backend.query_into_arena::<NodeRow>("missing", &arena) => Err(DataError::NotFound("missing".into())),
-        Delta::new(10, 20, "inc", 1).invert().after => 10,
-        (*tl.current(), tl.snapshot_at(0), tl.snapshot_at(1), tl.snapshot_at(2)) => (25, Some(0), Some(10), Some(25)),
-    );
-    assert_eq!(tl.undo(), Some(&10));
-    assert_eq!(tl.undo(), Some(&0));
-    assert_eq!(tl.undo(), None);
-    assert_eq!(tl.redo(), Some(&10));
-    tl.commit(99, "branch", 300);
-    assert!(!tl.can_redo() && *tl.current() == 99);
+    let tmp = std::env::temp_dir().join("lunaria_stdlib_vfs_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let local = LocalFsVfs::new(&tmp);
+    assert!(local.write("../escape.txt", b"no").is_err());
+    assert!(local.write("/abs.txt", b"no").is_err());
+    local.write("sub/ok.txt", b"world").unwrap();
+    assert!(local.exists("sub/ok.txt"));
+    assert_eq!(local.read("sub/ok.txt").unwrap(), b"world");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

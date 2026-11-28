@@ -1,5 +1,4 @@
-//! Batteries-included standard library for Lunaria (`std.math`, `std.bytes`, `std.ui`,
-//! `std.gfx`, `std.data`, `std.runtime`).
+//! Standard library for Lunaria (`std.math`, `std.io`, `std.fs` via `vfs`, and `runtime`).
 //!
 //! See `SPECIFICATION.md` §7.
 
@@ -30,19 +29,10 @@ macro_rules! impl_methods {
     };
 }
 
-macro_rules! impl_accessors {
-    ($($methods:tt)*) => {
-        impl_methods! { $($methods)* }
-    };
-}
-
-pub mod bytes;
-pub mod data;
-pub mod gfx;
 pub mod host;
 pub mod math;
 pub mod runtime;
-pub mod ui;
+pub mod vfs;
 
-pub use gfx::{LocalFsVfs, MemoryVfs, VfsBackend, VfsError};
 pub use host::{register_fs, register_stdlib, register_stdlib_with_writer};
+pub use vfs::{LocalFsVfs, MemoryVfs, VfsBackend, VfsError};

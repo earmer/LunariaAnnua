@@ -426,17 +426,17 @@ pub unsafe extern "C" fn lunaria_rt_str_slice(
     STATUS_OK
 }
 
-/// Allocates a temporary `Vec<u8>` string builder for `f"..."` formatting.
+/// Allocates a temporary `Vec<u8>` string builder tracked on `ctx->arc_heap`.
 ///
 /// # Safety
 /// `ctx` and `out_buf` must be valid pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_fmt_new(_ctx: *mut VmContext, out_buf: *mut u64) -> u32 {
-    let Some(slot) = (unsafe { out_buf.as_mut() }) else {
+pub unsafe extern "C" fn lunaria_rt_fmt_new(ctx: *mut VmContext, out_buf: *mut u64) -> u32 {
+    let (Some(heap), Some(slot)) = (unsafe { arc_heap_mut(ctx) }, unsafe { out_buf.as_mut() })
+    else {
         return STATUS_TRAP_OOB;
     };
-    let buf = Box::into_raw(Box::new(Vec::<u8>::with_capacity(64)));
-    *slot = buf as usize as u64;
+    *slot = heap.alloc_fmt_builder() as usize as u64;
     STATUS_OK
 }
 
@@ -497,12 +497,14 @@ pub unsafe extern "C" fn lunaria_rt_fmt_finish(
     if buf == 0 {
         return STATUS_TRAP_OOB;
     }
-    let bytes = unsafe { Box::from_raw(buf as usize as *mut Vec<u8>) };
-    let Ok(s) = std::str::from_utf8(&bytes) else {
-        return STATUS_TRAP_OOB;
-    };
     let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
         return STATUS_TRAP_OOM;
+    };
+    let Some(bytes) = (unsafe { heap.take_fmt_builder(buf as usize as *mut Vec<u8>) }) else {
+        return STATUS_TRAP_OOB;
+    };
+    let Ok(s) = std::str::from_utf8(&bytes) else {
+        return STATUS_TRAP_OOB;
     };
     let Some(out) = LunaStr::try_from_str(s, heap) else {
         return STATUS_TRAP_OOM;

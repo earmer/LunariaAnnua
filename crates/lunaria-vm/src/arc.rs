@@ -151,6 +151,8 @@ pub struct ArcHeap {
     /// Bitmasks of u64 slot offsets containing child ARC pointers (index 0 = 0 / POD).
     drop_masks: Vec<u64>,
     drop_worklist: Vec<*mut ArcHeader>,
+    /// In-flight `OP_FMT_NEW` string builders, reclaimed on trap or `ArcHeap::drop`.
+    fmt_builders: Vec<*mut Vec<u8>>,
 }
 
 // SAFETY: `ArcHeap` uniquely owns all allocations on its intrusive list.
@@ -171,6 +173,38 @@ impl ArcHeap {
             weak_slots: SlotMap::new(),
             drop_masks: vec![0],
             drop_worklist: Vec::new(),
+            fmt_builders: Vec::new(),
+        }
+    }
+
+    /// Allocates a tracked `f"..."` string builder freed automatically on trap or heap drop.
+    pub fn alloc_fmt_builder(&mut self) -> *mut Vec<u8> {
+        let ptr = Box::into_raw(Box::new(Vec::with_capacity(64)));
+        self.fmt_builders.push(ptr);
+        ptr
+    }
+
+    /// Removes and returns a live `f"..."` string builder created by [`Self::alloc_fmt_builder`].
+    ///
+    /// # Safety
+    /// `ptr` must be a valid pointer returned by `alloc_fmt_builder` on this heap.
+    pub unsafe fn take_fmt_builder(&mut self, ptr: *mut Vec<u8>) -> Option<Box<Vec<u8>>> {
+        let pos = self.fmt_builders.iter().rposition(|&p| p == ptr)?;
+        self.fmt_builders.swap_remove(pos);
+        // SAFETY: `ptr` was created via `Box::into_raw` in `alloc_fmt_builder` and just removed.
+        Some(unsafe { Box::from_raw(ptr) })
+    }
+
+    /// Number of currently in-flight `f"..."` string builders.
+    pub fn live_fmt_builders(&self) -> usize {
+        self.fmt_builders.len()
+    }
+
+    /// Frees all in-flight `f"..."` string builders (called on VM trap and `ArcHeap::drop`).
+    pub fn clear_fmt_builders(&mut self) {
+        for ptr in self.fmt_builders.drain(..) {
+            // SAFETY: every pointer in `fmt_builders` was created via `Box::into_raw`.
+            unsafe { drop(Box::from_raw(ptr)) };
         }
     }
 
@@ -800,6 +834,7 @@ impl Default for ArcHeap {
 
 impl Drop for ArcHeap {
     fn drop(&mut self) {
+        self.clear_fmt_builders();
         let mut cur = self.head;
         while !cur.is_null() {
             // SAFETY: every node on `self.head` was allocated by `self`.

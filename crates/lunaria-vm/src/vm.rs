@@ -378,6 +378,9 @@ impl Vm {
         self.yield_value = ctx.yield_value;
         self.yield_reg = ctx.yield_reg;
         self.status = VmStatus::from_u32(raw_status);
+        if !matches!(self.status, VmStatus::Ok | VmStatus::Yielded) {
+            self.arc_heap.clear_fmt_builders();
+        }
         self.status
     }
 }

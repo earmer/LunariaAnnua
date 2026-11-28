@@ -7,7 +7,7 @@ use std::{
 
 use lunaria_vm::HostRegistry;
 
-use crate::gfx::VfsBackend;
+use crate::vfs::VfsBackend;
 
 /// Registers `std.math.*` and `std.io.*` (writing to stdout) into `reg`.
 pub fn register_stdlib(reg: &mut HostRegistry) {

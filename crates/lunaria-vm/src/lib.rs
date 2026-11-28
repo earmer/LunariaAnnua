@@ -692,4 +692,28 @@ mod tests {
         assert_eq!(vm_f.stack_trace().status, VmStatus::TrapFuel);
         assert_eq!(vm_f.stack_trace().frames[0].line, Some(9));
     }
+
+    #[test]
+    fn fmt_builder_trap_mid_format_frees_in_flight_buffers() {
+        // Start outer + nested inner FmtNew, push values, then trap (div by zero) before FmtFinish.
+        let spec_plain = FmtSpec::default().pack();
+        let vm = run_code(
+            vec![
+                imm(0, 42),
+                imm(1, 0),
+                abc(FmtNew, 2, 0, 0), // outer builder
+                abc(FmtPush, 2, 0, FMT_KIND_I64),
+                Instruction(spec_plain),
+                abc(FmtNew, 3, 0, 0), // nested inner builder
+                abc(FmtPush, 3, 0, FMT_KIND_I64),
+                Instruction(spec_plain),
+                abc(DivI64, 4, 0, 1), // traps TrapOob mid-format!
+                abc(FmtFinish, 5, 3, 0),
+                abc(FmtFinish, 7, 2, 0),
+                halt(),
+            ],
+            VmStatus::TrapOob,
+        );
+        assert_eq!(vm.arc_heap().live_fmt_builders(), 0);
+    }
 }
