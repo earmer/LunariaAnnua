@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use lunaria_syntax::BinOp;
-use lunaria_vm::{Instruction, Opcode};
+use lunaria_vm::{DebugInfo, Instruction, Opcode};
 
 use super::regalloc::RegAllocResult;
 use super::{BlockId, CmpOp, InstOp, IrFunc, Terminator, ValId};
@@ -17,6 +17,7 @@ pub struct EmitContext<'a> {
     pub fn_vm_index: &'a HashMap<FnId, usize>,
     pub host_imports: &'a mut Vec<String>,
     pub host_import_map: &'a mut HashMap<String, u16>,
+    pub debug: Option<&'a mut DebugInfo>,
 }
 
 impl<'a> EmitContext<'a> {
@@ -145,6 +146,14 @@ pub fn emit_function(
 
         for &iid in &block.insts[..emit_len] {
             let inst = &func.insts[iid.0 as usize];
+            if !matches!(inst.op, InstOp::Nop)
+                && let (Some(dbg), Some((file_id, line))) = (
+                    ctx.debug.as_deref_mut(),
+                    func.inst_locs.get(iid.0 as usize).copied().flatten(),
+                )
+            {
+                dbg.push_line(ctx.code.len() as u32, file_id, line);
+            }
             let dst = inst.result.map(reg).unwrap_or(0);
             match &inst.op {
                 InstOp::Nop => {}

@@ -6,10 +6,13 @@ use std::fmt;
 pub const LBC_MAGIC: u32 = 0x4C55_4E41;
 
 /// Current `.lbc` bytecode format version.
-pub const LBC_VERSION: u16 = 1;
+pub const LBC_VERSION: u16 = 2;
 
 /// `.lbc` header flag indicating a trailing `host_imports` section before the CRC32.
 pub const LBC_FLAG_HAS_HOST_IMPORTS: u16 = 1 << 0;
+
+/// `.lbc` header flag indicating a trailing `debug` section before the CRC32.
+pub const LBC_FLAG_HAS_DEBUG_INFO: u16 = 1 << 1;
 
 /// Minimum signed 24-bit jump offset (`-2^23`).
 pub const I24_MIN: i32 = -(1 << 23);
@@ -282,6 +285,63 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 impl std::error::Error for DecodeError {}
 
+/// A single PC -> `(file_id, line)` transition in [`DebugInfo::line_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEntry {
+    pub pc: u32,
+    pub file_id: u32,
+    pub line: u32,
+}
+
+/// Optional debug metadata embedded in a `.lbc` module (omitted when stripped).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugInfo {
+    pub files: Vec<String>,
+    pub func_names: Vec<String>,
+    pub line_table: Vec<LineEntry>,
+}
+
+impl DebugInfo {
+    /// Records a line transition at `pc`, coalescing consecutive identical locations or same-PC entries.
+    pub fn push_line(&mut self, pc: u32, file_id: u32, line: u32) {
+        if let Some(last) = self.line_table.last_mut() {
+            if last.file_id == file_id && last.line == line {
+                return;
+            }
+            if last.pc == pc {
+                last.file_id = file_id;
+                last.line = line;
+                return;
+            }
+        }
+        self.line_table.push(LineEntry {
+            pc,
+            file_id,
+            line,
+        });
+    }
+
+    /// Looks up `(file_path, 1-based line)` for bytecode `pc` via binary search.
+    pub fn lookup_location(&self, pc: u32) -> Option<(&str, u32)> {
+        if self.line_table.is_empty() {
+            return None;
+        }
+        let idx = match self.line_table.binary_search_by_key(&pc, |e| e.pc) {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let entry = self.line_table[idx];
+        let file = self.files.get(entry.file_id as usize)?.as_str();
+        Some((file, entry.line))
+    }
+
+    /// Returns the debug name for bytecode function index `fn_id`.
+    pub fn func_name(&self, fn_id: usize) -> Option<&str> {
+        self.func_names.get(fn_id).map(String::as_str)
+    }
+}
+
 /// A compiled Lunaria bytecode module (`.lbc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Module {
@@ -289,6 +349,7 @@ pub struct Module {
     pub constants: Vec<u64>,
     pub code: Vec<Instruction>,
     pub host_imports: Vec<String>,
+    pub debug: Option<DebugInfo>,
 }
 
 impl Module {
@@ -298,11 +359,17 @@ impl Module {
             constants,
             code,
             host_imports: Vec::new(),
+            debug: None,
         }
     }
 
     pub fn with_host_imports(mut self, host_imports: Vec<String>) -> Self {
         self.host_imports = host_imports;
+        self
+    }
+
+    pub fn with_debug(mut self, debug: Option<DebugInfo>) -> Self {
+        self.debug = debug;
         self
     }
 
@@ -321,11 +388,13 @@ impl Module {
     /// - Optional `host_imports` (when `LBC_FLAG_HAS_HOST_IMPORTS` is set): `count: u32 LE`, followed by `count` length-prefixed UTF-8 strings (`len: u32 LE`, `bytes`)
     /// - Trailing checksum: IEEE 802.3 CRC32 (`u32` LE) over all preceding bytes
     pub fn encode(&self) -> Vec<u8> {
-        let flags = if self.host_imports.is_empty() {
-            0_u16
-        } else {
-            LBC_FLAG_HAS_HOST_IMPORTS
-        };
+        let mut flags = 0_u16;
+        if !self.host_imports.is_empty() {
+            flags |= LBC_FLAG_HAS_HOST_IMPORTS;
+        }
+        if self.debug.is_some() {
+            flags |= LBC_FLAG_HAS_DEBUG_INFO;
+        }
         let total =
             20 + self.functions.len() * 8 + self.constants.len() * 8 + self.code.len() * 4 + 4;
         let mut out = Vec::with_capacity(total);
@@ -358,6 +427,23 @@ impl Module {
                 let bytes = name.as_bytes();
                 out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 out.extend_from_slice(bytes);
+            }
+        }
+
+        if let Some(dbg) = &self.debug {
+            encode_str_vec(&mut out, &dbg.files);
+            encode_str_vec(&mut out, &dbg.func_names);
+            encode_uleb32(&mut out, dbg.line_table.len() as u32);
+            let mut prev_pc = 0_u32;
+            let mut prev_line = 0_i64;
+            for entry in &dbg.line_table {
+                encode_uleb32(&mut out, entry.pc.saturating_sub(prev_pc));
+                encode_uleb32(&mut out, entry.file_id);
+                let delta = i64::from(entry.line) - prev_line;
+                let zz = ((delta << 1) ^ (delta >> 63)) as u32;
+                encode_uleb32(&mut out, zz);
+                prev_pc = entry.pc;
+                prev_line = i64::from(entry.line);
             }
         }
 
@@ -440,6 +526,37 @@ impl Module {
             }
         }
 
+        let debug = if (flags & LBC_FLAG_HAS_DEBUG_INFO) != 0 {
+            let files = r.str_vec()?;
+            let func_names = r.str_vec()?;
+            let line_count = r.uleb32()? as usize;
+            let mut line_table = Vec::with_capacity(line_count);
+            let mut pc = 0_u32;
+            let mut line = 0_i64;
+            for _ in 0..line_count {
+                pc = pc.checked_add(r.uleb32()?).ok_or(DecodeError::UnexpectedEof)?;
+                let file_id = r.uleb32()?;
+                let zz = r.uleb32()?;
+                let delta = ((zz >> 1) as i32) ^ -((zz & 1) as i32);
+                line += i64::from(delta);
+                if line < 0 {
+                    return Err(DecodeError::UnexpectedEof);
+                }
+                line_table.push(LineEntry {
+                    pc,
+                    file_id,
+                    line: line as u32,
+                });
+            }
+            Some(DebugInfo {
+                files,
+                func_names,
+                line_table,
+            })
+        } else {
+            None
+        };
+
         if !r.0.is_empty() {
             return Err(DecodeError::TrailingBytes);
         }
@@ -449,7 +566,31 @@ impl Module {
             constants,
             code,
             host_imports,
+            debug,
         })
+    }
+}
+
+fn encode_str_vec(out: &mut Vec<u8>, items: &[String]) {
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for s in items {
+        let bytes = s.as_bytes();
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+}
+
+fn encode_uleb32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
     }
 }
 
@@ -464,5 +605,34 @@ impl<'a> Reader<'a> {
 
     fn u32_le(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take()?))
+    }
+
+    fn uleb32(&mut self) -> Result<u32, DecodeError> {
+        let mut out = 0_u32;
+        let mut shift = 0_u32;
+        loop {
+            let [b] = self.take()?;
+            if shift >= 32 {
+                return Err(DecodeError::UnexpectedEof);
+            }
+            out |= u32::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+    }
+
+    fn str_vec(&mut self) -> Result<Vec<String>, DecodeError> {
+        let count = self.u32_le()? as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = self.u32_le()? as usize;
+            let (head, tail) = self.0.split_at_checked(len).ok_or(DecodeError::UnexpectedEof)?;
+            self.0 = tail;
+            let s = std::str::from_utf8(head).map_err(|_| DecodeError::UnexpectedEof)?;
+            out.push(s.to_owned());
+        }
+        Ok(out)
     }
 }

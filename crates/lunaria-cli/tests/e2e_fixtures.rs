@@ -92,6 +92,7 @@ fn e2e_fixture_07_cross_file_build_and_run() {
     let build = build_file(&BuildOptions {
         input: entry.clone(),
         output: Some(out_lbc.clone()),
+        strip: false,
         json: false,
     })
     .expect("build 07_cross_file");
@@ -200,6 +201,7 @@ fn e2e_fixture_08_multi_file_stdlib_build_and_run() {
     let build = build_file(&BuildOptions {
         input: entry.clone(),
         output: Some(out_lbc.clone()),
+        strip: false,
         json: false,
     })
     .expect("build 08_host_and_modules");
@@ -343,6 +345,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
         input: entry_e4001.clone(),
         output: None,
+        strip: false,
         json: false,
     }));
     assert_eq!(code, 1);
@@ -354,6 +357,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let (code_j, _out_j, err_json_str) = execute(CliCommand::Build(BuildOptions {
         input: entry_e4001.clone(),
         output: None,
+        strip: false,
         json: true,
     }));
     assert_eq!(code_j, 1);
@@ -379,6 +383,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
         input: entry_chk.clone(),
         output: None,
+        strip: false,
         json: false,
     }));
     assert_eq!(code, 1);
@@ -398,6 +403,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
         input: entry_parse.clone(),
         output: None,
+        strip: false,
         json: false,
     }));
     assert_eq!(code, 1);
@@ -420,6 +426,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let (code, _out, err_human) = execute(CliCommand::Build(BuildOptions {
         input: entry_lex.clone(),
         output: None,
+        strip: false,
         json: false,
     }));
     assert_eq!(code, 1);
@@ -433,6 +440,98 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     let rendered = lunaria_cli::format_compile_error(&mem_err);
     assert!(rendered.contains("error[E3001]:"), "rendered={rendered}");
     assert!(rendered.contains("--> <memory>:1:"), "rendered={rendered}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_lbc_debug_info_strip_and_crc32() {
+    let entry = fixtures_dir().join("08_host_and_modules/main.luna");
+    let dir = std::env::temp_dir().join("lunaria_m2_debug_strip_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dbg_lbc = dir.join("with_debug.lbc");
+    let stripped_lbc = dir.join("stripped.lbc");
+
+    // 1. CLI --strip flag parsing
+    assert_eq!(
+        parse_args(["build", "app.luna", "--strip", "-o", "app.lbc"]).unwrap(),
+        CliCommand::Build(BuildOptions {
+            input: PathBuf::from("app.luna"),
+            output: Some(PathBuf::from("app.lbc")),
+            strip: true,
+            json: false,
+        })
+    );
+
+    // 2. Build with debug info (default) and with --strip
+    let rep_dbg = build_file(&BuildOptions {
+        input: entry.clone(),
+        output: Some(dbg_lbc.clone()),
+        strip: false,
+        json: false,
+    })
+    .expect("build with debug");
+    let rep_strip = build_file(&BuildOptions {
+        input: entry.clone(),
+        output: Some(stripped_lbc.clone()),
+        strip: true,
+        json: false,
+    })
+    .expect("build stripped");
+    assert!(
+        rep_strip.bytecode_bytes < rep_dbg.bytecode_bytes,
+        "stripped ({}) must be smaller than debug ({})",
+        rep_strip.bytecode_bytes,
+        rep_dbg.bytecode_bytes
+    );
+
+    // 3. Round-trip decode with debug info: verify normalized relative paths, func_names, and lookup_location
+    let dbg_bytes = fs::read(&dbg_lbc).unwrap();
+    let dbg_mod = lunaria_vm::Module::decode(&dbg_bytes).expect("decode debug .lbc");
+    let dbg = dbg_mod.debug.as_ref().expect("debug info present");
+    assert_eq!(dbg.func_names.len(), dbg_mod.functions.len());
+    assert!(
+        dbg.files.iter().all(|f| !f.starts_with('/') && !f.contains('\\')),
+        "files={:?}",
+        dbg.files
+    );
+    assert!(dbg.files.iter().any(|f| f == "main.luna"), "files={:?}", dbg.files);
+    assert!(dbg.files.iter().any(|f| f == "scoring.luna"), "files={:?}", dbg.files);
+    assert!(dbg.func_names.iter().any(|n| n == "scoring.clamp_score"), "fns={:?}", dbg.func_names);
+    assert!(dbg.func_name(0) == Some("main"));
+    let scoring_idx = dbg
+        .func_names
+        .iter()
+        .position(|n| n == "scoring.clamp_score")
+        .expect("scoring.clamp_score index");
+    let scoring_pc = dbg_mod.functions[scoring_idx].entry_pc;
+    let (loc_file, loc_line) = dbg.lookup_location(scoring_pc).expect("lookup scoring.clamp_score");
+    assert_eq!(loc_file, "scoring.luna");
+    assert!(loc_line >= 1);
+
+    // 4. Round-trip decode stripped .lbc: no debug section, no filenames/func_names in raw bytes
+    let strip_bytes = fs::read(&stripped_lbc).unwrap();
+    let strip_mod = lunaria_vm::Module::decode(&strip_bytes).expect("decode stripped .lbc");
+    assert!(strip_mod.debug.is_none());
+    let strip_lossy = String::from_utf8_lossy(&strip_bytes);
+    assert!(!strip_lossy.contains("scoring.luna"));
+    assert!(!strip_lossy.contains("clamp_score"));
+    assert!(!strip_lossy.contains("main.luna"));
+
+    // 5. Both execute identically
+    assert_eq!(default_run(dbg_lbc.clone()).result, 50);
+    assert_eq!(default_run(stripped_lbc.clone()).result, 50);
+
+    // 6. CRC32 catches corruption in both debug and stripped .lbc
+    for mut corrupted in [dbg_bytes, strip_bytes] {
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        assert!(matches!(
+            lunaria_vm::Module::decode(&corrupted),
+            Err(lunaria_vm::DecodeError::ChecksumMismatch { .. })
+        ));
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

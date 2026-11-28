@@ -6,7 +6,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lunaria_compiler::{CompileError, CompileOutput, Severity, compile_file, compile_source};
+use lunaria_compiler::{
+    CompileError, CompileOptions, CompileOutput, Severity, compile_file, compile_file_with_options,
+    compile_source,
+};
 use lunaria_stdlib::runtime::{
     Capabilities, CompileDiagnostic as StdCompileDiagnostic, CompileError as StdCompileError,
     HotReloadRuntime, ModuleCompiler,
@@ -47,6 +50,7 @@ pub fn new_hot_reload_runtime() -> HotReloadRuntime<LunariaCompiler> {
 pub struct BuildOptions {
     pub input: PathBuf,
     pub output: Option<PathBuf>,
+    pub strip: bool,
     pub json: bool,
 }
 
@@ -195,7 +199,7 @@ impl std::error::Error for CliError {}
 /// Usage string for `lunac`.
 pub const USAGE: &str = "\
 Usage:
-  lunac build <input.luna> [-o <output.lbc>] [--json]
+  lunac build <input.luna> [-o <output.lbc>] [--strip] [--json]
   lunac run <input.luna | input.lbc> [--entry <fn_name>] [--fuel <n>] [--json]
   lunac --help";
 
@@ -219,11 +223,13 @@ fn parse_subcommand(
     placeholder: &str,
     it: &mut impl Iterator<Item = String>,
 ) -> Result<CliCommand, String> {
-    let (mut input, mut output, mut entry, mut fuel, mut json) = (None, None, None, None, false);
+    let (mut input, mut output, mut entry, mut fuel, mut strip, mut json) =
+        (None, None, None, None, false, false);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--json" => json = true,
+            "--strip" if sub == "build" => strip = true,
             "-o" | "--output" if sub == "build" => {
                 output =
                     Some(PathBuf::from(it.next().ok_or("missing path after `-o` / `--output`")?));
@@ -252,6 +258,7 @@ fn parse_subcommand(
         CliCommand::Build(BuildOptions {
             input,
             output,
+            strip,
             json,
         })
     } else {
@@ -270,7 +277,13 @@ fn io_err(action: &str, path: &Path, e: std::io::Error) -> CliError {
 
 /// Compiles a `.luna` file (with all transitive `import`s) and writes `.lbc` bytecode to disk.
 pub fn build_file(opts: &BuildOptions) -> Result<BuildReport, CliError> {
-    let out = compile_file(&opts.input).map_err(CliError::Compile)?;
+    let out = compile_file_with_options(
+        &opts.input,
+        CompileOptions {
+            strip_debug: opts.strip,
+        },
+    )
+    .map_err(CliError::Compile)?;
     let output_path = opts.output.clone().unwrap_or_else(|| opts.input.with_extension("lbc"));
     if let Some(p) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(p).map_err(|e| io_err("create directory", p, e))?;

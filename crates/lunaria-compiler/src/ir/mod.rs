@@ -449,6 +449,8 @@ pub struct IrFunc {
     pub ret_ty: IrType,
     pub blocks: Vec<BasicBlock>,
     pub insts: Vec<Inst>,
+    pub inst_locs: Vec<Option<(u32, u32)>>,
+    pub cur_loc: Option<(u32, u32)>,
     pub val_types: Vec<IrType>,
     pub val_defs: Vec<InstId>,
 }
@@ -462,6 +464,8 @@ impl IrFunc {
             ret_ty,
             blocks: Vec::new(),
             insts: Vec::new(),
+            inst_locs: Vec::new(),
+            cur_loc: None,
             val_types: Vec::new(),
             val_defs: Vec::new(),
         }
@@ -503,6 +507,7 @@ impl IrFunc {
             result,
             op,
         });
+        self.inst_locs.push(self.cur_loc);
         self.blocks[bb.0 as usize].insts.push(iid);
         (iid, result)
     }

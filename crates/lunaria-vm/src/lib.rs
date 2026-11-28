@@ -11,8 +11,8 @@ pub mod vm;
 
 pub use arc::{ArcHeap, ArcObject, LunaStr, SSO_MAX_LEN};
 pub use bytecode::{
-    DecodeError, FunctionMeta, I24_MAX, I24_MIN, Instruction, LBC_FLAG_HAS_HOST_IMPORTS, LBC_MAGIC,
-    LBC_VERSION, Module, Opcode,
+    DebugInfo, DecodeError, FunctionMeta, I24_MAX, I24_MIN, Instruction, LBC_FLAG_HAS_DEBUG_INFO,
+    LBC_FLAG_HAS_HOST_IMPORTS, LBC_MAGIC, LBC_VERSION, LineEntry, Module, Opcode,
 };
 pub use context::{
     CallFrame, FuncEntry, HostFn, MAX_CALL_DEPTH, STATUS_OK, STATUS_TRAP_FUEL, STATUS_TRAP_OOB,

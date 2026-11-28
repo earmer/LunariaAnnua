@@ -1,12 +1,49 @@
 //! Module-level driver compiling a checked multi-file program through the unified SSA IR pipeline.
 
 use std::collections::HashMap;
+use std::path::Path;
 
-use lunaria_vm::{FunctionMeta, Instruction, Module, Opcode};
+use lunaria_vm::{DebugInfo, FunctionMeta, Instruction, Module, Opcode};
 
 use crate::checker::{CheckedProgram, FnId};
 use crate::ir::{LowerError, emit, lower, opt, regalloc};
 use crate::resolver::ModuleGraph;
+use crate::types::ModuleId;
+
+/// Normalizes a module path for `.lbc` debug info (relative to `entry_dir`, forward slashes,
+/// never exposing absolute local machine paths).
+fn normalize_debug_path(path: &str, entry_dir: Option<&Path>) -> String {
+    if path.starts_with('<') {
+        return path.to_owned();
+    }
+    let p = Path::new(path);
+    let rel = if let Some(dir) = entry_dir {
+        p.strip_prefix(dir).ok().or_else(|| {
+            let cp = p.canonicalize().ok()?;
+            let cd = dir.canonicalize().ok()?;
+            cp.strip_prefix(&cd).ok().map(Path::to_path_buf).map(|_| p)
+        })
+    } else {
+        None
+    };
+    let chosen = if let Some(r) = rel {
+        r.to_path_buf()
+    } else if let (Some(dir), Ok(cp), Ok(cd)) = (
+        entry_dir,
+        p.canonicalize(),
+        entry_dir.map_or(Err(std::io::Error::other("")), Path::canonicalize),
+    ) {
+        let _ = dir;
+        cp.strip_prefix(&cd)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| p.file_name().map(Path::new).unwrap_or(p).to_path_buf())
+    } else if p.is_absolute() {
+        p.file_name().map(Path::new).unwrap_or(p).to_path_buf()
+    } else {
+        p.to_path_buf()
+    };
+    chosen.to_string_lossy().replace('\\', "/")
+}
 
 /// Compiles a checked multi-file program into a `lunaria_vm::Module` ready for execution or `.lbc` encoding.
 pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<Module, String> {
@@ -18,6 +55,16 @@ pub fn generate_module(graph: &ModuleGraph, checked: &CheckedProgram) -> Result<
 pub fn generate_module_spanned(
     graph: &ModuleGraph,
     checked: &CheckedProgram,
+) -> Result<Module, LowerError> {
+    generate_module_spanned_with_options(graph, checked, false)
+}
+
+/// Compiles a checked multi-file program into a `lunaria_vm::Module`, optionally stripping
+/// `.lbc` debug metadata (`files`, `func_names`, `line_table`).
+pub fn generate_module_spanned_with_options(
+    graph: &ModuleGraph,
+    checked: &CheckedProgram,
+    strip_debug: bool,
 ) -> Result<Module, LowerError> {
     let mut code = Vec::new();
     let mut constants = Vec::new();
@@ -48,6 +95,44 @@ pub fn generate_module_spanned(
         total_fns
     ];
 
+    let mut file_ids: HashMap<ModuleId, u32> = HashMap::new();
+    let mut debug = if strip_debug {
+        None
+    } else {
+        let entry_path = &graph.get(graph.entry).path;
+        let entry_dir = if entry_path.starts_with('<') {
+            None
+        } else {
+            Path::new(entry_path).parent().filter(|p| !p.as_os_str().is_empty())
+        };
+        let mut files = Vec::new();
+        for m in &graph.modules {
+            if !m.is_builtin {
+                let fid = files.len() as u32;
+                files.push(normalize_debug_path(&m.path, entry_dir));
+                file_ids.insert(m.id, fid);
+            }
+        }
+        let mut func_names = vec![String::new(); total_fns];
+        if entry_main.is_some() {
+            func_names[0] = "main".to_owned();
+        }
+        for f in &checked.functions {
+            let vm_idx = fn_vm_index[&f.id];
+            let m = graph.get(f.module);
+            func_names[vm_idx] = if f.module == graph.entry {
+                f.name.clone()
+            } else {
+                format!("{}.{}", m.name, f.name)
+            };
+        }
+        Some(DebugInfo {
+            files,
+            func_names,
+            line_table: Vec::new(),
+        })
+    };
+
     // Emit entry thunk at PC 0 if `main` exists:
     //   CALL arg_base=1, func_id=main_idx, ret_reg=0
     //   HALT
@@ -67,7 +152,8 @@ pub fn generate_module_spanned(
         let fn_id = FnId(i);
         let finfo = &checked.functions[i];
         let entry_pc = code.len() as u32;
-        let Some(mut ir_func) = lower::lower_function(graph, checked, fn_id)? else {
+        let file_id = file_ids.get(&finfo.module).copied();
+        let Some(mut ir_func) = lower::lower_function(graph, checked, fn_id, file_id)? else {
             return Err(LowerError::at(
                 finfo.module,
                 finfo.span,
@@ -85,6 +171,7 @@ pub fn generate_module_spanned(
             fn_vm_index: &fn_vm_index,
             host_imports: &mut host_imports,
             host_import_map: &mut host_import_map,
+            debug: debug.as_mut(),
         };
         let max_stack = emit::emit_function(&mut emit_ctx, &ir_func, &ra)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
@@ -98,5 +185,6 @@ pub fn generate_module_spanned(
 
     let mut module = Module::new(functions, constants, code);
     module.host_imports = host_imports;
+    module.debug = debug;
     Ok(module)
 }

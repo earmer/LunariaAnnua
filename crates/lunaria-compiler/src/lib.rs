@@ -44,15 +44,39 @@ impl CompileError {
     }
 }
 
+/// Options controlling compilation and `.lbc` emission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// When `true`, omits `.lbc` debug metadata (`files`, `func_names`, `line_table`).
+    pub strip_debug: bool,
+}
+
 /// Compiles an in-memory `.luna` source string end-to-end into a `lunaria_vm::Module` and `.lbc` bytes.
 pub fn compile_source(name: &str, source: &str) -> Result<CompileOutput, CompileError> {
+    compile_source_with_options(name, source, CompileOptions::default())
+}
+
+/// Compiles an in-memory `.luna` source string with explicit [`CompileOptions`].
+pub fn compile_source_with_options(
+    name: &str,
+    source: &str,
+    options: CompileOptions,
+) -> Result<CompileOutput, CompileError> {
     let mut diags = CompilerDiagnostics::new();
     let graph = ModuleResolver::resolve_source(name, source, &mut diags);
-    compile_graph(graph, diags)
+    compile_graph(graph, diags, options)
 }
 
 /// Compiles a `.luna` entry file and all its transitive `import` dependencies on disk.
 pub fn compile_file(entry_path: &Path) -> Result<CompileOutput, CompileError> {
+    compile_file_with_options(entry_path, CompileOptions::default())
+}
+
+/// Compiles a `.luna` entry file and all its transitive `import` dependencies with explicit [`CompileOptions`].
+pub fn compile_file_with_options(
+    entry_path: &Path,
+    options: CompileOptions,
+) -> Result<CompileOutput, CompileError> {
     let mut diags = CompilerDiagnostics::new();
     let graph = ModuleResolver::resolve_file(entry_path, &mut diags).map_err(|msg| {
         diags.error(
@@ -66,12 +90,13 @@ pub fn compile_file(entry_path: &Path) -> Result<CompileOutput, CompileError> {
             diagnostics: diags.clone(),
         }
     })?;
-    compile_graph(graph, diags)
+    compile_graph(graph, diags, options)
 }
 
 fn compile_graph(
     graph: ModuleGraph,
     mut diags: CompilerDiagnostics,
+    options: CompileOptions,
 ) -> Result<CompileOutput, CompileError> {
     if diags.has_errors() {
         return Err(CompileError {
@@ -86,14 +111,16 @@ fn compile_graph(
         });
     }
 
-    let module = ir::generate_module_spanned(&graph, &checked).map_err(|err| {
-        let m = graph.get(err.module.unwrap_or(graph.entry));
-        let span = err.span.unwrap_or_else(|| lunaria_syntax::Span::new(0, 0));
-        diags.error(&m.path, m.source.as_bytes(), "E4001", err.message, span);
-        CompileError {
-            diagnostics: diags.clone(),
-        }
-    })?;
+    let module =
+        ir::module::generate_module_spanned_with_options(&graph, &checked, options.strip_debug)
+            .map_err(|err| {
+                let m = graph.get(err.module.unwrap_or(graph.entry));
+                let span = err.span.unwrap_or_else(|| lunaria_syntax::Span::new(0, 0));
+                diags.error(&m.path, m.source.as_bytes(), "E4001", err.message, span);
+                CompileError {
+                    diagnostics: diags.clone(),
+                }
+            })?;
 
     let bytecode = module.encode();
     Ok(CompileOutput {

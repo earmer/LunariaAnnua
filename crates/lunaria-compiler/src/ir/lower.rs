@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, UnaryOp};
+use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, UnaryOp, line_col_from_offset};
 
 use super::{BlockId, CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, LowerError, Terminator, ValId};
 use crate::checker::{CheckedProgram, FnId};
@@ -24,6 +24,7 @@ pub fn lower_function(
     graph: &ModuleGraph,
     checked: &CheckedProgram,
     fn_id: FnId,
+    file_id: Option<u32>,
 ) -> Result<Option<IrFunc>, LowerError> {
     for s in &checked.structs {
         let total = struct_total_slots(checked, s.id, 0);
@@ -78,6 +79,7 @@ pub fn lower_function(
         checked,
         module,
         mod_id: f.module,
+        file_id,
         current_span: f.span,
         func,
         cur_bb: entry,
@@ -85,6 +87,7 @@ pub fn lower_function(
         terminated: false,
         loops: Vec::new(),
     };
+    lowerer.set_span(f.span);
 
     let lowered = lowerer
         .lower_stmt(body)
@@ -260,6 +263,7 @@ struct Lowerer<'a> {
     checked: &'a CheckedProgram,
     module: &'a LoadedModule,
     mod_id: ModuleId,
+    file_id: Option<u32>,
     current_span: Span,
     func: IrFunc,
     cur_bb: BlockId,
@@ -570,8 +574,17 @@ impl<'a> Lowerer<'a> {
         Ok(Some(res))
     }
 
+    fn set_span(&mut self, span: Span) {
+        self.current_span = span;
+        if let Some(fid) = self.file_id {
+            let (line, _) =
+                line_col_from_offset(self.module.source.as_bytes(), span.start as usize);
+            self.func.cur_loc = Some((fid, line));
+        }
+    }
+
     fn lower_struct_expr(&mut self, expr_id: AstId) -> Result<Option<Vec<ValId>>, String> {
-        self.current_span = self.module.arena.span(expr_id);
+        self.set_span(self.module.arena.span(expr_id));
         match *self.module.arena.get(expr_id) {
             AstNode::NilLit => {
                 let ty = self.expr_type(expr_id);
@@ -1335,7 +1348,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt(&mut self, stmt_id: AstId) -> Result<bool, String> {
-        self.current_span = self.module.arena.span(stmt_id);
+        self.set_span(self.module.arena.span(stmt_id));
         if self.terminated {
             return Ok(true);
         }
@@ -2494,7 +2507,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, expr_id: AstId) -> Result<Option<ValId>, String> {
-        self.current_span = self.module.arena.span(expr_id);
+        self.set_span(self.module.arena.span(expr_id));
         match *self.module.arena.get(expr_id) {
             AstNode::IntLit(v) => Ok(Some(self.emit_const_i64(v))),
             AstNode::FloatLit(v) => Ok(self
