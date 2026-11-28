@@ -39,9 +39,18 @@ crates/
 
 ```sh
 cargo run -p lunaria-cli -- build path/to/main.luna -o out.lbc
+cargo run -p lunaria-cli -- build path/to/main.luna -o out.lbc --strip   # omit .lbc DebugInfo (0 extra bytes)
+cargo run -p lunaria-cli -- build path/to/main.luna -o out.lbc --json    # compact JSON diagnostics/report
 cargo run -p lunaria-cli -- run path/to/main.luna
 cargo run -p lunaria-cli -- run path/to/main.luna --fuel 100000 --json
 ```
+
+By default, `lunac build` and `lunac run` print human-readable compiler
+diagnostics with file path, `line:col`, source line snippet, and caret markers;
+pass `--json` for compact JSON output. On runtime traps, `lunac run` prints a
+formatted stack trace (`at mod.fn (file:line)` with debug info, or
+`at fn#N (+0xXXXX)` when stripped), and includes structured `frames` in `--json`
+mode.
 
 ## Module System & Language Features
 
@@ -120,10 +129,19 @@ For direct VM embedding without `HotReloadRuntime`, populate a
 `registry.register("name", |call| ...)`), then call `vm.bind_hosts(&registry)`
 before `vm.run(entry_pc)`.
 
-## Trust Model & Resource Caps
+## Trust Model, `.lbc` Format & Diagnostics
 
-- **`.lbc` integrity**: Every `.lbc` binary ends with a 4-byte IEEE 802.3 CRC32
-  checksum verified on `Module::decode`.
+- **`.lbc` v2 format & integrity**: `LBC_VERSION = 2` supports
+  `LBC_FLAG_HAS_HOST_IMPORTS` and `LBC_FLAG_HAS_DEBUG_INFO`. When debug info is
+  enabled (default), `.lbc` embeds a compact `DebugInfo` section (relative file
+  paths, module-qualified function names, and a ULEB128 + zigzag RLE/delta
+  PC-to-line table); `--strip` omits it completely with 0 extra bytes. Every
+  `.lbc` binary ends with a 4-byte IEEE 802.3 CRC32 checksum verified on
+  `Module::decode`.
+- **Zero-overhead runtime stack traces**: `Vm::stack_trace()` returns a
+  `StackTrace` (`Vec<StackFrame>`) constructed strictly on cold trap exits
+  (zero instructions added to VM hot paths), and `HotReloadRuntime` populates
+  `ExecutionResult.stack_trace` when `status != VmStatus::Ok`.
 - **Resource limits**: `VmConfig` enforces `initial_fuel` (decremented on
   `JMP_BACK` and `CALL`), `max_heap_bytes` (ARC heap cap, default 64 MiB),
   `arena_max_bytes` (FrameArena cap, default 64 MiB), `regs_cap`, and

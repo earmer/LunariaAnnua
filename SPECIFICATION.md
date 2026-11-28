@@ -324,7 +324,8 @@ pub struct RegAllocator {
 综合 `Luau` 的中断检查位点与 `Wasm3` 的寄存器传参，Lunaria 采用确定性资源配额与 `.lbc` 完整性校验：
 *   **燃料熔断（`initial_fuel` / `max_fuel`）：** 向后跳转指令 `JMP_BACK`（循环回边）与函数调用 `CALL` 扣减/检查燃料，耗尽时返回 `STATUS_TRAP_FUEL`。顺序执行的基本块（Basic Block）内部 **0 燃料扣减指令**。
 *   **内存上限（`VmConfig`）：** `VmConfig` 强制实施 `max_heap_bytes`（ARC 堆上限，默认 64 MiB）、`arena_max_bytes`（FrameArena 上限，默认 64 MiB）、`regs_cap` 与 `MAX_CALL_DEPTH`；超限时返回 `STATUS_TRAP_OOM` 或 `STATUS_TRAP_OOB`。
-*   **`.lbc` 二进制格式与 CRC32 校验：** `.lbc` 头部包含 `LBC_MAGIC`（`"LUNA"`）、`LBC_VERSION`、标志位（`LBC_FLAG_HAS_HOST_IMPORTS` 指示尾部附带 `host_imports` 符号表），并在文件末尾附加 4 字节 **IEEE 802.3 CRC32** 校验和，由 `Module::decode` 在加载前强制校验。
+*   **`.lbc` v2 二进制格式、可选 `DebugInfo` 与 CRC32 校验：** `.lbc`（`LBC_VERSION = 2`）头部包含 `LBC_MAGIC`（`"LUNA"`）、版本号与标志位（`LBC_FLAG_HAS_HOST_IMPORTS` 指示 `host_imports` 符号表，`LBC_FLAG_HAS_DEBUG_INFO` 指示可选的 `DebugInfo` 段）。`DebugInfo` 仅存储相对文件路径、模块限定函数名以及 ULEB128 + zigzag RLE/delta 压缩的 PC-to-line 行号表；使用 `lunac build --strip` 时该段完全省略（0 额外字节）。文件末尾统一附加 4 字节 **IEEE 802.3 CRC32** 校验和，由 `Module::decode` 在加载前强制校验。
+*   **零热路径开销的运行期调用栈回溯与 CLI 诊断：** 仅在冷路径 Trap 退出时同步调用帧与故障 PC（热路径 0 额外指令），通过 `Vm::stack_trace()` 返回 `StackTrace`（`Vec<StackFrame>`），`HotReloadRuntime` 在 `status != VmStatus::Ok` 时填充 `ExecutionResult.stack_trace`。`lunac build`/`lunac run` 默认输出带源码片段与 `^~~~` 标记的人类可读诊断与栈追踪（含 `DebugInfo` 时显示 `at mod.fn (file:line)`，strip 后显示 `at fn#N (+0xXXXX)`），并保留 `--json` 输出紧凑 JSON（含结构化 `frames`）。
 *   **当前信任模型边界：** 当前版本**未实现**运行时 `Capability::Sandbox` 隔离层，也**未实现**独立的字节码验证器（Bytecode Verifier）；`.lbc` 字节码默认假定由受信任的 `lunaria-compiler` 管线生成。编译期静态守卫支持 `@no_alloc`、`@readonly_append`、`@transactional` 与 FrameArena POD 隔离律。
 
 ---

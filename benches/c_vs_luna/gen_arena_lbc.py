@@ -5,7 +5,7 @@ import sys
 import zlib
 
 LBC_MAGIC = 0x4C554E41
-LBC_VERSION = 1
+LBC_VERSION = 2
 
 OP_HALT = 0x01
 OP_LOAD_IMM = 0x03
