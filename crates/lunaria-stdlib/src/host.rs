@@ -61,40 +61,39 @@ fn write_out(writer: &Option<Arc<Mutex<dyn Write + Send>>>, s: &str) {
 }
 
 fn register_io(reg: &mut HostRegistry, writer: Option<Arc<Mutex<dyn Write + Send>>>) {
-    let w = writer.clone();
-    reg.register("std.io.print_i64", move |call| {
-        let v = call.arg_i64(0)?;
-        write_out(&w, &v.to_string());
-        Ok(())
+    macro_rules! reg_io {
+        ($name:literal, $body:expr) => {{
+            let w = writer.clone();
+            reg.register($name, move |call| {
+                let f: fn(&mut lunaria_vm::HostCall<'_>) -> Result<String, u32> = $body;
+                let s = f(call)?;
+                write_out(&w, &s);
+                Ok(())
+            });
+        }};
+    }
+
+    reg_io!("std.io.__print_i64", |c| Ok(c.arg_i64(0)?.to_string()));
+    reg_io!("std.io.__println_i64", |c| Ok(format!("{}\n", c.arg_i64(0)?)));
+    reg_io!("std.io.__print_f64", |c| Ok(c.arg_f64(0)?.to_string()));
+    reg_io!("std.io.__println_f64", |c| Ok(format!("{}\n", c.arg_f64(0)?)));
+    reg_io!("std.io.__print_bool", |c| {
+        Ok(if c.arg_i64(0)? != 0 {
+            "true"
+        } else {
+            "false"
+        }
+        .to_owned())
     });
-    let w = writer.clone();
-    reg.register("std.io.println_i64", move |call| {
-        let v = call.arg_i64(0)?;
-        write_out(&w, &format!("{v}\n"));
-        Ok(())
+    reg_io!("std.io.__println_bool", |c| {
+        Ok(if c.arg_i64(0)? != 0 {
+            "true\n"
+        } else {
+            "false\n"
+        }
+        .to_owned())
     });
-    let w = writer.clone();
-    reg.register("std.io.print_f64", move |call| {
-        let v = call.arg_f64(0)?;
-        write_out(&w, &v.to_string());
-        Ok(())
-    });
-    let w = writer.clone();
-    reg.register("std.io.println_f64", move |call| {
-        let v = call.arg_f64(0)?;
-        write_out(&w, &format!("{v}\n"));
-        Ok(())
-    });
-    let w = writer.clone();
-    reg.register("std.io.print_str", move |call| {
-        let s = call.arg_str(0)?;
-        write_out(&w, &s);
-        Ok(())
-    });
-    let w = writer;
-    reg.register("std.io.println_str", move |call| {
-        let s = call.arg_str(0)?;
-        write_out(&w, &format!("{s}\n"));
-        Ok(())
-    });
+    reg_io!("std.io.__print_str", |c| c.arg_str(0));
+    reg_io!("std.io.__println_str", |c| Ok(format!("{}\n", c.arg_str(0)?)));
+    reg_io!("std.io.__println_empty", |_| Ok("\n".to_owned()));
 }

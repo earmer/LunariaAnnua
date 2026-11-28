@@ -159,7 +159,11 @@ end
 
 pub fn main() -> i64
     let r = math.sqrt(81.0) + math.pow(2.0, 3.0)
-    io.println_f64(r)
+    io.print(42)
+    io.println(r)
+    io.println(true)
+    io.println("ok")
+    io.println()
     return add_bonus(r, 25.0)
 end
 "#;
@@ -174,6 +178,13 @@ end
     let res = rt.execute("host_demo", 0).expect("execute host");
     // sqrt(81.0) = 9.0, pow(2.0, 3.0) = 8.0 -> r = 17 -> add_bonus(17, 25) = 42
     assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
+
+    // Verify suffixed names and unsupported argument types are rejected at compile time.
+    let bad_suffixed =
+        "import std.io\npub fn main() -> i64\n    io.println_f64(1.0)\n    return 0\nend\n";
+    assert!(rt.compile_module("bad_suffix", bad_suffixed, Capabilities::default()).is_err());
+    let bad_type = "import std.io\nstruct S\n    x: i64\nend\npub fn main() -> i64\n    io.println(S{ x = 1 })\n    return 0\nend\n";
+    assert!(rt.compile_module("bad_type", bad_type, Capabilities::default()).is_err());
 }
 
 #[test]

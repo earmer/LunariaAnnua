@@ -7,7 +7,7 @@ pub fn main() -> i64
     let b = physics.Vec2{ x = 3.0, y = 4.0 }
     let d = physics.distance(a, b)
     let s = scoring.clamp_score(d * 10.0, 20.0)
-    io.println_f64(s)
+    io.println(s)
     if s > 49.5 then
         if s < 50.5 then
             return 50

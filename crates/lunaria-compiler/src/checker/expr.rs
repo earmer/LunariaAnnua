@@ -465,6 +465,54 @@ impl<'a> TypeChecker<'a> {
         }
 
         let resolved_fn = self.resolve_callee(callee);
+        if let Some(fid) = resolved_fn {
+            let f = self.program.functions[fid.0].clone();
+            let target_mod = self.module(f.module);
+            if target_mod.is_builtin
+                && target_mod.name == "std.io"
+                && matches!(f.name.as_str(), "print" | "println")
+            {
+                self.program.call_targets.insert((mod_id, call_id), fid);
+                self.record_call_edge(fid);
+                if f.name == "println" && arg_ids.is_empty() {
+                    if let Some(tb) = trailing_block {
+                        self.check_stmt(tb);
+                    }
+                    return Type::Unit;
+                }
+                if arg_ids.len() != 1 {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("wrong argument count for `std.io.{}`", f.name),
+                        span,
+                    );
+                }
+                if let Some(&aid) = arg_ids.first()
+                    && let AstNode::CallArg {
+                        value,
+                        ..
+                    } = *self.module(mod_id).arena.get(aid)
+                {
+                    let arg_ty = self.check_expr(value, None);
+                    if !matches!(arg_ty, Type::I64 | Type::F64 | Type::Bool | Type::Str) {
+                        self.err(
+                            mod_id,
+                            "E3001",
+                            format!(
+                                "unsupported argument type `{arg_ty}` for `std.io.{}` (expected i64, f64, bool, or str)",
+                                f.name
+                            ),
+                            span,
+                        );
+                    }
+                }
+                if let Some(tb) = trailing_block {
+                    self.check_stmt(tb);
+                }
+                return Type::Unit;
+            }
+        }
         let (params, ret_ty) = if let Some(fid) = resolved_fn {
             self.program.call_targets.insert((mod_id, call_id), fid);
             self.record_call_edge(fid);

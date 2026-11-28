@@ -259,14 +259,14 @@ fn stdlib_host_math_io_and_hot_reload_execution() {
             Instruction::ad(Opcode::CallHost, 1, 1), // r1 = pow(2.0, 3.0) = 8.0
             Instruction::abc(Opcode::AddF64, 0, 0, 1),
             Instruction::ad_signed(Opcode::LoadImm, 3, 42),
-            Instruction::ad(Opcode::CallHost, 3, 2), // println_i64(42)
+            Instruction::ad(Opcode::CallHost, 3, 2), // __println_i64(42)
             Instruction::abc(Opcode::Halt, 0, 0, 0),
         ],
     )
     .with_host_imports(vec![
         "std.math.sqrt".to_owned(),
         "std.math.pow".to_owned(),
-        "std.io.println_i64".to_owned(),
+        "std.io.__println_i64".to_owned(),
     ]);
 
     let mut vm = Vm::new(&module);

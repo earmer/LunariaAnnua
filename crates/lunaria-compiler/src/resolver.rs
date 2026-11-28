@@ -369,25 +369,10 @@ end
         ),
         "std.io" => Some(
             r#"
-pub fn println(msg: str)
+pub fn print(v: str)
     return
 end
-pub fn print_i64(v: i64)
-    return
-end
-pub fn println_i64(v: i64)
-    return
-end
-pub fn print_f64(v: f64)
-    return
-end
-pub fn println_f64(v: f64)
-    return
-end
-pub fn print_str(msg: str)
-    return
-end
-pub fn println_str(msg: str)
+pub fn println(v: str)
     return
 end
 "#,

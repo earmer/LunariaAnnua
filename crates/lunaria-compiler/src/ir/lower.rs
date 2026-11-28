@@ -2903,30 +2903,78 @@ impl<'a> Lowerer<'a> {
                         )
                         .1);
                 }
-                if let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id))
-                    && let Some(host_name) = host_import_name(self.graph, self.checked, target_fn)
-                {
+                if let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) {
                     let finfo = self.checked.functions[target_fn.0].clone();
-                    let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
-                        return Ok(None);
-                    };
-                    let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
-                        return Ok(None);
-                    };
-                    let res_ty = if matches!(finfo.ret, Type::Unit) {
-                        None
-                    } else {
-                        Some(ret_ty)
-                    };
-                    let (_, val) = self.func.push_inst(
-                        self.cur_bb,
-                        res_ty,
-                        InstOp::CallHost {
-                            name: host_name,
-                            args: arg_vals,
-                        },
-                    );
-                    return Ok(Some(val.unwrap_or_else(|| self.emit_const_i64(0))));
+                    let target_mod = self.graph.get(finfo.module);
+                    if target_mod.is_builtin
+                        && target_mod.name == "std.io"
+                        && matches!(finfo.name.as_str(), "print" | "println")
+                    {
+                        let arg_slice: Vec<AstId> = self.module.arena.slice(args).to_vec();
+                        let (host_name, arg_vals) =
+                            if finfo.name == "println" && arg_slice.is_empty() {
+                                ("std.io.__println_empty".to_owned(), Vec::new())
+                            } else if let [arg] = arg_slice.as_slice()
+                                && let AstNode::CallArg {
+                                    value,
+                                    ..
+                                } = *self.module.arena.get(*arg)
+                            {
+                                let arg_ty = self.expr_type(value);
+                                let suffix = match arg_ty {
+                                    Type::I64 => "i64",
+                                    Type::F64 => "f64",
+                                    Type::Bool => "bool",
+                                    Type::Str => "str",
+                                    _ => {
+                                        return Err(format!(
+                                            "unsupported argument type `{arg_ty}` for `std.io.{}`",
+                                            finfo.name
+                                        ));
+                                    }
+                                };
+                                let Some(vals) = self.lower_any_vals(value, &arg_ty)? else {
+                                    return Ok(None);
+                                };
+                                (format!("std.io.__{}_{suffix}", finfo.name), vals)
+                            } else {
+                                return Err(format!(
+                                    "wrong argument count for `std.io.{}`",
+                                    finfo.name
+                                ));
+                            };
+                        self.func.push_inst(
+                            self.cur_bb,
+                            None,
+                            InstOp::CallHost {
+                                name: host_name,
+                                args: arg_vals,
+                            },
+                        );
+                        return Ok(Some(self.emit_const_i64(0)));
+                    }
+                    if let Some(host_name) = host_import_name(self.graph, self.checked, target_fn) {
+                        let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
+                            return Ok(None);
+                        };
+                        let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+                            return Ok(None);
+                        };
+                        let res_ty = if matches!(finfo.ret, Type::Unit) {
+                            None
+                        } else {
+                            Some(ret_ty)
+                        };
+                        let (_, val) = self.func.push_inst(
+                            self.cur_bb,
+                            res_ty,
+                            InstOp::CallHost {
+                                name: host_name,
+                                args: arg_vals,
+                            },
+                        );
+                        return Ok(Some(val.unwrap_or_else(|| self.emit_const_i64(0))));
+                    }
                 }
                 if let Some(v) = self.try_inline_leaf_call_scalar(expr_id, callee, args)? {
                     return Ok(Some(v));
@@ -3737,14 +3785,6 @@ fn host_import_name(graph: &ModuleGraph, checked: &CheckedProgram, fid: FnId) ->
             (
                 "std.math",
                 "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "pow" | "min" | "max",
-            ) | (
-                "std.io",
-                "print_i64"
-                    | "println_i64"
-                    | "print_f64"
-                    | "println_f64"
-                    | "print_str"
-                    | "println_str",
             )
         )
     {
