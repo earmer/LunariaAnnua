@@ -498,13 +498,42 @@ fn parse_else_with_nested_if_and_trailing_stmts() {
 }
 
 #[test]
-fn parse_else_if_without_second_end_hints_elseif() {
-    let res =
-        parse("fn f(a: bool, b: bool)\n if a then\n  return\n else if b then\n  return\n end\nend");
-    assert!(res.diagnostics.has_errors());
-    let has_hint =
-        res.diagnostics.items.iter().any(|d| d.code == "E1027" && d.message.contains("elseif"));
-    assert!(has_hint, "expected E1027 elseif hint, got: {:?}", res.diagnostics.items);
+fn same_line_else_if_reports_error_at_the_if_span() {
+    let src = "fn f(a: bool, b: bool)\n if a then\n  return\n else if b then\n  return\n end\nend\nfn g()\n return\nend\n";
+    let res = parse(src);
+    let errors: Vec<_> = res.diagnostics.items.iter().filter(|d| d.code == "E1068").collect();
+    assert_eq!(errors.len(), 1, "expected one E1068, got: {:?}", res.diagnostics.items);
+    let if_at = src.find("if b").expect("source contains the nested condition") as u32;
+    assert_eq!(errors[0].span.start, if_at, "diagnostic must point at the `if` token");
+    assert_eq!(errors[0].span.end, if_at + 2);
+    assert!(
+        !res.diagnostics.items.iter().any(|d| d.code == "E1027"),
+        "recovery must chain the branch instead of also demanding a second `end`: {:?}",
+        res.diagnostics.items
+    );
+}
+
+#[test]
+fn nested_else_if_on_new_line_parses_without_leaking_a_hint() {
+    let src = "fn f(a: bool, b: bool)\n if a then\n  return\n else\n  if b then\n   return\n  end\n end\nend\nfn g()\n return\n";
+    let res = parse(src);
+    assert!(
+        !res.diagnostics.items.iter().any(|d| d.code == "E1068"),
+        "newline `else` + `if` is a nested statement, not `elseif`: {:?}",
+        res.diagnostics.items
+    );
+    let e1027: Vec<_> = res.diagnostics.items.iter().filter(|d| d.code == "E1027").collect();
+    assert_eq!(
+        e1027.len(),
+        1,
+        "expected exactly the later missing `end`: {:?}",
+        res.diagnostics.items
+    );
+    assert!(
+        !e1027[0].message.contains("elseif"),
+        "an earlier nested `else if` must not tint a later diagnostic: {:?}",
+        e1027[0]
+    );
 }
 
 #[test]

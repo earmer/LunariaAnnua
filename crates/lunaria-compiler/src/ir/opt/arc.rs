@@ -580,22 +580,12 @@ fn insert_frontier_releases(
                 mut else_bb,
                 mut else_args,
             } => {
-                let then_rels = collect_edge_releases(bb, Some(then_bb), &then_args);
-                let else_rels = collect_edge_releases(bb, Some(else_bb), &else_args);
-                let mut then_only = Vec::new();
-                let mut else_only = Vec::new();
-                for &rel in &then_rels {
-                    if else_rels.contains(&rel) {
-                        func.push_inst(bb, None, rel.into_inst());
-                    } else {
-                        then_only.push(rel);
-                    }
-                }
-                for &rel in &else_rels {
-                    if !then_rels.contains(&rel) {
-                        else_only.push(rel);
-                    }
-                }
+                // Unlike `Branch`, this terminator reads `lhs`/`rhs` itself, so every
+                // release collected here belongs on an outgoing edge: a release emitted
+                // as an instruction in `bb` would run before the compare reads it. When
+                // both edges need the same release, each gets its own trampoline.
+                let then_only = collect_edge_releases(bb, Some(then_bb), &then_args);
+                let else_only = collect_edge_releases(bb, Some(else_bb), &else_args);
                 let updated = split_release_edge(func, then_only, &mut then_bb, &mut then_args)
                     | split_release_edge(func, else_only, &mut else_bb, &mut else_args);
                 if updated {
@@ -650,7 +640,7 @@ fn split_release_edge(
 mod tests {
     use super::*;
     use crate::checker::FnId;
-    use crate::ir::{DEF_PARAM, IrType};
+    use crate::ir::{CmpOp, DEF_PARAM, IrType};
 
     #[test]
     fn p0_2_arc_elision_respects_dominance_and_retains_on_container_store() {
@@ -731,6 +721,88 @@ mod tests {
                 .insts
                 .iter()
                 .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(_)))
+        );
+    }
+
+    #[test]
+    fn fused_branch_keeps_owned_arc_operand_live_to_the_terminator() {
+        let mut f = IrFunc::new(FnId(0), "cmp_owned".into(), IrType::I64);
+        let other = f.new_val(IrType::ArcHandle, DEF_PARAM);
+        f.params.push((other, IrType::ArcHandle, false));
+
+        let entry = f.new_block();
+        let then_bb = f.new_block();
+        let else_bb = f.new_block();
+        let owned = f
+            .push_inst(
+                entry,
+                Some(IrType::ArcHandle),
+                InstOp::ArrayNew {
+                    elem_slots: 1,
+                    arc_mask: 0,
+                    str_mask: 0,
+                },
+            )
+            .1
+            .unwrap();
+        let (cmp_iid, cond) = f.push_inst(
+            entry,
+            Some(IrType::Bool),
+            InstOp::Cmp {
+                op: CmpOp::Eq,
+                lhs: owned,
+                rhs: other,
+            },
+        );
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: cond.unwrap(),
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+        let zero = f.push_inst(then_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
+        f.set_term(
+            then_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+        f.set_term(
+            else_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+        f.recompute_preds();
+
+        crate::ir::opt::optimize(&mut f);
+
+        assert!(matches!(
+            f.blocks[entry.0 as usize].term,
+            Terminator::BranchCmp {
+                op: CmpOp::Eq,
+                lhs,
+                ..
+            } if lhs == owned
+        ));
+        let entry_insts = &f.blocks[entry.0 as usize].insts;
+        assert!(
+            !entry_insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == owned)),
+            "the fused branch still reads `owned`, so ARC must release it on the              successor edges, not before the terminator"
+        );
+        assert!(
+            matches!(f.insts[cmp_iid.0 as usize].op, InstOp::Nop),
+            "the materialized boolean must be dead after fusion"
+        );
+        assert!(
+            f.insts.iter().any(|i| matches!(i.op, InstOp::Release(v) if v == owned)),
+            "the owned array must still be released exactly once somewhere"
         );
     }
 

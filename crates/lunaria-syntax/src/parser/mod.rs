@@ -77,6 +77,7 @@ const DIAG_MSGS: &[(&str, &str)] = &[
     ("E1065", "unclosed `{` in format string"),
     ("E1066", "empty interpolation expression in format string"),
     ("E1067", "invalid format specifier in format string"),
+    ("E1068", "use `elseif` instead of `else if` (or place `if` on a new line for a nested `if`)"),
 ];
 
 pub const MAX_RECURSION_DEPTH: usize = 512;
@@ -103,7 +104,6 @@ pub struct Parser<'a> {
     arena: AstArena,
     diagnostics: Diagnostics,
     depth: usize,
-    else_if_hint: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -121,7 +121,6 @@ impl<'a> Parser<'a> {
             arena: AstArena::with_capacity(n, n),
             diagnostics,
             depth: 0,
-            else_if_hint: false,
         }
     }
 

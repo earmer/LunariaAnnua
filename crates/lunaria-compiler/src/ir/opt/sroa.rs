@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::cfg::{resolve_val, rewrite_all_uses};
-use crate::ir::{InstOp, IrFunc, Terminator, ValId, regalloc};
+use crate::ir::{InstOp, IrFunc, ValId, regalloc};
 
 /// Replaces `FieldGet(StructInit(fields), off)` and `FieldGet(FieldSet(base, k, v), off)`
 /// with direct scalar `ValId`s, and eliminates dead `StructInit` / `FieldSet` instructions.
@@ -84,48 +84,7 @@ pub fn pass_sroa(func: &mut IrFunc) {
                 used[u.0 as usize] = true;
             });
         }
-        match &b.term {
-            Terminator::Jump {
-                args,
-                ..
-            } => {
-                for &a in args {
-                    used[a.0 as usize] = true;
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_args,
-                else_args,
-                ..
-            } => {
-                used[cond.0 as usize] = true;
-                for &a in then_args.iter().chain(else_args.iter()) {
-                    used[a.0 as usize] = true;
-                }
-            }
-            Terminator::BranchCmp {
-                lhs,
-                rhs,
-                then_args,
-                else_args,
-                ..
-            } => {
-                used[lhs.0 as usize] = true;
-                used[rhs.0 as usize] = true;
-                for &a in then_args.iter().chain(else_args.iter()) {
-                    used[a.0 as usize] = true;
-                }
-            }
-            Terminator::Return {
-                vals,
-            } => {
-                for &v in vals {
-                    used[v.0 as usize] = true;
-                }
-            }
-            Terminator::Unreachable => {}
-        }
+        b.term.for_each_use(|u| used[u.0 as usize] = true);
     }
     for inst in &mut func.insts {
         if matches!(inst.op, InstOp::StructInit { .. } | InstOp::FieldSet { .. })
@@ -142,7 +101,7 @@ mod tests {
 
     use super::*;
     use crate::checker::FnId;
-    use crate::ir::IrType;
+    use crate::ir::{IrType, Terminator};
     use crate::types::{ModuleId, TypeDefId};
 
     #[test]

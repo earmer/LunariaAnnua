@@ -212,6 +212,7 @@ Lunaria 的 `.luna` 源码语法严格遵循四条正交铁律，消除括号地
 1. **铁律 1（`end` 闭合一切块与声明，严禁 `{}`）：**
    * 所有类型定义（`struct`、`ref struct`、`enum`、`interface`）、函数（`fn name(...) -> Ret ... end`）、方法（`fn (recv: Type) name(...) -> Ret ... end`）、控制流（`if ... then ... else ... end`、`while ... do ... end`、`for x in xs do ... end`）、模式匹配（`match expr` 配合 `case .Variant => ...` / `case .Variant(x) => ...` 并以 `end` 闭合）以及错误处理块（`expr catch |err| do ... end`）一律严格使用 `end` 闭合，绝不使用 `{}`。
    * 单行注释统一使用 `--`。
+   * 分支链一律使用 `elseif`：同一行的 `else if` 直接报 E1068（`use `elseif` instead of `else if` (or place `if` on a new line for a nested `if`)`）；若 `else` 之后换行再接 `if`，则解析为 `else` 分支内的嵌套 `if` 语句，内外层各自需要独立的 `end`。
 2. **铁律 2（`{}` 仅用于纯数据构造）：**
    * 仅用于结构体字面量（如 `HaloUniforms{ time = panel.elapsed, center = Vec2{ x = 100.0, y = 200.0 } }`）与 `[K]V` 哈希表字面量。
 3. **铁律 3（`[]` 仅用于连续数组/切片构造与容器类型声明）：**

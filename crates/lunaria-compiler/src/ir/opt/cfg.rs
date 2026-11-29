@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{BlockId, IrFunc, Terminator, ValId};
+use crate::ir::{BlockId, IrFunc, ValId};
 
 /// Dominator tree computed via the Cooper-Harvey-Kennedy iterative algorithm.
 pub(super) struct DomTree {
@@ -109,28 +109,8 @@ pub(super) fn find_natural_loops(func: &IrFunc, dom: &DomTree) -> Vec<NaturalLoo
                 }
             }
         };
-        match &func.blocks[bb.0 as usize].term {
-            Terminator::Jump {
-                target,
-                ..
-            } => check_edge(*target),
-            Terminator::Branch {
-                then_bb,
-                else_bb,
-                ..
-            }
-            | Terminator::BranchCmp {
-                then_bb,
-                else_bb,
-                ..
-            } => {
-                check_edge(*then_bb);
-                check_edge(*else_bb);
-            }
-            Terminator::Return {
-                ..
-            }
-            | Terminator::Unreachable => {}
+        for succ in func.blocks[bb.0 as usize].term.successors() {
+            check_edge(succ);
         }
     }
 
@@ -181,7 +161,7 @@ pub(super) fn rewrite_all_uses(func: &mut IrFunc, map: &HashMap<ValId, ValId>) {
 mod tests {
     use super::*;
     use crate::checker::FnId;
-    use crate::ir::{DEF_PARAM, InstOp, IrType};
+    use crate::ir::{DEF_PARAM, InstOp, IrType, Terminator};
 
     #[test]
     fn dom_tree_and_natural_loops_detect_single_preheader_loop() {

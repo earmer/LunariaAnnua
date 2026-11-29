@@ -133,21 +133,10 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
-    pub const fn invert(self) -> Self {
-        match self {
-            Self::Eq => Self::Ne,
-            Self::Ne => Self::Eq,
-            Self::LtI64 => Self::GeI64,
-            Self::LeI64 => Self::GtI64,
-            Self::GtI64 => Self::LeI64,
-            Self::GeI64 => Self::LtI64,
-            Self::LtU64 => Self::LeU64, // approximate; only used when exact
-            Self::LeU64 => Self::LtU64,
-            Self::EqF64 => Self::NeF64,
-            Self::NeF64 => Self::EqF64,
-            Self::LtF64 => Self::LeF64,
-            Self::LeF64 => Self::LtF64,
-        }
+    /// Comparison forms the bytecode can encode directly on a branch (no boolean
+    /// materialization). Kept next to `CmpOp` so fusion eligibility has one home.
+    pub const fn has_fused_branch(self) -> bool {
+        matches!(self, Self::Eq | Self::Ne | Self::LtI64 | Self::LeI64 | Self::GtI64 | Self::GeI64)
     }
 }
 
@@ -541,41 +530,16 @@ impl IrFunc {
             b.preds.clear();
         }
         let n = self.blocks.len();
-        for i in 0..n {
-            let bb = BlockId(i as u32);
-            match &self.blocks[i].term {
-                Terminator::Jump {
-                    target,
-                    ..
-                } => {
-                    let t = target.0 as usize;
-                    if !self.blocks[t].preds.contains(&bb) {
-                        self.blocks[t].preds.push(bb);
-                    }
-                }
-                Terminator::Branch {
-                    then_bb,
-                    else_bb,
-                    ..
-                }
-                | Terminator::BranchCmp {
-                    then_bb,
-                    else_bb,
-                    ..
-                } => {
-                    let t1 = then_bb.0 as usize;
-                    let t2 = else_bb.0 as usize;
-                    if !self.blocks[t1].preds.contains(&bb) {
-                        self.blocks[t1].preds.push(bb);
-                    }
-                    if !self.blocks[t2].preds.contains(&bb) {
-                        self.blocks[t2].preds.push(bb);
-                    }
-                }
-                Terminator::Return {
-                    ..
-                }
-                | Terminator::Unreachable => {}
+        let edges: Vec<(BlockId, BlockId)> = (0..n)
+            .flat_map(|i| {
+                let bb = BlockId(i as u32);
+                self.blocks[i].term.successors().map(move |succ| (succ, bb))
+            })
+            .collect();
+        for (succ, bb) in edges {
+            let t = succ.0 as usize;
+            if !self.blocks[t].preds.contains(&bb) {
+                self.blocks[t].preds.push(bb);
             }
         }
     }
@@ -947,6 +911,31 @@ impl InstOp {
 }
 
 impl Terminator {
+    /// CFG successors in declaration order, ignoring edge arguments.
+    pub fn successors(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let (first, second) = match self {
+            Self::Jump {
+                target,
+                ..
+            } => (Some(*target), None),
+            Self::Branch {
+                then_bb,
+                else_bb,
+                ..
+            }
+            | Self::BranchCmp {
+                then_bb,
+                else_bb,
+                ..
+            } => (Some(*then_bb), Some(*else_bb)),
+            Self::Return {
+                ..
+            }
+            | Self::Unreachable => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+
     /// Visits every `ValId` read by this terminator.
     pub fn for_each_use(&self, mut f: impl FnMut(ValId)) {
         match self {

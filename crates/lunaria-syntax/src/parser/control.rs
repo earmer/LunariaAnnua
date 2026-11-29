@@ -40,10 +40,16 @@ impl<'a> Parser<'a> {
             self.advance();
             Some(self.parse_if_tail(elif_start))
         } else if self.eat(TokenKind::KwElse) {
-            if self.curr.kind == TokenKind::KwIf {
-                self.else_if_hint = true;
+            // Same-line `else if` is not a chaining form: `elseif` is. Report it at the
+            // `if` token, then recover as an `elseif` chain so the rest still parses.
+            if self.curr.kind == TokenKind::KwIf && !self.curr.newline_before {
+                self.error_code("E1068");
+                let elif_start = self.curr.span;
+                self.advance();
+                Some(self.parse_if_tail(elif_start))
+            } else {
+                Some(self.parse_block_until_end())
             }
-            Some(self.parse_block_until_end())
         } else {
             self.expect(TokenKind::KwEnd, "E1049");
             None

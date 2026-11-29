@@ -66,6 +66,10 @@ mode.
   reachable user modules into a single `.lbc` `Module` through the SSA IR
   pipeline with namespaced function symbols.
 - **Scalar casts (`expr as T`)**: Explicit casts across scalar numeric types.
+- **Branch chaining**: chain conditions with `elseif`; a same-line `else if`
+  reports E1068 pointing at the `if` token, while `else` followed by a
+  newline and `if` is a nested statement inside the `else` branch (each
+  `if` keeps its own `end`).
 - **Strings (`str`) & compile-time `f"..."` formatting**:
   - 2-slot `LunaStr` (inline SSO up to 14 bytes; `>14`-byte heap strings are
     ARC-tracked and reclaimed via SSO-safe `StrRetain`/`StrRelease`).

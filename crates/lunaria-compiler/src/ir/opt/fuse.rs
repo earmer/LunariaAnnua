@@ -4,11 +4,7 @@
 //! whenever `cond` is defined by a fusible `InstOp::Cmp`, without manually deleting the `Cmp`.
 //! Standard use-count DCE then replaces any `Cmp` whose result has zero remaining uses with `Nop`.
 
-use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrFunc, Terminator};
-
-fn is_fusible_cmp(op: CmpOp) -> bool {
-    matches!(op, CmpOp::Eq | CmpOp::Ne | CmpOp::LtI64 | CmpOp::LeI64 | CmpOp::GtI64 | CmpOp::GeI64)
-}
+use crate::ir::{DEF_PARAM, InstOp, IrFunc, Terminator};
 
 /// Fuses `Cmp` + `Branch` into `Terminator::BranchCmp` and eliminates now-dead `Cmp` instructions.
 pub fn pass_fuse_branch_cmp(func: &mut IrFunc) {
@@ -33,7 +29,7 @@ pub fn pass_fuse_branch_cmp(func: &mut IrFunc) {
         else {
             continue;
         };
-        if !is_fusible_cmp(op) {
+        if !op.has_fused_branch() {
             continue;
         }
         let old = std::mem::replace(&mut func.blocks[b].term, Terminator::Unreachable);
@@ -87,7 +83,7 @@ pub fn pass_fuse_branch_cmp(func: &mut IrFunc) {
 mod tests {
     use super::*;
     use crate::checker::FnId;
-    use crate::ir::IrType;
+    use crate::ir::{CmpOp, IrType};
 
     #[test]
     fn single_use_cmp_fuses_and_is_dced() {
@@ -205,5 +201,73 @@ mod tests {
             } if lhs == a && rhs == b
         ));
         assert!(matches!(f.insts[cmp_iid.0 as usize].op, InstOp::Cmp { .. }));
+    }
+
+    #[test]
+    fn non_empty_else_args_survive_fusion() {
+        let mut f = IrFunc::new(FnId(0), "edge_args".into(), IrType::I64);
+        let a = f.new_val(IrType::I64, DEF_PARAM);
+        let b = f.new_val(IrType::I64, DEF_PARAM);
+        f.params.push((a, IrType::I64, false));
+        f.params.push((b, IrType::I64, false));
+
+        let entry = f.new_block();
+        let then_bb = f.new_block();
+        let else_bb = f.new_block();
+        f.blocks[then_bb.0 as usize].params.push(a);
+        f.blocks[else_bb.0 as usize].params.push(b);
+
+        let (_, cmp_val) = f.push_inst(
+            entry,
+            Some(IrType::Bool),
+            InstOp::Cmp {
+                op: CmpOp::GeI64,
+                lhs: a,
+                rhs: b,
+            },
+        );
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: cmp_val.unwrap(),
+                then_bb,
+                then_args: vec![a],
+                else_bb,
+                else_args: vec![b],
+            },
+        );
+        let one = f.push_inst(then_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
+        f.set_term(
+            then_bb,
+            Terminator::Return {
+                vals: vec![one],
+            },
+        );
+        let zero = f.push_inst(else_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
+        f.set_term(
+            else_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+
+        pass_fuse_branch_cmp(&mut f);
+
+        let Terminator::BranchCmp {
+            op,
+            then_bb: fused_then,
+            then_args: fused_then_args,
+            else_bb: fused_else,
+            else_args: fused_else_args,
+            ..
+        } = &f.blocks[entry.0 as usize].term
+        else {
+            panic!("expected BranchCmp");
+        };
+        assert_eq!(*op, CmpOp::GeI64);
+        assert_eq!(*fused_then, then_bb);
+        assert_eq!(*fused_else, else_bb);
+        assert_eq!(*fused_then_args, vec![a]);
+        assert_eq!(*fused_else_args, vec![b]);
     }
 }

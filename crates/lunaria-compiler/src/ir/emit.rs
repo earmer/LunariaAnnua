@@ -781,12 +781,7 @@ pub fn emit_function(
                     && block_pcs[then_bb.0 as usize] > 0
                     && block_pcs[then_bb.0 as usize] <= ctx.code.len()
                 {
-                    let loop_op = match op {
-                        CmpOp::LtI64 => Some(Opcode::LoopIfLtI64),
-                        CmpOp::LeI64 => Some(Opcode::LoopIfLeI64),
-                        CmpOp::GtI64 => Some(Opcode::LoopIfGtI64),
-                        _ => None,
-                    };
+                    let loop_op = fused_branch(*op).and_then(|f| f.loop_if);
                     if let Some(lop) = loop_op
                         && let Ok(dist) =
                             u8::try_from(ctx.code.len() - block_pcs[then_bb.0 as usize])
@@ -925,14 +920,12 @@ pub fn emit_function(
                         target: *else_bb,
                     });
                 } else {
-                    let op = match cmp_op {
-                        CmpOp::Eq => Opcode::JmpUnlessEq,
-                        CmpOp::Ne => Opcode::JmpUnlessNe,
-                        CmpOp::LtI64 => Opcode::JmpUnlessLtI64,
-                        CmpOp::LeI64 => Opcode::JmpUnlessLeI64,
-                        CmpOp::GtI64 => Opcode::JmpUnlessGtI64,
-                        CmpOp::GeI64 => Opcode::JmpUnlessGeI64,
-                        other => return Err(format!("non-fusible BranchCmp op: {other:?}")),
+                    let Some(FusedBranch {
+                        unless: op,
+                        ..
+                    }) = fused_branch(*cmp_op)
+                    else {
+                        return Err(format!("non-fusible BranchCmp op: {cmp_op:?}"));
                     };
                     ctx.abc(op, reg(*lhs), reg(*rhs), 0);
                     let aux_pc = ctx.emit(Instruction::ad_signed(Opcode::Nop, 0, 0));
@@ -1078,6 +1071,44 @@ fn emit_block_arg_moves(
             pending[0] = (d, scratch);
         }
     }
+}
+
+/// Fused compare-and-branch encodings. One table serves both
+/// `Terminator::BranchCmp` (`unless`) and the instruction-free loop-header form
+/// (`loop_if`), so the two emission paths cannot disagree on a comparison.
+struct FusedBranch {
+    unless: Opcode,
+    loop_if: Option<Opcode>,
+}
+
+fn fused_branch(op: CmpOp) -> Option<FusedBranch> {
+    Some(match op {
+        CmpOp::Eq => FusedBranch {
+            unless: Opcode::JmpUnlessEq,
+            loop_if: None,
+        },
+        CmpOp::Ne => FusedBranch {
+            unless: Opcode::JmpUnlessNe,
+            loop_if: None,
+        },
+        CmpOp::LtI64 => FusedBranch {
+            unless: Opcode::JmpUnlessLtI64,
+            loop_if: Some(Opcode::LoopIfLtI64),
+        },
+        CmpOp::LeI64 => FusedBranch {
+            unless: Opcode::JmpUnlessLeI64,
+            loop_if: Some(Opcode::LoopIfLeI64),
+        },
+        CmpOp::GtI64 => FusedBranch {
+            unless: Opcode::JmpUnlessGtI64,
+            loop_if: Some(Opcode::LoopIfGtI64),
+        },
+        CmpOp::GeI64 => FusedBranch {
+            unless: Opcode::JmpUnlessGeI64,
+            loop_if: None,
+        },
+        _ => return None,
+    })
 }
 
 fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max_stack: &mut u8) {

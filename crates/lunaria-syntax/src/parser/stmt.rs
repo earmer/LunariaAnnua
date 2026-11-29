@@ -20,18 +20,8 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
-        if close_end && !self.eat(TokenKind::KwEnd) {
-            if self.curr.kind == TokenKind::Eof && self.else_if_hint {
-                self.else_if_hint = false;
-                self.diagnostics.error(
-                    self.lexer.source(),
-                    "E1027",
-                    "expected `end` to close block (use `elseif` instead of `else if` to chain branches)",
-                    self.curr.span,
-                );
-            } else {
-                self.error_code("E1027");
-            }
+        if close_end {
+            self.expect(TokenKind::KwEnd, "E1027");
         }
         let stmts = self.arena.alloc_list(&stmts);
         self.alloc_from(
