@@ -1,0 +1,27 @@
+//! Optimization pass pipeline over the flat SSA IR:
+//! 1. **SROA + Copy Forwarding** ([`pass_sroa`])
+//! 2. **Array Header LICM** ([`pass_array_licm`])
+//! 3. **Redundant Bounds-Check Hoisting & Elimination** ([`pass_bce`])
+//! 4. **Compile-Time ARC Elision (Borrow-by-Default)** ([`pass_arc_elision`])
+
+mod arc;
+mod bce;
+mod cfg;
+mod licm;
+mod sroa;
+
+pub use arc::pass_arc_elision;
+pub use bce::pass_bce;
+pub use licm::pass_array_licm;
+pub use sroa::pass_sroa;
+
+use super::IrFunc;
+
+/// Runs all 4 optimization passes in order on `func`.
+pub fn optimize(func: &mut IrFunc) {
+    func.recompute_preds();
+    pass_sroa(func);
+    pass_array_licm(func);
+    pass_bce(func);
+    pass_arc_elision(func);
+}

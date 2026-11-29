@@ -1,0 +1,556 @@
+//! Pass 4: Compile-Time ARC Elision (Borrow-by-Default).
+
+use std::collections::{HashMap, HashSet};
+
+use super::cfg::DomTree;
+use crate::ir::{BlockId, Inst, InstId, InstOp, IrFunc, Terminator, ValId, regalloc};
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RelOp {
+    Arc(ValId),
+    Str([ValId; 2]),
+}
+
+impl RelOp {
+    fn into_inst(self) -> InstOp {
+        match self {
+            Self::Arc(v) => InstOp::Release(v),
+            Self::Str(s) => InstOp::StrRelease(s),
+        }
+    }
+}
+
+struct OwnedSet {
+    vals: Vec<(ValId, BlockId)>,
+    strs: Vec<([ValId; 2], BlockId)>,
+    borrowed_params: HashSet<ValId>,
+}
+
+/// Inserts minimal `Retain`/`Release` instructions under the Borrow-by-Default ABI:
+/// - Function params are borrowed (`owned = false`): no `Release` on return; `Retain` only if returned.
+/// - Storing an ARC handle into a container (`ArrayPush`, `ArrSet1`, `ArrSet1Raw`, `StoreField`, `StoreOff`)
+///   emits `Retain` so the container owns a strong reference.
+/// - Local allocations (`ArrayNew`, `ArcAlloc`) and owned call returns are owned (`owned = true`):
+///   `Release` before every `Return`/liveness frontier that is **dominated** by the allocation's defining block
+///   and does not move that value out (P0-2).
+pub fn pass_arc_elision(func: &mut IrFunc) {
+    let dom = DomTree::compute(func);
+    let owned = collect_owned_and_insert_store_retains(func);
+    if owned.vals.is_empty() && owned.strs.is_empty() && owned.borrowed_params.is_empty() {
+        return;
+    }
+
+    let alias_parent = build_alias_map(func);
+    let live_in = compute_backward_liveness(func, &dom, &alias_parent);
+    insert_frontier_releases(func, &dom, &owned, &alias_parent, &live_in);
+}
+
+fn collect_owned_and_insert_store_retains(func: &mut IrFunc) -> OwnedSet {
+    let mut vals: Vec<(ValId, BlockId)> = Vec::new();
+    let mut strs: Vec<([ValId; 2], BlockId)> = Vec::new();
+    let mut borrowed_params: HashSet<ValId> = HashSet::new();
+
+    for &(v, ty, owned) in &func.params {
+        if ty.is_arc() {
+            if owned {
+                vals.push((v, BlockId(0)));
+            } else {
+                borrowed_params.insert(v);
+            }
+        }
+    }
+
+    let num_blocks = func.blocks.len();
+    for b in 0..num_blocks {
+        let bb = BlockId(b as u32);
+        let old_insts = std::mem::take(&mut func.blocks[b].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for iid in old_insts {
+            let inst = func.insts[iid.0 as usize].clone();
+            emit_store_retains(func, &inst.op, &mut new_insts);
+            if let Some(res) = inst.result {
+                if func.val_types[res.0 as usize].is_arc()
+                    && matches!(
+                        inst.op,
+                        InstOp::ArrayNew { .. }
+                            | InstOp::MapNew { .. }
+                            | InstOp::ArcAlloc { .. }
+                            | InstOp::Call { .. }
+                    )
+                {
+                    vals.push((res, bb));
+                }
+                match &inst.op {
+                    InstOp::LoadStr {
+                        text,
+                        len_val,
+                    } if text.len() > lunaria_vm::SSO_MAX_LEN => {
+                        strs.push(([res, *len_val], bb));
+                    }
+                    InstOp::StrConcat {
+                        hi_val,
+                        ..
+                    }
+                    | InstOp::StrSlice {
+                        hi_val,
+                        ..
+                    }
+                    | InstOp::FmtFinish {
+                        hi_val,
+                        ..
+                    } => {
+                        strs.push(([res, *hi_val], bb));
+                    }
+                    InstOp::CallHost {
+                        extra_ret: Some(hi_val),
+                        ..
+                    } => {
+                        strs.push(([res, *hi_val], bb));
+                    }
+                    _ => {}
+                }
+            }
+            new_insts.push(iid);
+        }
+        func.blocks[b].insts = new_insts;
+    }
+
+    OwnedSet {
+        vals,
+        strs,
+        borrowed_params,
+    }
+}
+
+fn emit_store_retains(func: &mut IrFunc, op: &InstOp, out: &mut Vec<InstId>) {
+    let mut push_retain = |v: ValId| {
+        if func.val_types[v.0 as usize].is_arc() {
+            let r = InstId(func.insts.len() as u32);
+            func.insts.push(Inst {
+                result: None,
+                op: InstOp::Retain(v),
+            });
+            out.push(r);
+        }
+    };
+    match op {
+        InstOp::ArrayPush {
+            vals,
+            ..
+        }
+        | InstOp::ArrayStore {
+            vals,
+            ..
+        } => {
+            for &v in vals {
+                push_retain(v);
+            }
+        }
+        InstOp::ArrSet1 {
+            val,
+            ..
+        }
+        | InstOp::ArrSet1Raw {
+            val,
+            ..
+        }
+        | InstOp::StoreField {
+            val,
+            ..
+        }
+        | InstOp::StoreOff {
+            val,
+            ..
+        }
+        | InstOp::MapInsert {
+            val,
+            ..
+        } => {
+            push_retain(*val);
+        }
+        _ => {}
+    }
+}
+
+fn build_alias_map(func: &IrFunc) -> HashMap<ValId, ValId> {
+    let mut alias_parent: HashMap<ValId, ValId> = HashMap::new();
+    for inst in &func.insts {
+        if let Some(dst) = inst.result {
+            match inst.op {
+                InstOp::Copy(src)
+                | InstOp::ArraySlice {
+                    arr: src,
+                    ..
+                }
+                | InstOp::ArrHdr {
+                    arr: src,
+                    ..
+                }
+                | InstOp::ElemAddr {
+                    arr: src,
+                    ..
+                } => {
+                    alias_parent.insert(dst, src);
+                }
+                InstOp::ArrayLoad {
+                    arr: src,
+                    ..
+                }
+                | InstOp::ArrGet1 {
+                    arr: src,
+                    ..
+                }
+                | InstOp::ArrGet1Raw {
+                    data_ptr: src,
+                    ..
+                }
+                | InstOp::LoadField {
+                    obj: src,
+                    ..
+                }
+                | InstOp::LoadOff {
+                    ptr: src,
+                    ..
+                }
+                | InstOp::MapGet {
+                    map: src,
+                    ..
+                } if func.val_types[dst.0 as usize].is_arc() => {
+                    alias_parent.insert(dst, src);
+                }
+                _ => {}
+            }
+        }
+    }
+    alias_parent
+}
+
+fn alias_root(mut v: ValId, alias_parent: &HashMap<ValId, ValId>) -> ValId {
+    let mut steps = 0;
+    while let Some(&p) = alias_parent.get(&v) {
+        if p == v || steps >= alias_parent.len() {
+            break;
+        }
+        v = p;
+        steps += 1;
+    }
+    v
+}
+
+fn compute_backward_liveness(
+    func: &IrFunc,
+    dom: &DomTree,
+    alias_parent: &HashMap<ValId, ValId>,
+) -> Vec<HashSet<ValId>> {
+    let num_blocks = func.blocks.len();
+    let mut defs: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    let mut uses: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    for b in 0..num_blocks {
+        for &p in &func.blocks[b].params {
+            defs[b].insert(p);
+        }
+        for &iid in &func.blocks[b].insts {
+            let inst = &func.insts[iid.0 as usize];
+            regalloc::for_each_use(&inst.op, |v| {
+                for cand in [v, alias_root(v, alias_parent)] {
+                    if !defs[b].contains(&cand) {
+                        uses[b].insert(cand);
+                    }
+                }
+            });
+            if let Some(r) = inst.result {
+                defs[b].insert(r);
+            }
+        }
+        func.blocks[b].term.for_each_use(|v| {
+            for cand in [v, alias_root(v, alias_parent)] {
+                if !defs[b].contains(&cand) {
+                    uses[b].insert(cand);
+                }
+            }
+        });
+    }
+
+    let mut live_in: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in dom.rpo.iter().rev() {
+            let b = bb.0 as usize;
+            let mut inn = uses[b].clone();
+            let mut add_succ = |s: BlockId| {
+                for &v in &live_in[s.0 as usize] {
+                    if !defs[b].contains(&v) {
+                        inn.insert(v);
+                    }
+                }
+            };
+            match &func.blocks[b].term {
+                Terminator::Jump {
+                    target,
+                    ..
+                } => add_succ(*target),
+                Terminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                } => {
+                    add_succ(*then_bb);
+                    add_succ(*else_bb);
+                }
+                Terminator::Return {
+                    ..
+                }
+                | Terminator::Unreachable => {}
+            }
+            if inn != live_in[b] {
+                live_in[b] = inn;
+                changed = true;
+            }
+        }
+    }
+    live_in
+}
+
+fn insert_frontier_releases(
+    func: &mut IrFunc,
+    dom: &DomTree,
+    owned: &OwnedSet,
+    alias_parent: &HashMap<ValId, ValId>,
+    live_in: &[HashSet<ValId>],
+) {
+    let num_blocks = func.blocks.len();
+    let collect_edge_releases = |bb: BlockId,
+                                 target: Option<BlockId>,
+                                 args: &[ValId]|
+     -> Vec<RelOp> {
+        let b = bb.0 as usize;
+        let mut esc = HashSet::with_capacity(args.len() * 2);
+        for &v in args {
+            esc.insert(v);
+            esc.insert(alias_root(v, alias_parent));
+        }
+        let mut ops = Vec::new();
+        for &(ov, def_bb) in &owned.vals {
+            let alive_in_bb = bb == def_bb || live_in[b].contains(&ov);
+            let live_at_target = target.is_some_and(|t| live_in[t.0 as usize].contains(&ov));
+            if dom.dominates(def_bb, bb) && alive_in_bb && !live_at_target && !esc.contains(&ov) {
+                ops.push(RelOp::Arc(ov));
+            }
+        }
+        for &(sv, def_bb) in &owned.strs {
+            let alive_in_bb = bb == def_bb || live_in[b].contains(&sv[0]);
+            let live_at_target = target.is_some_and(|t| live_in[t.0 as usize].contains(&sv[0]));
+            if dom.dominates(def_bb, bb) && alive_in_bb && !live_at_target && !esc.contains(&sv[0])
+            {
+                ops.push(RelOp::Str(sv));
+            }
+        }
+        ops
+    };
+
+    let mut split_any = false;
+    for b in 0..num_blocks {
+        let bb = BlockId(b as u32);
+        match func.blocks[b].term.clone() {
+            Terminator::Return {
+                vals,
+            } => {
+                let returned: HashSet<ValId> = vals.iter().copied().collect();
+                for &rv in &returned {
+                    if owned.borrowed_params.contains(&rv) {
+                        func.push_inst(bb, None, InstOp::Retain(rv));
+                    }
+                }
+                for op in collect_edge_releases(bb, None, &vals) {
+                    func.push_inst(bb, None, op.into_inst());
+                }
+            }
+            Terminator::Jump {
+                target,
+                args,
+            } => {
+                for op in collect_edge_releases(bb, Some(target), &args) {
+                    func.push_inst(bb, None, op.into_inst());
+                }
+            }
+            Terminator::Branch {
+                cond,
+                mut then_bb,
+                mut then_args,
+                mut else_bb,
+                mut else_args,
+            } => {
+                let then_rels = collect_edge_releases(bb, Some(then_bb), &then_args);
+                let else_rels = collect_edge_releases(bb, Some(else_bb), &else_args);
+                let mut then_only = Vec::new();
+                let mut else_only = Vec::new();
+                for &op in &then_rels {
+                    if else_rels.contains(&op) {
+                        func.push_inst(bb, None, op.into_inst());
+                    } else {
+                        then_only.push(op);
+                    }
+                }
+                for &op in &else_rels {
+                    if !then_rels.contains(&op) {
+                        else_only.push(op);
+                    }
+                }
+                let updated = split_release_edge(func, then_only, &mut then_bb, &mut then_args)
+                    | split_release_edge(func, else_only, &mut else_bb, &mut else_args);
+                if updated {
+                    split_any = true;
+                    func.set_term(
+                        bb,
+                        Terminator::Branch {
+                            cond,
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                        },
+                    );
+                }
+            }
+            Terminator::Unreachable => {}
+        }
+    }
+    if split_any {
+        func.recompute_preds();
+    }
+}
+
+fn split_release_edge(
+    func: &mut IrFunc,
+    rels: Vec<RelOp>,
+    target: &mut BlockId,
+    args: &mut Vec<ValId>,
+) -> bool {
+    if rels.is_empty() {
+        return false;
+    }
+    let edge = func.new_block();
+    for op in rels {
+        func.push_inst(edge, None, op.into_inst());
+    }
+    func.set_term(
+        edge,
+        Terminator::Jump {
+            target: *target,
+            args: std::mem::take(args),
+        },
+    );
+    *target = edge;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::FnId;
+    use crate::ir::{DEF_PARAM, IrType};
+
+    #[test]
+    fn p0_2_arc_elision_respects_dominance_and_retains_on_container_store() {
+        let mut f = IrFunc::new(FnId(0), "arc_dom".into(), IrType::I64);
+        let cond_p = f.new_val(IrType::Bool, DEF_PARAM);
+        let outer = f.new_val(IrType::ArcHandle, DEF_PARAM);
+        f.params.push((cond_p, IrType::Bool, false));
+        f.params.push((outer, IrType::ArcHandle, false));
+
+        let entry = f.new_block();
+        let then_bb = f.new_block();
+        let else_bb = f.new_block();
+        let zero = f.push_inst(entry, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: cond_p,
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+        let inner = f
+            .push_inst(
+                then_bb,
+                Some(IrType::ArcHandle),
+                InstOp::ArrayNew {
+                    elem_slots: 1,
+                    arc_mask: 0,
+                    str_mask: 0,
+                },
+            )
+            .1
+            .unwrap();
+        f.push_inst(
+            then_bb,
+            None,
+            InstOp::ArrayPush {
+                arr: outer,
+                vals: vec![inner],
+            },
+        );
+        f.set_term(
+            then_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+        f.set_term(
+            else_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+        f.recompute_preds();
+
+        pass_arc_elision(&mut f);
+        let then_insts = &f.blocks[then_bb.0 as usize].insts;
+        let retain_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Retain(v) if v == inner))
+            .expect("Retain(inner) in then_bb");
+        let push_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrayPush { .. }))
+            .expect("ArrayPush in then_bb");
+        let release_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == inner))
+            .expect("Release(inner) in then_bb");
+        assert!(
+            retain_pos < push_pos && push_pos < release_pos,
+            "expected Retain ({retain_pos}) < ArrayPush ({push_pos}) < Release ({release_pos})"
+        );
+        assert!(
+            !f.blocks[else_bb.0 as usize]
+                .insts
+                .iter()
+                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(_)))
+        );
+    }
+
+    #[test]
+    fn arc_elision_retains_borrowed_param_when_returned() {
+        let mut f = IrFunc::new(FnId(0), "ret_borrowed".into(), IrType::ArcHandle);
+        let p = f.new_val(IrType::ArcHandle, DEF_PARAM);
+        f.params.push((p, IrType::ArcHandle, false));
+        let entry = f.new_block();
+        f.set_term(
+            entry,
+            Terminator::Return {
+                vals: vec![p],
+            },
+        );
+        f.recompute_preds();
+
+        pass_arc_elision(&mut f);
+        let ops: Vec<&InstOp> =
+            f.blocks[entry.0 as usize].insts.iter().map(|&id| &f.insts[id.0 as usize].op).collect();
+        assert!(ops.iter().any(|op| matches!(op, InstOp::Retain(v) if *v == p)));
+        assert!(!ops.iter().any(|op| matches!(op, InstOp::Release(_))));
+    }
+}
