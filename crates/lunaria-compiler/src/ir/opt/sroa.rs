@@ -104,6 +104,19 @@ pub fn pass_sroa(func: &mut IrFunc) {
                     used[a.0 as usize] = true;
                 }
             }
+            Terminator::BranchCmp {
+                lhs,
+                rhs,
+                then_args,
+                else_args,
+                ..
+            } => {
+                used[lhs.0 as usize] = true;
+                used[rhs.0 as usize] = true;
+                for &a in then_args.iter().chain(else_args.iter()) {
+                    used[a.0 as usize] = true;
+                }
+            }
             Terminator::Return {
                 vals,
             } => {

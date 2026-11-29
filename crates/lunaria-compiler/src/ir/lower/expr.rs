@@ -402,6 +402,11 @@ impl<'a> Lowerer<'a> {
         let merge_bb = self.func.new_block();
         let res_param = self.func.add_block_param(merge_bb, IrType::Bool);
         if op == BinOp::And {
+            let false_val = self
+                .func
+                .push_inst(self.cur_bb, Some(IrType::Bool), InstOp::ConstBool(false))
+                .1
+                .unwrap();
             self.func.set_term(
                 self.cur_bb,
                 Terminator::Branch {
@@ -409,16 +414,21 @@ impl<'a> Lowerer<'a> {
                     then_bb: rhs_bb,
                     then_args: Vec::new(),
                     else_bb: merge_bb,
-                    else_args: vec![l],
+                    else_args: vec![false_val],
                 },
             );
         } else {
+            let true_val = self
+                .func
+                .push_inst(self.cur_bb, Some(IrType::Bool), InstOp::ConstBool(true))
+                .1
+                .unwrap();
             self.func.set_term(
                 self.cur_bb,
                 Terminator::Branch {
                     cond: l,
                     then_bb: merge_bb,
-                    then_args: vec![l],
+                    then_args: vec![true_val],
                     else_bb: rhs_bb,
                     else_args: Vec::new(),
                 },

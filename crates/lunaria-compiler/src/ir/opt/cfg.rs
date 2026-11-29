@@ -118,6 +118,11 @@ pub(super) fn find_natural_loops(func: &IrFunc, dom: &DomTree) -> Vec<NaturalLoo
                 then_bb,
                 else_bb,
                 ..
+            }
+            | Terminator::BranchCmp {
+                then_bb,
+                else_bb,
+                ..
             } => {
                 check_edge(*then_bb);
                 check_edge(*else_bb);

@@ -7,21 +7,24 @@
 mod arc;
 mod bce;
 mod cfg;
+mod fuse;
 mod licm;
 mod sroa;
 
 pub use arc::pass_arc_elision;
 pub use bce::pass_bce;
+pub use fuse::pass_fuse_branch_cmp;
 pub use licm::pass_array_licm;
 pub use sroa::pass_sroa;
 
 use super::IrFunc;
 
-/// Runs all 4 optimization passes in order on `func`.
+/// Runs all optimization passes in order on `func`.
 pub fn optimize(func: &mut IrFunc) {
     func.recompute_preds();
     pass_sroa(func);
     pass_array_licm(func);
     pass_bce(func);
     pass_arc_elision(func);
+    pass_fuse_branch_cmp(func);
 }

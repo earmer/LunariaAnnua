@@ -294,6 +294,11 @@ fn compute_backward_liveness(
                     then_bb,
                     else_bb,
                     ..
+                }
+                | Terminator::BranchCmp {
+                    then_bb,
+                    else_bb,
+                    ..
                 } => {
                     add_succ(*then_bb);
                     add_succ(*else_bb);
@@ -405,6 +410,49 @@ fn insert_frontier_releases(
                         bb,
                         Terminator::Branch {
                             cond,
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                        },
+                    );
+                }
+            }
+            Terminator::BranchCmp {
+                op,
+                lhs,
+                rhs,
+                mut then_bb,
+                mut then_args,
+                mut else_bb,
+                mut else_args,
+            } => {
+                let then_rels = collect_edge_releases(bb, Some(then_bb), &then_args);
+                let else_rels = collect_edge_releases(bb, Some(else_bb), &else_args);
+                let mut then_only = Vec::new();
+                let mut else_only = Vec::new();
+                for &rel in &then_rels {
+                    if else_rels.contains(&rel) {
+                        func.push_inst(bb, None, rel.into_inst());
+                    } else {
+                        then_only.push(rel);
+                    }
+                }
+                for &rel in &else_rels {
+                    if !then_rels.contains(&rel) {
+                        else_only.push(rel);
+                    }
+                }
+                let updated = split_release_edge(func, then_only, &mut then_bb, &mut then_args)
+                    | split_release_edge(func, else_only, &mut else_bb, &mut else_args);
+                if updated {
+                    split_any = true;
+                    func.set_term(
+                        bb,
+                        Terminator::BranchCmp {
+                            op,
+                            lhs,
+                            rhs,
                             then_bb,
                             then_args,
                             else_bb,

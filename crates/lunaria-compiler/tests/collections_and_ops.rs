@@ -561,3 +561,46 @@ end
 "#;
     assert_eq!(run_source(src), 130);
 }
+
+#[test]
+fn short_circuit_and_or_with_str_ops_and_reused_cmp() {
+    let src = r#"
+fn count_leading_a(s: str) -> i64
+    var i = 0
+    let n = s.len()
+    while i < n and s.slice(i, i + 1) == "a" do
+        i += 1
+    end
+    return i
+end
+
+fn non_zero_or_non_empty(k: i64, t: str) -> i64
+    if k != 0 or t != "" then
+        return 1
+    end
+    return 0
+end
+
+fn reused_cmp(a: i64, b: i64) -> bool
+    let c = a < b
+    if c then
+        return c
+    end
+    return false
+end
+
+pub fn main() -> i64
+    var score = 0
+    if count_leading_a("aaab") == 3 then score += 1 end
+    if count_leading_a("aaa") == 3 then score += 2 end
+    if count_leading_a("") == 0 then score += 4 end
+    if non_zero_or_non_empty(5, "") == 1 then score += 8 end
+    if non_zero_or_non_empty(0, "hi") == 1 then score += 16 end
+    if non_zero_or_non_empty(0, "") == 0 then score += 32 end
+    if reused_cmp(2, 5) then score += 64 end
+    if not reused_cmp(5, 2) then score += 128 end
+    return score
+end
+"#;
+    assert_eq!(run_source(src), 255);
+}

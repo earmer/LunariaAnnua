@@ -426,6 +426,16 @@ pub enum Terminator {
         else_bb: BlockId,
         else_args: Vec<ValId>,
     },
+    /// Fused compare-and-branch (`lhs <op> rhs` -> `then_bb`, else `else_bb`).
+    BranchCmp {
+        op: CmpOp,
+        lhs: ValId,
+        rhs: ValId,
+        then_bb: BlockId,
+        then_args: Vec<ValId>,
+        else_bb: BlockId,
+        else_args: Vec<ValId>,
+    },
     /// Return from function (scalar or multi-slot).
     Return {
         vals: Vec<ValId>,
@@ -542,6 +552,11 @@ impl IrFunc {
                     then_bb,
                     else_bb,
                     ..
+                }
+                | Terminator::BranchCmp {
+                    then_bb,
+                    else_bb,
+                    ..
                 } => {
                     let t1 = then_bb.0 as usize;
                     let t2 = else_bb.0 as usize;
@@ -580,6 +595,11 @@ impl IrFunc {
                     ..
                 } => dfs(f, *target, visited, post),
                 Terminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                }
+                | Terminator::BranchCmp {
                     then_bb,
                     else_bb,
                     ..
@@ -939,6 +959,18 @@ impl Terminator {
                 then_args.iter().copied().for_each(&mut f);
                 else_args.iter().copied().for_each(f);
             }
+            Self::BranchCmp {
+                lhs,
+                rhs,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(*lhs);
+                f(*rhs);
+                then_args.iter().copied().for_each(&mut f);
+                else_args.iter().copied().for_each(f);
+            }
             Self::Return {
                 vals,
             } => vals.iter().copied().for_each(f),
@@ -960,6 +992,18 @@ impl Terminator {
                 ..
             } => {
                 f(cond);
+                then_args.iter_mut().for_each(&mut f);
+                else_args.iter_mut().for_each(f);
+            }
+            Self::BranchCmp {
+                lhs,
+                rhs,
+                then_args,
+                else_args,
+                ..
+            } => {
+                f(lhs);
+                f(rhs);
                 then_args.iter_mut().for_each(&mut f);
                 else_args.iter_mut().for_each(f);
             }
