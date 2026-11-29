@@ -952,7 +952,8 @@ impl LunaStr {
         Self::try_from_str(s, heap).expect("ARC heap OOM")
     }
 
-    pub(crate) fn from_slots(slots: &[u64; 2]) -> Self {
+    /// Constructs a `LunaStr` from two 64-bit VM register slots.
+    pub fn from_slots(slots: &[u64; 2]) -> Self {
         let mut raw = [0; 16];
         raw[..8].copy_from_slice(&slots[0].to_le_bytes());
         raw[8..].copy_from_slice(&slots[1].to_le_bytes());
@@ -961,7 +962,8 @@ impl LunaStr {
         }
     }
 
-    pub(crate) fn slots(self) -> [u64; 2] {
+    /// Converts this `LunaStr` into two 64-bit VM register slots.
+    pub fn slots(self) -> [u64; 2] {
         [
             u64::from_le_bytes(self.raw[..8].try_into().unwrap()),
             u64::from_le_bytes(self.raw[8..].try_into().unwrap()),
