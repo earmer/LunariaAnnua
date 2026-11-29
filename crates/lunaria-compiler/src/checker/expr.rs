@@ -667,6 +667,17 @@ impl<'a> TypeChecker<'a> {
             (None, ret)
         };
 
+        if let Some(ps) = &params
+            && arg_ids.len() != ps.len()
+        {
+            self.err(
+                mod_id,
+                "E3002",
+                format!("argument count mismatch: expected {}, found {}", ps.len(), arg_ids.len()),
+                span,
+            );
+        }
+
         for (i, &aid) in arg_ids.iter().enumerate() {
             if let AstNode::CallArg {
                 name,

@@ -174,6 +174,7 @@ pub(super) struct TypeChecker<'a> {
     pub(super) program: CheckedProgram,
     /// Per-function scopes during body checking.
     pub(super) scopes: Vec<HashMap<String, Type>>,
+    pub(super) const_scopes: Vec<std::collections::HashSet<String>>,
     pub(super) current_module: ModuleId,
     pub(super) current_fn: Option<FnId>,
     pub(super) current_ret: Type,
@@ -187,6 +188,7 @@ impl<'a> TypeChecker<'a> {
             diags,
             program: CheckedProgram::default(),
             scopes: Vec::new(),
+            const_scopes: Vec::new(),
             current_module: graph.entry,
             current_fn: None,
             current_ret: Type::Unit,
@@ -335,9 +337,24 @@ impl<'a> TypeChecker<'a> {
 
     pub(super) fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(HashMap::new());
+        self.const_scopes.push(std::collections::HashSet::new());
         let r = f(self);
+        self.const_scopes.pop();
         self.scopes.pop();
         r
+    }
+
+    pub(super) fn define_const(&mut self, name: String) {
+        if let Some(top) = self.const_scopes.last_mut() {
+            top.insert(name);
+        }
+    }
+
+    pub(super) fn is_const_var(&self, mod_id: ModuleId, name: &str) -> bool {
+        if self.const_scopes.iter().rev().any(|s| s.contains(name)) {
+            return true;
+        }
+        self.program.module_consts.contains_key(&(mod_id, name.to_owned()))
     }
 
     pub(super) fn define_var(&mut self, name: String, ty: Type) {

@@ -228,8 +228,9 @@ pub fn emit_function(
                 }
                 InstOp::ArrayNew {
                     elem_slots,
+                    child_mask,
                 } => {
-                    ctx.abc(Opcode::ArrayNew, dst, *elem_slots, 0);
+                    ctx.abc(Opcode::ArrayNew, dst, *elem_slots, *child_mask);
                 }
                 InstOp::ArrayLen {
                     arr,
@@ -628,11 +629,12 @@ pub fn emit_function(
                 }
                 InstOp::ArcAlloc {
                     size_bytes,
+                    child_mask,
                 } => {
                     let s_reg = max_stack;
                     max_stack = max_stack.saturating_add(1);
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.abc(Opcode::ArcAlloc, dst, s_reg, 0);
+                    ctx.abc(Opcode::ArcAlloc, dst, s_reg, *child_mask);
                 }
                 InstOp::LoadField {
                     obj,

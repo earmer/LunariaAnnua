@@ -63,6 +63,7 @@ impl<'a> TypeChecker<'a> {
                 });
             }
             AstNode::VarDecl {
+                is_const,
                 name,
                 ty,
                 init,
@@ -92,6 +93,9 @@ impl<'a> TypeChecker<'a> {
                     self.mark_current_alloc();
                 }
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
+                if is_const {
+                    self.define_const(var_name.clone());
+                }
                 self.define_var(var_name, final_ty);
             }
             AstNode::Assign {
@@ -99,6 +103,17 @@ impl<'a> TypeChecker<'a> {
                 value,
                 ..
             } => {
+                if let AstNode::Ident(sym) = *m.arena.get(target) {
+                    let name = self.sym(mod_id, sym);
+                    if self.is_const_var(mod_id, &name) {
+                        self.err(
+                            mod_id,
+                            "E3005",
+                            format!("cannot reassign `const` `{name}`"),
+                            span,
+                        );
+                    }
+                }
                 let tty = self.check_expr(target, None);
                 let _ = self.check_expr(value, Some(&tty));
                 if let AstNode::Index {

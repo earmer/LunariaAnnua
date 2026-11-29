@@ -61,26 +61,39 @@ fn e2e_unsupported_fixture_constructs_are_compile_errors() {
 
 #[test]
 fn e2e_fixture_06_negative_capability_tests_rejected() {
-    let src = fs::read_to_string(fixtures_dir().join("06_declarative_ui_and_capabilities.luna"))
-        .expect("read fixture 06");
-    for id in
-        ["no_alloc_violation", "arena_holds_arc", "arena_escape_to_ref", "readonly_append_mutation"]
-    {
-        let marker = format!("-- NEGATIVE_TEST[{id}]:");
-        let start = src.find(&marker).unwrap_or_else(|| panic!("missing `{marker}`"));
-        let snippet: String = src[start + marker.len()..]
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.trim().is_empty())
-            .filter_map(|l| l.strip_prefix("-- "))
-            .filter(|s| !s.starts_with("Heap ") && !s.starts_with("Arena ") && !s.starts_with("`@"))
-            .flat_map(|s| [s, "\n"])
-            .collect();
-        assert!(!snippet.trim().is_empty(), "empty extracted negative snippet for `{id}`");
+    let cases = [
+        (
+            "no_alloc_violation",
+            "E3201",
+            "@no_alloc\nfn bad_drag_alloc() -> [..]i64\n    return [1, 2, 3]\nend\n",
+        ),
+        ("arena_holds_arc", "E3101", "@arena\nstruct BadArenaNode\n    items: [..]i64\nend\n"),
+        (
+            "arena_escape_to_ref",
+            "E3102",
+            "@arena\nstruct TempNode\n    id: u32\nend\nref struct PersistentHolder\n    leaked: TempNode\nend\n",
+        ),
+        (
+            "readonly_append_mutation",
+            "E3202",
+            "@transactional\nfn commit_counter(current: i64, delta: i64) -> i64\n    return current + delta\nend\n@readonly_append\nfn bad_idle_mutate() -> i64\n    return commit_counter(1, 2)\nend\n",
+        ),
+        (
+            "sandbox_io_forbidden",
+            "E3203",
+            "import std.fs\n@sandbox\nfn bad_read() -> str\n    return fs.read_text(\"x.txt\")\nend\n",
+        ),
+    ];
 
-        let res =
-            compile_source(&format!("fixture_06_negative_{id}"), &format!("{src}\n{snippet}\n"));
-        assert!(res.is_err(), "expected negative test `{id}` to fail, got Ok\n{snippet}");
+    for (id, expected_code, snippet) in cases {
+        let err = compile_source(&format!("cap_negative_{id}"), snippet)
+            .err()
+            .unwrap_or_else(|| panic!("expected `{id}` to fail with {expected_code}"));
+        assert!(
+            err.diagnostics.items.iter().any(|d| d.code == expected_code),
+            "`{id}`: expected {expected_code}, got {:?}",
+            err.diagnostics.items
+        );
     }
 }
 
@@ -145,6 +158,9 @@ fn cli_hot_reload_runtime() {
 
 #[test]
 fn e2e_stdlib_math_io_and_custom_host_callbacks() {
+    use lunaria_stdlib::runtime::RuntimeError;
+    use std::sync::{Arc, Mutex};
+
     let src = r#"
 import std.math
 import std.io
@@ -164,7 +180,9 @@ pub fn main() -> i64
     return add_bonus(r, 25.0)
 end
 "#;
-    let mut rt = new_hot_reload_runtime();
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = lunaria_stdlib::runtime::HotReloadRuntime::new(lunaria_cli::LunariaCompiler);
+    lunaria_stdlib::register_stdlib_with_writer(rt.hosts_mut(), buf.clone());
     rt.register_host_fn("add_bonus", |call| {
         let a = call.arg_f64(0)?;
         let b = call.arg_f64(1)?;
@@ -175,18 +193,29 @@ end
     let res = rt.execute("host_demo", 0).expect("execute host");
     // sqrt(81.0) = 9.0, pow(2.0, 3.0) = 8.0 -> r = 17 -> add_bonus(17, 25) = 42
     assert_eq!((res.status, res.r0), (lunaria_vm::VmStatus::Ok, Some(42)));
+    let printed = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert_eq!(printed, "4217\ntrue\nok\n\n");
 
-    // Verify suffixed names and unsupported argument types are rejected at compile time.
+    // Verify suffixed names and unsupported argument types are rejected with exact error codes.
     let bad_suffixed_io =
         "import std.io\npub fn main() -> i64\n    io.println_f64(1.0)\n    return 0\nend\n";
-    assert!(rt.compile_module("bad_suffix_io", bad_suffixed_io, Capabilities::default()).is_err());
     let bad_suffixed_math =
         "import std.math\npub fn main() -> f32\n    return math.abs_f32(-1.0)\nend\n";
-    assert!(
-        rt.compile_module("bad_suffix_math", bad_suffixed_math, Capabilities::default()).is_err()
-    );
     let bad_type = "import std.io\nstruct S\n    x: i64\nend\npub fn main() -> i64\n    io.println(S{ x = 1 })\n    return 0\nend\n";
-    assert!(rt.compile_module("bad_type", bad_type, Capabilities::default()).is_err());
+    for (name, bad_src, expected_code) in [
+        ("bad_suffix_io", bad_suffixed_io, "E4001"),
+        ("bad_suffix_math", bad_suffixed_math, "E4001"),
+        ("bad_type", bad_type, "E3001"),
+    ] {
+        match rt.compile_module(name, bad_src, Capabilities::default()).unwrap_err() {
+            RuntimeError::Compile(ce) => assert!(
+                ce.diagnostics.iter().any(|d| d.code == expected_code),
+                "{name}: expected {expected_code}, got {:?}",
+                ce.diagnostics
+            ),
+            other => panic!("{name}: expected compile error, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -667,4 +696,60 @@ end
     assert!(!text_s.contains("scoring.luna"), "{text_s}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_cli_entry_flag_and_corrupted_lbc_human_and_json() {
+    let dir = std::env::temp_dir().join(format!("lunaria_p1_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("multi_entry.luna");
+    fs::write(
+        &src,
+        "pub fn main() -> i64\n    return 1\nend\npub fn alt_entry() -> i64\n    return 77\nend\n",
+    )
+    .unwrap();
+
+    let out_lbc = dir.join("multi_entry.lbc");
+    let build = run_lunac(
+        &["build", src.to_str().unwrap(), "-o", out_lbc.to_str().unwrap(), "--json"],
+        true,
+    );
+    assert_eq!(build["status"], "ok");
+
+    // 1. `lunac run --entry <fn>` executes the requested entry function (by name for .luna, by index for .lbc).
+    let run_alt_src =
+        run_lunac(&["run", src.to_str().unwrap(), "--entry", "alt_entry", "--json"], true);
+    assert_eq!(run_alt_src["status"], "OK");
+    assert_eq!(run_alt_src["result"], 77);
+
+    let run_alt_lbc =
+        run_lunac(&["run", out_lbc.to_str().unwrap(), "--entry", "2", "--json"], true);
+    assert_eq!(run_alt_lbc["status"], "OK");
+    assert_eq!(run_alt_lbc["result"], 77);
+
+    // 2. Corrupted .lbc reports clean errors in both human and --json modes.
+    let mut bad_bytes = fs::read(&out_lbc).unwrap();
+    let mid = bad_bytes.len() / 2;
+    bad_bytes[mid] ^= 0xFF;
+    let bad_lbc = dir.join("corrupt.lbc");
+    fs::write(&bad_lbc, &bad_bytes).unwrap();
+
+    let json_err = run_lunac(&["run", bad_lbc.to_str().unwrap(), "--json"], false);
+    assert_eq!(json_err["kind"], "decode");
+    assert!(
+        json_err["message"].as_str().is_some_and(|m| m.contains("ChecksumMismatch")),
+        "got: {json_err}"
+    );
+
+    let human_out = Command::new(env!("CARGO_BIN_EXE_lunac"))
+        .args(["run", bad_lbc.to_str().unwrap()])
+        .output()
+        .expect("spawn lunac");
+    assert!(!human_out.status.success());
+    let stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(stderr.contains("ChecksumMismatch"), "stderr={stderr}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

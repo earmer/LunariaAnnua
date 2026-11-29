@@ -436,6 +436,36 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn type_arc_mask(&self, ty: &Type) -> u8 {
+        match ty {
+            Type::DynArray(_)
+            | Type::Map {
+                ..
+            }
+            | Type::RefStruct(_)
+            | Type::Slice(_) => 1,
+            Type::Struct(id) => self.struct_arc_mask(*id),
+            Type::Optional(inner) => self.type_arc_mask(inner).wrapping_shl(1),
+            _ => 0,
+        }
+    }
+
+    fn struct_arc_mask(&self, id: crate::types::TypeDefId) -> u8 {
+        let Some(s) = self.checked.get_struct(id) else {
+            return 0;
+        };
+        let mut mask = 0u8;
+        let mut off = 0u8;
+        for f in &s.fields {
+            let fmask = self.type_arc_mask(&f.ty);
+            if off < 8 && fmask != 0 {
+                mask |= fmask.wrapping_shl(u32::from(off));
+            }
+            off = off.saturating_add(self.type_slots(&f.ty).max(1));
+        }
+        mask
+    }
+
     fn field_offset(&self, ty: &Type, name: &str) -> Option<(u8, u8)> {
         let id = match ty {
             Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
@@ -1148,6 +1178,7 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::ArcHandle),
                         InstOp::ArrayNew {
                             elem_slots: et.slots().max(1),
+                            child_mask: self.type_arc_mask(&elem),
                         },
                     )
                     .1
@@ -1410,6 +1441,7 @@ impl<'a> Lowerer<'a> {
                             Some(IrType::ArcHandle),
                             InstOp::ArrayNew {
                                 elem_slots: et.slots().max(1),
+                                child_mask: self.type_arc_mask(elem),
                             },
                         )
                         .1
@@ -1683,9 +1715,10 @@ impl<'a> Lowerer<'a> {
                         let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
                             return Ok(false);
                         };
+                        let was_nil = self.emit_is_zero(map);
                         self.emit_general_map_insert(map, kvals, vvals, *key_ty == Type::Str);
-                        // Write back `map` in case it was initialized from `nil` (0) on first insert.
-                        self.writeback_collection_place(object, map)?;
+                        // Write back `map` only when it was initialized from `nil` (0) on first insert.
+                        self.writeback_collection_place_if_nil(object, map, was_nil)?;
                         return Ok(true);
                     }
                     if let Type::Slice(elem) = self.expr_type(object) {
@@ -3093,6 +3126,12 @@ impl<'a> Lowerer<'a> {
                     return Ok(Some(map));
                 }
                 let entry_w = self.type_slots(&key_ty) + self.type_slots(&val_ty).max(1);
+                let key_slots = self.type_slots(&key_ty);
+                let val_mask = if key_slots < 8 {
+                    self.type_arc_mask(&val_ty).wrapping_shl(u32::from(key_slots))
+                } else {
+                    0
+                };
                 let map = self
                     .func
                     .push_inst(
@@ -3100,6 +3139,7 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::ArcHandle),
                         InstOp::ArrayNew {
                             elem_slots: entry_w,
+                            child_mask: val_mask,
                         },
                     )
                     .1
@@ -3138,6 +3178,7 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::ArcHandle),
                         InstOp::ArrayNew {
                             elem_slots: et.slots().max(1),
+                            child_mask: self.type_arc_mask(&elem),
                         },
                     )
                     .1
@@ -3205,6 +3246,7 @@ impl<'a> Lowerer<'a> {
                         };
                         vec![v]
                     };
+                    let was_nil = self.emit_is_zero(arr);
                     self.func.push_inst(
                         self.cur_bb,
                         None,
@@ -3213,7 +3255,7 @@ impl<'a> Lowerer<'a> {
                             vals,
                         },
                     );
-                    self.writeback_collection_place(object, arr)?;
+                    self.writeback_collection_place_if_nil(object, arr, was_nil)?;
                     return Ok(Some(self.emit_const_i64(0)));
                 }
                 // `arena_alloc(StructLit)` or `arena_alloc(existing_arena_struct)`
@@ -3801,11 +3843,61 @@ impl<'a> Lowerer<'a> {
         Ok(true)
     }
 
+    fn emit_is_zero(&mut self, val: ValId) -> ValId {
+        let zero = self.emit_const_i64(0);
+        self.func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::Eq,
+                    lhs: val,
+                    rhs: zero,
+                },
+            )
+            .1
+            .unwrap()
+    }
+
+    fn writeback_collection_place_if_nil(
+        &mut self,
+        place_ast: AstId,
+        handle: ValId,
+        was_nil: ValId,
+    ) -> Result<(), String> {
+        let wb_bb = self.func.new_block();
+        let done_bb = self.func.new_block();
+        self.func.set_term(
+            self.cur_bb,
+            Terminator::Branch {
+                cond: was_nil,
+                then_bb: wb_bb,
+                then_args: Vec::new(),
+                else_bb: done_bb,
+                else_args: Vec::new(),
+            },
+        );
+        self.cur_bb = wb_bb;
+        let wrote_back = self.writeback_collection_place(place_ast, handle)?;
+        if wrote_back {
+            self.func.push_inst(self.cur_bb, None, InstOp::Release(handle));
+        }
+        self.func.set_term(
+            self.cur_bb,
+            Terminator::Jump {
+                target: done_bb,
+                args: Vec::new(),
+            },
+        );
+        self.cur_bb = done_bb;
+        Ok(())
+    }
+
     fn writeback_collection_place(
         &mut self,
         place_ast: AstId,
         handle: ValId,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(place_ast) {
             if let Some(obj) = self.lower_expr(base_ast)? {
                 let op = if is_arena {
@@ -3822,8 +3914,9 @@ impl<'a> Lowerer<'a> {
                     }
                 };
                 self.func.push_inst(self.cur_bb, None, op);
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if let AstNode::FieldAccess {
             object,
@@ -3863,9 +3956,10 @@ impl<'a> Lowerer<'a> {
                         val: handle,
                     },
                 );
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn lower_any_vals(&mut self, expr_id: AstId, ty: &Type) -> Result<Option<Vec<ValId>>, String> {
@@ -3998,6 +4092,7 @@ impl<'a> Lowerer<'a> {
                     Some(IrType::ArcHandle),
                     InstOp::ArcAlloc {
                         size_bytes,
+                        child_mask: self.struct_arc_mask(id),
                     },
                 )
                 .1

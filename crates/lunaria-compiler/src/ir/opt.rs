@@ -721,9 +721,16 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
             // Emit Retain when storing an ARC handle into a container/field.
             match &inst.op {
                 InstOp::ArrayPush {
+                    arr,
                     vals,
-                    ..
                 } => {
+                    if let Some(def_id) = func.val_defs.get(arr.0 as usize).copied()
+                        && let Some(def_inst) = func.insts.get(def_id.0 as usize)
+                        && matches!(def_inst.op, InstOp::ConstI64(0))
+                        && !owned_vals.iter().any(|&(v, _)| v == *arr)
+                    {
+                        owned_vals.push((*arr, bb));
+                    }
                     for &v in vals {
                         if func.val_types[v.0 as usize].is_arc() {
                             let r = InstId(func.insts.len() as u32);
@@ -887,36 +894,60 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
     }
 
     // 2. Insert Retain (for returned borrowed params) and Release (for non-returned owned vals
-    //    whose defining block dominates this Return block and that were not released locally).
+    //    whose defining block dominates this Return block, or on Jump edges exiting def_bb's scope).
     for b in 0..num_blocks {
-        let Terminator::Return {
-            ref vals,
-        } = func.blocks[b].term
-        else {
-            continue;
-        };
-        let returned: HashSet<ValId> = vals.iter().copied().collect();
         let bb = BlockId(b as u32);
-        for &rv in &returned {
-            if borrowed_params.contains(&rv) {
-                func.push_inst(bb, None, InstOp::Retain(rv));
+        match func.blocks[b].term.clone() {
+            Terminator::Return {
+                vals,
+            } => {
+                let returned: HashSet<ValId> = vals.iter().copied().collect();
+                for &rv in &returned {
+                    if borrowed_params.contains(&rv) {
+                        func.push_inst(bb, None, InstOp::Retain(rv));
+                    }
+                }
+                for &(ov, def_bb) in &owned_vals {
+                    if !released_locally.contains(&ov)
+                        && !returned.contains(&ov)
+                        && dom.dominates(def_bb, bb)
+                    {
+                        func.push_inst(bb, None, InstOp::Release(ov));
+                    }
+                }
+                for &(sv, def_bb) in &owned_strs {
+                    if !released_strs_locally.contains(&sv[0])
+                        && !returned.contains(&sv[0])
+                        && dom.dominates(def_bb, bb)
+                    {
+                        func.push_inst(bb, None, InstOp::StrRelease(sv));
+                    }
+                }
             }
-        }
-        for &(ov, def_bb) in &owned_vals {
-            if !released_locally.contains(&ov)
-                && !returned.contains(&ov)
-                && dom.dominates(def_bb, bb)
-            {
-                func.push_inst(bb, None, InstOp::Release(ov));
+            Terminator::Jump {
+                target,
+                args,
+            } => {
+                for &(ov, def_bb) in &owned_vals {
+                    if !released_locally.contains(&ov)
+                        && !args.contains(&ov)
+                        && dom.dominates(def_bb, bb)
+                        && (!dom.dominates(def_bb, target) || target == def_bb)
+                    {
+                        func.push_inst(bb, None, InstOp::Release(ov));
+                    }
+                }
+                for &(sv, def_bb) in &owned_strs {
+                    if !released_strs_locally.contains(&sv[0])
+                        && !args.contains(&sv[0])
+                        && dom.dominates(def_bb, bb)
+                        && (!dom.dominates(def_bb, target) || target == def_bb)
+                    {
+                        func.push_inst(bb, None, InstOp::StrRelease(sv));
+                    }
+                }
             }
-        }
-        for &(sv, def_bb) in &owned_strs {
-            if !released_strs_locally.contains(&sv[0])
-                && !returned.contains(&sv[0])
-                && dom.dominates(def_bb, bb)
-            {
-                func.push_inst(bb, None, InstOp::StrRelease(sv));
-            }
+            _ => {}
         }
     }
 }
@@ -1015,6 +1046,11 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.op, InstOp::StructInit { .. } | InstOp::FieldGet { .. })),
             "SROA should eliminate StructInit and FieldGet"
+        );
+        let add_inst = f.insts[sum.0 as usize].op.clone();
+        assert!(
+            matches!(add_inst, InstOp::BinOp { op: BinOp::Add, lhs, rhs, .. } if lhs == x && rhs == y),
+            "SROA should forward scalar fields x and y directly into Add, got {add_inst:?}"
         );
     }
 
@@ -1115,19 +1151,17 @@ mod tests {
 
         optimize(&mut f);
 
-        // Preheader must contain ArrHdr and a hoisted BoundsCheck.
-        assert!(
-            f.blocks[pre.0 as usize]
-                .insts
-                .iter()
-                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrHdr { .. }))
-        );
-        assert!(
-            f.blocks[pre.0 as usize]
-                .insts
-                .iter()
-                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. }))
-        );
+        // Preheader must contain ArrHdr strictly before the hoisted BoundsCheck.
+        let pre_insts = &f.blocks[pre.0 as usize].insts;
+        let hdr_pos = pre_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrHdr { .. }))
+            .expect("ArrHdr in preheader");
+        let bce_pos = pre_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::BoundsCheck { .. }))
+            .expect("BoundsCheck in preheader");
+        assert!(hdr_pos < bce_pos, "ArrHdr ({hdr_pos}) must precede BoundsCheck ({bce_pos})");
         // Loop body must have 0 BoundsCheck and 0 Retain/Release, using ArrGet1Raw/ArrSet1Raw.
         assert!(!f.blocks[hdr.0 as usize].insts.iter().any(|&id| matches!(
             f.insts[id.0 as usize].op,
@@ -1261,6 +1295,7 @@ mod tests {
                 Some(IrType::ArcHandle),
                 InstOp::ArrayNew {
                     elem_slots: 1,
+                    child_mask: 0,
                 },
             )
             .1
@@ -1287,18 +1322,23 @@ mod tests {
         );
 
         optimize(&mut f);
-        // then_bb must Retain(inner) before ArrayPush AND Release(inner) before Return.
+        // then_bb must Retain(inner) strictly before ArrayPush AND Release(inner) strictly after ArrayPush.
+        let then_insts = &f.blocks[then_bb.0 as usize].insts;
+        let retain_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Retain(v) if v == inner))
+            .expect("Retain(inner) in then_bb");
+        let push_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::ArrayPush { .. }))
+            .expect("ArrayPush in then_bb");
+        let release_pos = then_insts
+            .iter()
+            .position(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == inner))
+            .expect("Release(inner) in then_bb");
         assert!(
-            f.blocks[then_bb.0 as usize]
-                .insts
-                .iter()
-                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Retain(v) if v == inner))
-        );
-        assert!(
-            f.blocks[then_bb.0 as usize]
-                .insts
-                .iter()
-                .any(|&id| matches!(f.insts[id.0 as usize].op, InstOp::Release(v) if v == inner))
+            retain_pos < push_pos && push_pos < release_pos,
+            "expected Retain ({retain_pos}) < ArrayPush ({push_pos}) < Release ({release_pos})"
         );
         // else_bb must NOT Release(inner) because then_bb does not dominate else_bb!
         assert!(

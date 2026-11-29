@@ -316,9 +316,9 @@ _Static_assert(
 uint32_t lunaria_vm_run(VmContext *ctx);
 
 /* Rust runtime helper functions called by the C99 dispatch kernel (cold/alloc paths) */
-uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint64_t *out_ptr);
+uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint8_t child_mask, uint64_t *out_ptr);
 void     lunaria_rt_arc_drop(VmContext *ctx, ArcHeader *hdr);
-uint32_t lunaria_rt_array_new(VmContext *ctx, uint8_t width, uint64_t *out_ptr);
+uint32_t lunaria_rt_array_new(VmContext *ctx, uint8_t width, uint8_t child_mask, uint64_t *out_ptr);
 uint32_t lunaria_rt_array_push(VmContext *ctx, uint64_t obj, const uint64_t *slots, uint8_t width);
 uint32_t lunaria_rt_map_new(VmContext *ctx, uint8_t key_kind, uint8_t val_width, uint64_t *out_ptr);
 uint32_t lunaria_rt_map_insert_u64(VmContext *ctx, uint64_t obj, uint64_t key, const uint64_t *val);

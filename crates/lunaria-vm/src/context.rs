@@ -157,6 +157,7 @@ unsafe fn with_ctx_out(
 pub unsafe extern "C" fn lunaria_rt_arc_alloc(
     ctx: *mut VmContext,
     size: u64,
+    child_mask: u8,
     out_ptr: *mut u64,
 ) -> u32 {
     // SAFETY: caller upholds `ctx` and `out_ptr` validity.
@@ -166,6 +167,9 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
             let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
             let ptr = heap.try_alloc_zeroed(byte_len).ok_or(STATUS_TRAP_OOM)?;
+            if child_mask != 0 {
+                heap.set_drop_mask(ptr, u64::from(child_mask));
+            }
             Ok(ptr as usize as u64)
         })
     }
@@ -194,6 +198,7 @@ pub unsafe extern "C" fn lunaria_rt_arc_drop(ctx: *mut VmContext, hdr: *mut ArcH
 pub unsafe extern "C" fn lunaria_rt_array_new(
     ctx: *mut VmContext,
     width: u8,
+    child_mask: u8,
     out: *mut u64,
 ) -> u32 {
     if width == 0 {
@@ -204,6 +209,9 @@ pub unsafe extern "C" fn lunaria_rt_array_new(
         with_ctx_out(ctx, out, |c| {
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
             let ptr = heap.try_alloc_array(width).ok_or(STATUS_TRAP_OOM)?;
+            if child_mask != 0 {
+                heap.set_drop_mask(ptr, u64::from(child_mask));
+            }
             Ok(ptr as usize as u64)
         })
     }

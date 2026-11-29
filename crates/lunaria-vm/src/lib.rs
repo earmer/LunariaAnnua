@@ -620,10 +620,38 @@ mod tests {
                 halt(),
             ],
         );
+        // First verify exact formatted string bytes on a single formatting pass before the 10k loop.
+        let check_mod = Module::new(
+            vec![],
+            vec![std::f64::consts::PI.to_bits()],
+            vec![
+                imm(0, 9999),
+                imm(2, 255),
+                ad(LoadConst, 3, 0),
+                abc(FmtNew, 4, 0, 0),
+                abc(FmtPush, 4, 2, FMT_KIND_I64),
+                Instruction(spec_hex),
+                abc(FmtPush, 4, 3, FMT_KIND_F64),
+                Instruction(spec_f64),
+                abc(FmtPush, 4, 0, FMT_KIND_I64),
+                Instruction(spec_plain),
+                abc(FmtPush, 4, 2, FMT_KIND_I64),
+                Instruction(spec_hex),
+                abc(FmtFinish, 6, 4, 0),
+                abc(StrLen, 8, 6, 0),
+                halt(),
+            ],
+        );
+        let mut check_vm = Vm::new(&check_mod);
+        assert_eq!(check_vm.run(0), VmStatus::Ok);
+        let formatted = LunaStr::from_slots(&[check_vm.reg(6).unwrap(), check_vm.reg(7).unwrap()]);
+        assert_eq!(formatted.as_str(check_vm.arc_heap()), Some("0x00ff3.1499990x00ff"));
+        assert_eq!(check_vm.reg(8), Some(20));
+
         let mut vm = Vm::new(&module);
         assert_eq!(vm.run(0), VmStatus::Ok);
         assert_eq!(vm.reg(0), Some(10_000));
-        assert!(vm.reg(8).unwrap() > 14);
+        assert_eq!(vm.reg(8), Some(20));
         assert_eq!(vm.arc_live_count(), 0);
     }
 
@@ -715,5 +743,193 @@ mod tests {
             VmStatus::TrapOob,
         );
         assert_eq!(vm.arc_heap().live_fmt_builders(), 0);
+    }
+
+    fn seal_lbc_payload(payload: Vec<u8>) -> Vec<u8> {
+        let mut out = payload;
+        let sum = crate::bytecode::crc32(&out);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn p0_lbc_decoder_oom_bombs_trailing_bytes_and_structural_validation() {
+        use crate::bytecode::DebugInfo;
+
+        // 1. Crafted ~28-40B valid-CRC32 payload with u32::MAX counts must return Err(UnexpectedEof), never OOM.
+        for (flags, extra) in
+            [(0_u16, vec![]), (LBC_FLAG_HAS_HOST_IMPORTS, u32::MAX.to_le_bytes().to_vec())]
+        {
+            let mut p = Vec::new();
+            p.extend_from_slice(&LBC_MAGIC.to_be_bytes());
+            p.extend_from_slice(&LBC_VERSION.to_le_bytes());
+            p.extend_from_slice(&flags.to_le_bytes());
+            if flags == 0 {
+                p.extend_from_slice(&u32::MAX.to_le_bytes()); // func_count = u32::MAX
+            } else {
+                p.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            p.extend_from_slice(&0_u32.to_le_bytes()); // const_count
+            p.extend_from_slice(&0_u32.to_le_bytes()); // code_count
+            p.extend_from_slice(&extra);
+            let bytes = seal_lbc_payload(p);
+            assert!(bytes.len() <= 40);
+            assert_eq!(Module::decode(&bytes), Err(DecodeError::UnexpectedEof));
+        }
+
+        // 2. Crafted ~36B valid-CRC32 payload with LBC_FLAG_HAS_DEBUG_INFO and uleb32(u32::MAX) line_count.
+        {
+            let mut p = Vec::new();
+            p.extend_from_slice(&LBC_MAGIC.to_be_bytes());
+            p.extend_from_slice(&LBC_VERSION.to_le_bytes());
+            p.extend_from_slice(&LBC_FLAG_HAS_DEBUG_INFO.to_le_bytes());
+            p.extend_from_slice(&0_u32.to_le_bytes());
+            p.extend_from_slice(&0_u32.to_le_bytes());
+            p.extend_from_slice(&0_u32.to_le_bytes());
+            p.extend_from_slice(&0_u32.to_le_bytes()); // files = 0
+            p.extend_from_slice(&0_u32.to_le_bytes()); // func_names = 0
+            p.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]); // line_count = u32::MAX
+            let bytes = seal_lbc_payload(p);
+            assert!(bytes.len() <= 40);
+            assert_eq!(Module::decode(&bytes), Err(DecodeError::UnexpectedEof));
+        }
+
+        // 3. Valid-CRC32 trailing garbage -> DecodeError::TrailingBytes.
+        {
+            let valid = Module::new(vec![], vec![], vec![halt()]).encode();
+            let mut payload = valid[..valid.len() - 4].to_vec();
+            payload.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+            let bytes = seal_lbc_payload(payload);
+            assert_eq!(Module::decode(&bytes), Err(DecodeError::TrailingBytes));
+        }
+
+        // 4. Out-of-range function entry_pc -> InvalidFunctionEntryPc.
+        {
+            let bad_fn = Module::new(vec![fn_meta(5, 0, 1)], vec![], vec![halt()]).encode();
+            assert_eq!(
+                Module::decode(&bad_fn),
+                Err(DecodeError::InvalidFunctionEntryPc {
+                    fn_index: 0,
+                    entry_pc: 5,
+                    code_len: 1,
+                })
+            );
+        }
+
+        // 5. Out-of-range debug line_table file_id -> InvalidDebugFileId.
+        {
+            let mut dbg = DebugInfo::default();
+            dbg.files.push("main.luna".to_owned());
+            dbg.func_names.push("main".to_owned());
+            dbg.push_line(0, 3, 10);
+            let bad_dbg = Module::new(vec![fn_meta(0, 0, 1)], vec![], vec![halt()])
+                .with_debug(Some(dbg))
+                .encode();
+            assert_eq!(
+                Module::decode(&bad_dbg),
+                Err(DecodeError::InvalidDebugFileId {
+                    line_index: 0,
+                    file_id: 3,
+                    files_len: 1,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn p0_vm_traps_reclaim_all_arc_objects_and_enforce_opcode_bounds() {
+        // 1. Recursion exceeding MAX_CALL_DEPTH with live ARC objects -> TrapOob + arc_live_count() == 0.
+        let rec_mod = Module::new(
+            vec![fn_meta(0, 0, 4)],
+            vec![16],
+            vec![
+                ad(LoadConst, 0, 0),
+                abc(ArcAlloc, 1, 0, 0),
+                abc(Call, 2, 0, 2),
+                abc(Release, 1, 0, 0),
+                halt(),
+            ],
+        );
+        let mut rec_vm = Vm::new(&rec_mod);
+        assert_eq!(rec_vm.run(0), VmStatus::TrapOob);
+        assert_eq!(rec_vm.arc_live_count(), 0);
+        // Reusing the trapped VM works cleanly.
+        assert_eq!(rec_vm.run(0), VmStatus::TrapOob);
+        assert_eq!(rec_vm.arc_live_count(), 0);
+
+        // 2. Panicking host callback with live Array, Map, ArcAlloc, and >14B LunaStr -> TrapOob + 0 leaks.
+        let spec_plain = FmtSpec::default().pack();
+        let panic_mod = Module::new(
+            vec![fn_meta(0, 0, 16)],
+            vec![32, 123_456_789_012_345_i64 as u64],
+            vec![
+                ad(LoadConst, 0, 0),
+                abc(ArcAlloc, 1, 0, 0), // live ref struct
+                abc(ArrayNew, 2, 1, 0), // live array
+                abc(MapNew, 3, 1, 0),   // live map
+                abc(FmtNew, 4, 0, 0),   // live fmt builder
+                abc(FmtPush, 4, 1, FMT_KIND_I64),
+                Instruction(spec_plain),
+                abc(FmtPush, 4, 1, FMT_KIND_I64),
+                Instruction(spec_plain),
+                abc(FmtFinish, 5, 4, 0), // live >14B heap LunaStr (30 bytes)
+                ad(CallHost, 7, 0),      // panics!
+                halt(),
+            ],
+        )
+        .with_host_imports(vec!["boom".to_owned()]);
+        let mut reg = HostRegistry::new();
+        reg.register("boom", |_| panic!("simulated host panic"));
+        let mut pvm = Vm::new(&panic_mod);
+        pvm.bind_hosts(&reg).unwrap();
+        assert_eq!(pvm.run(0), VmStatus::TrapOob);
+        assert_eq!(pvm.arc_live_count(), 0);
+        assert_eq!(pvm.arc_heap().live_fmt_builders(), 0);
+
+        // 3. OP_STR_SLICE OOB and non-UTF-8 boundary indices -> TrapOob + 0 leaks.
+        let utf8_long = "🦀_lunaria_heap_utf8_string"; // '🦀' is bytes 0..4
+        let slice_mod = Module::new(
+            vec![],
+            vec![],
+            vec![
+                imm(2, 1), // mid-codepoint of '🦀'!
+                imm(3, 4),
+                abc(StrSlice, 4, 0, 2),
+                halt(),
+            ],
+        );
+        let mut svm = Vm::new(&slice_mod);
+        let [lo, hi] = LunaStr::from_str(utf8_long, svm.arc_heap_mut()).slots();
+        svm.set_reg(0, lo);
+        svm.set_reg(1, hi);
+        assert_eq!(svm.run(0), VmStatus::TrapOob);
+        assert_eq!(svm.arc_live_count(), 0);
+
+        let oob_slice_mod = Module::new(
+            vec![],
+            vec![],
+            vec![
+                imm(2, 0),
+                imm(3, 999), // OOB end!
+                abc(StrSlice, 4, 0, 2),
+                halt(),
+            ],
+        );
+        let mut ovm = Vm::new(&oob_slice_mod);
+        let [lo2, hi2] = LunaStr::from_str(utf8_long, ovm.arc_heap_mut()).slots();
+        ovm.set_reg(0, lo2);
+        ovm.set_reg(1, hi2);
+        assert_eq!(ovm.run(0), VmStatus::TrapOob);
+        assert_eq!(ovm.arc_live_count(), 0);
+
+        // 4. OP_CTX_POP underflow (TrapOob) and OP_CTX_PUSH overflow (TrapOom).
+        run_code(vec![abc(CtxPop, 0, 0, 0), halt()], VmStatus::TrapOob);
+
+        let mut push_code = Vec::new();
+        for _ in 0..(crate::vm::DEFAULT_CTX_CAP + 1) {
+            push_code.push(abc(CtxPush, 0, 0, 0));
+        }
+        push_code.push(halt());
+        run_code(push_code, VmStatus::TrapOom);
     }
 }

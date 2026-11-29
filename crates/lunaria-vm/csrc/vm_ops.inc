@@ -398,9 +398,10 @@ OP_BEGIN(OP_ARC_ALLOC, op_arc_alloc)
     uint32_t insn = *pc;
     uint8_t a = LUNARIA_INSN_A(insn);
     uint8_t b = LUNARIA_INSN_B(insn);
+    uint8_t c = LUNARIA_INSN_C(insn);
     REG_CHECK(a >= regs_left || b >= regs_left);
     uint64_t ptr = 0u;
-    uint32_t st = lunaria_rt_arc_alloc(ctx, base[b], &ptr);
+    uint32_t st = lunaria_rt_arc_alloc(ctx, base[b], c, &ptr);
     if (LUNARIA_UNLIKELY(st != STATUS_OK)) {
         TRAP_EXIT(st);
     }
@@ -584,9 +585,9 @@ OP_END()
 
 OP_BEGIN(OP_ARRAY_NEW, op_array_new)
     uint32_t insn = *pc;
-    uint8_t a = LUNARIA_INSN_A(insn), width = LUNARIA_INSN_B(insn);
+    uint8_t a = LUNARIA_INSN_A(insn), width = LUNARIA_INSN_B(insn), mask = LUNARIA_INSN_C(insn);
     REG_CHECK(a >= regs_left);
-    uint32_t status = lunaria_rt_array_new(ctx, width, &base[a]);
+    uint32_t status = lunaria_rt_array_new(ctx, width, mask, &base[a]);
     if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
         return trap_exit(ctx, pc, base, fuel, status);
     }
@@ -602,7 +603,7 @@ OP_BEGIN(OP_ARRAY_PUSH, op_array_push)
     }
     uint64_t array = base[a];
     if (array == 0) {
-        uint32_t status = lunaria_rt_array_new(ctx, width, &array);
+        uint32_t status = lunaria_rt_array_new(ctx, width, 0u, &array);
         if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
             return trap_exit(ctx, pc, base, fuel, status);
         }
