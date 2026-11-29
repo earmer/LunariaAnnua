@@ -20,8 +20,18 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
-        if close_end {
-            self.expect(TokenKind::KwEnd, "E1027");
+        if close_end && !self.eat(TokenKind::KwEnd) {
+            if self.curr.kind == TokenKind::Eof && self.else_if_hint {
+                self.else_if_hint = false;
+                self.diagnostics.error(
+                    self.lexer.source(),
+                    "E1027",
+                    "expected `end` to close block (use `elseif` instead of `else if` to chain branches)",
+                    self.curr.span,
+                );
+            } else {
+                self.error_code("E1027");
+            }
         }
         let stmts = self.arena.alloc_list(&stmts);
         self.alloc_from(
@@ -141,15 +151,16 @@ impl<'a> Parser<'a> {
     fn parse_jump_stmt(&mut self, make: fn(Option<AstId>) -> AstNode) -> AstId {
         let start = self.curr.span;
         self.advance();
-        let value = if matches!(
-            self.curr.kind,
-            TokenKind::Semi
-                | TokenKind::KwEnd
-                | TokenKind::KwElse
-                | TokenKind::KwElif
-                | TokenKind::KwCase
-                | TokenKind::Eof
-        ) {
+        let value = if self.curr.newline_before
+            || matches!(
+                self.curr.kind,
+                TokenKind::Semi
+                    | TokenKind::KwEnd
+                    | TokenKind::KwElse
+                    | TokenKind::KwElif
+                    | TokenKind::KwCase
+                    | TokenKind::Eof
+            ) {
             None
         } else {
             Some(self.parse_expr())

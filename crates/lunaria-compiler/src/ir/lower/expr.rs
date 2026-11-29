@@ -161,83 +161,109 @@ impl<'a> Lowerer<'a> {
         &mut self,
         expr_id: AstId,
         object: AstId,
-        field: Symbol,
+        _field: Symbol,
     ) -> Result<Option<ValId>, String> {
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        if let Type::Module(target_mod) = obj_ty
-            && let Some(cinfo) = self.checked.module_consts.get(&(target_mod, fname.to_string()))
-        {
-            let saved_mod = self.mod_id;
-            let saved_module = self.module;
-            self.mod_id = target_mod;
-            self.module = self.graph.get(target_mod);
-            let res = self.lower_expr(cinfo.init);
-            self.mod_id = saved_mod;
-            self.module = saved_module;
-            return res;
-        }
-        if fname == "len"
-            && let Some(res) = self.try_lower_len_field(object, &obj_ty)?
-        {
-            return Ok(res);
-        }
-        let Some((off, slots)) = self.field_offset(&obj_ty, fname) else {
+        use crate::checker::FieldAccessKind;
+
+        let Some(kind) = self.checked.field_access_kind(self.mod_id, expr_id).cloned() else {
             return Ok(None);
         };
-        if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(expr_id) {
-            let Some(obj) = self.lower_expr(base_ast)? else {
-                return Ok(None);
-            };
-            let fty = lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
-            return Ok(Some(self.emit_mem_load(obj, off, is_arena, fty)));
+        match kind {
+            FieldAccessKind::EnumVariant {
+                tag,
+                ..
+            } => Ok(Some(self.emit_const_i64(i64::from(tag)))),
+            FieldAccessKind::ModuleConst {
+                module: target_mod,
+                name,
+            } => {
+                let Some(cinfo) = self.checked.module_consts.get(&(target_mod, name)) else {
+                    return Ok(None);
+                };
+                let saved_mod = self.mod_id;
+                let saved_module = self.module;
+                self.mod_id = target_mod;
+                self.module = self.graph.get(target_mod);
+                let res = self.lower_expr(cinfo.init);
+                self.mod_id = saved_mod;
+                self.module = saved_module;
+                res
+            }
+            FieldAccessKind::BuiltinLen => {
+                let obj_ty = self.expr_type(object);
+                Ok(self.try_lower_len_field(object, &obj_ty)?.flatten())
+            }
+            FieldAccessKind::StructField {
+                struct_ty,
+                field,
+            } => {
+                let Some((off, slots)) = self.field_offset(&struct_ty, &field) else {
+                    return Ok(None);
+                };
+                if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(expr_id) {
+                    let Some(obj) = self.lower_expr(base_ast)? else {
+                        return Ok(None);
+                    };
+                    let fty =
+                        lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
+                    return Ok(Some(self.emit_mem_load(obj, off, is_arena, fty)));
+                }
+                // Scalarized local struct field (`item.priority` or `a.p.y`) -> direct ValId (0 instructions!).
+                if let Some((oname, full_off)) = self.resolve_local_struct_field(expr_id)
+                    && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
+                {
+                    return Ok(vs.get(full_off as usize).copied());
+                }
+                // Array element field (`a[parent].priority`) -> ElemAddr + LoadOff!
+                if let AstNode::Index {
+                    object: arr_ast,
+                    index: idx_ast,
+                } = *self.module.arena.get(object)
+                    && matches!(self.expr_type(arr_ast), Type::DynArray(_))
+                {
+                    let Some(arr) = self.lower_expr(arr_ast)? else {
+                        return Ok(None);
+                    };
+                    let Some(idx) = self.lower_expr(idx_ast)? else {
+                        return Ok(None);
+                    };
+                    let ptr = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(IrType::Ptr),
+                            InstOp::ElemAddr {
+                                arr,
+                                idx,
+                                stride_slots: slots,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    let fty =
+                        lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
+                    return Ok(self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(fty),
+                            InstOp::LoadOff {
+                                ptr,
+                                slot_off: off,
+                            },
+                        )
+                        .1);
+                }
+                Ok(None)
+            }
+            FieldAccessKind::ModuleFn(_)
+            | FieldAccessKind::ModuleType(_)
+            | FieldAccessKind::Method(_)
+            | FieldAccessKind::OptionalField {
+                ..
+            }
+            | FieldAccessKind::ErrorMessage => Ok(None),
         }
-        // Scalarized local struct field (`item.priority` or `a.p.y`) -> direct ValId (0 instructions!).
-        if let Some((oname, full_off)) = self.resolve_local_struct_field(expr_id)
-            && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
-        {
-            return Ok(vs.get(full_off as usize).copied());
-        }
-        // Array element field (`a[parent].priority`) -> ElemAddr + LoadOff!
-        if let AstNode::Index {
-            object: arr_ast,
-            index: idx_ast,
-        } = *self.module.arena.get(object)
-            && matches!(self.expr_type(arr_ast), Type::DynArray(_))
-        {
-            let Some(arr) = self.lower_expr(arr_ast)? else {
-                return Ok(None);
-            };
-            let Some(idx) = self.lower_expr(idx_ast)? else {
-                return Ok(None);
-            };
-            let ptr = self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(IrType::Ptr),
-                    InstOp::ElemAddr {
-                        arr,
-                        idx,
-                        stride_slots: slots,
-                    },
-                )
-                .1
-                .unwrap();
-            let fty = lower_type(self.checked, &self.expr_type(expr_id)).unwrap_or(IrType::I64);
-            return Ok(self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(fty),
-                    InstOp::LoadOff {
-                        ptr,
-                        slot_off: off,
-                    },
-                )
-                .1);
-        }
-        Ok(None)
     }
 
     fn lower_binop(&mut self, op: BinOp, lhs: AstId, rhs: AstId) -> Result<Option<ValId>, String> {

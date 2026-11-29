@@ -528,3 +528,36 @@ end
 "#;
     assert_eq!(run_source(src), 42);
 }
+
+#[test]
+fn enum_variant_path_standalone_and_in_value_and_ref_structs() {
+    let src = r#"
+enum Color
+    Red
+    Green
+    Blue
+end
+
+struct ValHolder
+    c: Color
+    x: i64
+end
+
+ref struct RefHolder
+    c: Color
+    x: i64
+end
+
+pub fn main() -> i64
+    let standalone: Color = Color.Blue
+    let vh = ValHolder { c = Color.Green, x = 10 }
+    let rh = RefHolder { c = Color.Red, x = 20 }
+    var sum = 0
+    if standalone == Color.Blue then sum += 100 end
+    if vh.c == Color.Green then sum += vh.x end
+    if rh.c == Color.Red then sum += rh.x end
+    return sum
+end
+"#;
+    assert_eq!(run_source(src), 130);
+}

@@ -7,6 +7,8 @@ use crate::span::{Span, Symbol};
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    /// `true` if at least one newline (`\n`) occurred in the trivia preceding this token.
+    pub newline_before: bool,
 }
 
 /// Binary operator kind.

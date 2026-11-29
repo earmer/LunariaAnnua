@@ -474,3 +474,66 @@ fn parse_canonical_sandbox_panel_view_zero_diagnostics() {
     assert_eq!(count_nodes(&res, |n| matches!(n, AstNode::StructLit { .. })), 2);
     assert_eq!(count_nodes(&res, |n| matches!(n, AstNode::TrailingBlock { .. })), 3);
 }
+
+#[test]
+fn parse_else_with_nested_if_and_trailing_stmts() {
+    let res = parse_ok(
+        r#"
+        fn check(a: bool, b: bool) -> i64
+            var out = 0
+            if a then
+                out = 1
+            else
+                if b then
+                    out = 2
+                end
+                out += 10
+            end
+            return out
+        end
+        "#,
+    );
+    assert_eq!(count_nodes(&res, |n| matches!(n, AstNode::If { .. })), 2);
+    assert_eq!(count_nodes(&res, |n| matches!(n, AstNode::Assign { .. })), 3);
+}
+
+#[test]
+fn parse_else_if_without_second_end_hints_elseif() {
+    let res =
+        parse("fn f(a: bool, b: bool)\n if a then\n  return\n else if b then\n  return\n end\nend");
+    assert!(res.diagnostics.has_errors());
+    let has_hint =
+        res.diagnostics.items.iter().any(|d| d.code == "E1027" && d.message.contains("elseif"));
+    assert!(has_hint, "expected E1027 elseif hint, got: {:?}", res.diagnostics.items);
+}
+
+#[test]
+fn parse_return_newline_disambiguation() {
+    let res = parse_ok(
+        r#"
+        fn f(a: bool) -> i64
+            if a then
+                return
+                -1
+            end
+            return -1
+        end
+        "#,
+    );
+    let mut bare_returns = 0usize;
+    let mut value_returns = 0usize;
+    for i in 0..res.arena.len() {
+        if let AstNode::Return {
+            value,
+        } = *res.arena.get(AstId(i as u32))
+        {
+            if value.is_some() {
+                value_returns += 1;
+            } else {
+                bare_returns += 1;
+            }
+        }
+    }
+    assert_eq!(bare_returns, 1);
+    assert_eq!(value_returns, 1);
+}

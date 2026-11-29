@@ -41,12 +41,9 @@ impl<'a> Parser<'a> {
             Some(self.parse_if_tail(elif_start))
         } else if self.eat(TokenKind::KwElse) {
             if self.curr.kind == TokenKind::KwIf {
-                let elif_start = self.curr.span;
-                self.advance();
-                Some(self.parse_if_tail(elif_start))
-            } else {
-                Some(self.parse_block_until_end())
+                self.else_if_hint = true;
             }
+            Some(self.parse_block_until_end())
         } else {
             self.expect(TokenKind::KwEnd, "E1049");
             None

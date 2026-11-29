@@ -103,6 +103,7 @@ pub struct Parser<'a> {
     arena: AstArena,
     diagnostics: Diagnostics,
     depth: usize,
+    else_if_hint: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -120,6 +121,7 @@ impl<'a> Parser<'a> {
             arena: AstArena::with_capacity(n, n),
             diagnostics,
             depth: 0,
+            else_if_hint: false,
         }
     }
 

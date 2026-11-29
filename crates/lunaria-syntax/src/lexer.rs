@@ -134,9 +134,18 @@ impl<'a> Lexer<'a> {
         TokenKind::Error
     }
 
-    fn skip_trivia(&mut self, diags: &mut Diagnostics) {
+    fn skip_trivia(&mut self, diags: &mut Diagnostics) -> bool {
+        let mut saw_newline = false;
         loop {
-            self.skip_while(|b| b.is_ascii_whitespace());
+            while let Some(b) = self.peek() {
+                if !b.is_ascii_whitespace() {
+                    break;
+                }
+                if b == b'\n' {
+                    saw_newline = true;
+                }
+                self.pos += 1;
+            }
             if self.eat_pair(b'-', b'-') || self.eat_pair(b'/', b'/') {
                 self.skip_while(|b| b != b'\n');
                 continue;
@@ -149,7 +158,10 @@ impl<'a> Lexer<'a> {
                         depth += 1;
                     } else if self.eat_pair(b'*', b'/') {
                         depth -= 1;
-                    } else if self.pos < self.src.len() {
+                    } else if let Some(b) = self.peek() {
+                        if b == b'\n' {
+                            saw_newline = true;
+                        }
                         self.pos += 1;
                     } else {
                         self.err(diags, start, "E0001", "unterminated block comment");
@@ -160,16 +172,18 @@ impl<'a> Lexer<'a> {
             }
             break;
         }
+        saw_newline
     }
 
     /// Scans and returns the next token.
     pub fn next_token(&mut self, diags: &mut Diagnostics) -> Token {
-        self.skip_trivia(diags);
+        let newline_before = self.skip_trivia(diags);
         let start = self.pos as u32;
         let Some(b) = self.peek() else {
             return Token {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start),
+                newline_before,
             };
         };
         self.pos += 1;
@@ -218,6 +232,7 @@ impl<'a> Lexer<'a> {
         Token {
             kind,
             span: Span::new(start, self.pos as u32),
+            newline_before,
         }
     }
 

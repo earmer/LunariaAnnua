@@ -111,6 +111,33 @@ pub struct ConstInfo {
     pub span: Span,
 }
 
+/// Explicit resolution of an `AstNode::FieldAccess` recorded by the type checker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FieldAccessKind {
+    StructField {
+        struct_ty: Type,
+        field: String,
+    },
+    EnumVariant {
+        enum_id: TypeDefId,
+        variant_idx: usize,
+        tag: u32,
+    },
+    ModuleFn(FnId),
+    ModuleType(Type),
+    ModuleConst {
+        module: ModuleId,
+        name: String,
+    },
+    BuiltinLen,
+    OptionalField {
+        struct_ty: Type,
+        field: String,
+    },
+    ErrorMessage,
+    Method(FnId),
+}
+
 /// Type-checked program metadata produced by [`check_program`].
 #[derive(Debug, Default)]
 pub struct CheckedProgram {
@@ -122,6 +149,7 @@ pub struct CheckedProgram {
     pub enum_map: HashMap<TypeDefId, usize>,
     pub expr_types: HashMap<(ModuleId, AstId), Type>,
     pub call_targets: HashMap<(ModuleId, AstId), FnId>,
+    pub field_accesses: HashMap<(ModuleId, AstId), FieldAccessKind>,
     /// Per-module top-level type symbols: `(ModuleId, name) -> Type`.
     pub module_types: HashMap<(ModuleId, String), Type>,
     /// Per-module top-level function symbols: `(ModuleId, name) -> FnId`.
@@ -146,6 +174,11 @@ impl CheckedProgram {
     /// Returns the inferred type of an AST node if recorded.
     pub fn expr_type(&self, module: ModuleId, id: AstId) -> Option<&Type> {
         self.expr_types.get(&(module, id))
+    }
+
+    /// Returns the resolved kind of a `FieldAccess` node if recorded.
+    pub fn field_access_kind(&self, module: ModuleId, id: AstId) -> Option<&FieldAccessKind> {
+        self.field_accesses.get(&(module, id))
     }
 
     /// Finds the `main` function in the entry module, if present.
