@@ -7,6 +7,18 @@ fn main() {
     let mut build = cc::Build::new();
     build.file("csrc/vm_dispatch.c").include("csrc").std("c11").warnings(true).extra_warnings(true);
 
+    if std::env::var("PROFILE").as_deref() == Ok("release") {
+        for flag in [
+            "-O3",
+            "-fno-math-errno",
+            "-fno-trapping-math",
+            "-fno-unwind-tables",
+            "-fno-asynchronous-unwind-tables",
+        ] {
+            build.flag_if_supported(flag);
+        }
+    }
+
     if std::env::var_os("LUNARIA_SANITIZE").is_some() {
         build.flag("-fsanitize=address,undefined").flag("-fno-omit-frame-pointer");
         println!("cargo:rustc-link-arg=-fsanitize=address,undefined");
