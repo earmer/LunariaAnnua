@@ -5,7 +5,7 @@
 //! - Slots `1 .. 1 + payload_slots`: payload slots of `T` (zero-filled when `None`).
 
 use super::{LoweredVal, Lowerer};
-use crate::ir::{BlockId, InstOp, IrType, ValId};
+use crate::ir::{BlockId, CmpOp, InstOp, IrType, ValId};
 use crate::types::Type;
 
 pub(super) struct OptVal {
@@ -90,6 +90,40 @@ impl<'a> Lowerer<'a> {
             payload,
             inner_ty: inner_ty.clone(),
         }
+    }
+
+    /// Emits `tag != 0` (`true` iff `opt` holds a value).
+    pub(super) fn opt_is_some(&mut self, opt: LoweredVal) -> Option<ValId> {
+        let (tag, _) = OptVal::unpack(opt)?;
+        let zero = self.emit_const_i64(0);
+        self.func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::Ne,
+                    lhs: tag,
+                    rhs: zero,
+                },
+            )
+            .1
+    }
+
+    /// Emits `tag == 0` (`true` iff `opt` is `nil`).
+    pub(super) fn opt_is_none(&mut self, opt: LoweredVal) -> Option<ValId> {
+        let (tag, _) = OptVal::unpack(opt)?;
+        let zero = self.emit_const_i64(0);
+        self.func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::Eq,
+                    lhs: tag,
+                    rhs: zero,
+                },
+            )
+            .1
     }
 
     /// Computes `(arc_mask, str_mask)` for `?inner_ty` by shifting `inner_ty`'s masks by

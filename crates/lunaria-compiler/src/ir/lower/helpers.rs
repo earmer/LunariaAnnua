@@ -334,6 +334,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Collects names of outer variables assigned inside `ast_id`.
+    ///
+    /// Exhaustively matches every `AstNode` variant (no `_ => {}` wildcard) so newly added
+    /// control-flow or statement constructs cannot silently skip loop-carried phi collection.
     pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut HashSet<String>) {
         match *self.module.arena.get(ast_id) {
             AstNode::Block {
@@ -345,47 +348,275 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::Assign {
                 target,
+                value,
                 ..
-            } => match *self.module.arena.get(target) {
-                AstNode::Ident(sym) => {
-                    out.insert(self.module.interner.resolve(sym).to_string());
-                }
-                AstNode::FieldAccess {
-                    object,
-                    ..
-                } => {
-                    if let AstNode::Ident(sym) = *self.module.arena.get(object) {
-                        out.insert(self.module.interner.resolve(sym).to_string());
+            } => {
+                let mut cur = target;
+                loop {
+                    match *self.module.arena.get(cur) {
+                        AstNode::Ident(sym) => {
+                            out.insert(self.module.interner.resolve(sym).to_string());
+                            break;
+                        }
+                        AstNode::FieldAccess {
+                            object,
+                            ..
+                        } => cur = object,
+                        _ => break,
                     }
                 }
-                _ => {}
-            },
+                self.collect_assigned_vars(value, out);
+            }
+            AstNode::VarDecl {
+                init,
+                ..
+            }
+            | AstNode::ConstDecl {
+                init,
+                ..
+            } => {
+                if let Some(id) = init {
+                    self.collect_assigned_vars(id, out);
+                }
+            }
+            AstNode::Return {
+                value,
+            }
+            | AstNode::Break {
+                value,
+            } => {
+                if let Some(id) = value {
+                    self.collect_assigned_vars(id, out);
+                }
+            }
+            AstNode::ExprStmt {
+                expr,
+            }
+            | AstNode::Try {
+                expr,
+            }
+            | AstNode::Cast {
+                expr,
+                ..
+            }
+            | AstNode::FormatPart {
+                expr,
+                ..
+            } => self.collect_assigned_vars(expr, out),
             AstNode::If {
+                cond,
                 then_branch,
                 else_branch,
                 ..
             } => {
+                self.collect_assigned_vars(cond, out);
                 self.collect_assigned_vars(then_branch, out);
                 if let Some(eb) = else_branch {
                     self.collect_assigned_vars(eb, out);
                 }
             }
-            AstNode::While {
-                body,
-                ..
+            AstNode::Match {
+                scrutinee,
+                arms,
+            } => {
+                self.collect_assigned_vars(scrutinee, out);
+                for &arm in self.module.arena.slice(arms) {
+                    self.collect_assigned_vars(arm, out);
+                }
             }
-            | AstNode::For {
+            AstNode::MatchArm {
+                guard,
                 body,
                 ..
             } => {
+                if let Some(g) = guard {
+                    self.collect_assigned_vars(g, out);
+                }
                 self.collect_assigned_vars(body, out);
             }
-            AstNode::ExprStmt {
+            AstNode::While {
+                cond,
+                body,
+            } => {
+                self.collect_assigned_vars(cond, out);
+                self.collect_assigned_vars(body, out);
+            }
+            AstNode::For {
+                iter,
+                body,
+                ..
+            } => {
+                self.collect_assigned_vars(iter, out);
+                self.collect_assigned_vars(body, out);
+            }
+            AstNode::Catch {
                 expr,
+                handler,
+                ..
             } => {
                 self.collect_assigned_vars(expr, out);
+                self.collect_assigned_vars(handler, out);
             }
-            _ => {}
+            AstNode::TrailingBlock {
+                expr,
+                block,
+            } => {
+                self.collect_assigned_vars(expr, out);
+                self.collect_assigned_vars(block, out);
+            }
+            AstNode::Call {
+                callee,
+                args,
+                trailing_block,
+            } => {
+                self.collect_assigned_vars(callee, out);
+                for &a in self.module.arena.slice(args) {
+                    self.collect_assigned_vars(a, out);
+                }
+                if let Some(tb) = trailing_block {
+                    self.collect_assigned_vars(tb, out);
+                }
+            }
+            AstNode::CallArg {
+                value,
+                ..
+            }
+            | AstNode::StructLitField {
+                value,
+                ..
+            } => self.collect_assigned_vars(value, out),
+            AstNode::Unary {
+                operand,
+                ..
+            } => self.collect_assigned_vars(operand, out),
+            AstNode::Binary {
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.collect_assigned_vars(lhs, out);
+                self.collect_assigned_vars(rhs, out);
+            }
+            AstNode::FieldAccess {
+                object,
+                ..
+            } => self.collect_assigned_vars(object, out),
+            AstNode::Index {
+                object,
+                index,
+            } => {
+                self.collect_assigned_vars(object, out);
+                self.collect_assigned_vars(index, out);
+            }
+            AstNode::StructLit {
+                fields,
+                ..
+            } => {
+                for &f in self.module.arena.slice(fields) {
+                    self.collect_assigned_vars(f, out);
+                }
+            }
+            AstNode::MapLit {
+                entries,
+            } => {
+                for &e in self.module.arena.slice(entries) {
+                    self.collect_assigned_vars(e, out);
+                }
+            }
+            AstNode::MapEntry {
+                key,
+                value,
+            } => {
+                self.collect_assigned_vars(key, out);
+                self.collect_assigned_vars(value, out);
+            }
+            AstNode::ArrayLit {
+                elems,
+            } => {
+                for &e in self.module.arena.slice(elems) {
+                    self.collect_assigned_vars(e, out);
+                }
+            }
+            AstNode::FormatStr {
+                parts,
+            } => {
+                for &p in self.module.arena.slice(parts) {
+                    self.collect_assigned_vars(p, out);
+                }
+            }
+            // Declarations, closures (separate scope), types, literals, and leaves:
+            AstNode::Module {
+                ..
+            }
+            | AstNode::Import {
+                ..
+            }
+            | AstNode::Capability {
+                ..
+            }
+            | AstNode::FnDecl {
+                ..
+            }
+            | AstNode::Param {
+                ..
+            }
+            | AstNode::StructDecl {
+                ..
+            }
+            | AstNode::FieldDecl {
+                ..
+            }
+            | AstNode::EnumDecl {
+                ..
+            }
+            | AstNode::EnumVariant {
+                ..
+            }
+            | AstNode::InterfaceDecl {
+                ..
+            }
+            | AstNode::InterfaceMethod {
+                ..
+            }
+            | AstNode::TypeNamed {
+                ..
+            }
+            | AstNode::TypeSlice {
+                ..
+            }
+            | AstNode::TypeDynArray {
+                ..
+            }
+            | AstNode::TypeMap {
+                ..
+            }
+            | AstNode::TypeOptional {
+                ..
+            }
+            | AstNode::TypeResult {
+                ..
+            }
+            | AstNode::TypeWeak {
+                ..
+            }
+            | AstNode::TypeFn {
+                ..
+            }
+            | AstNode::Closure {
+                ..
+            }
+            | AstNode::Continue
+            | AstNode::IntLit(_)
+            | AstNode::FloatLit(_)
+            | AstNode::StrLit(_)
+            | AstNode::BoolLit(_)
+            | AstNode::NilLit
+            | AstNode::Ident(_)
+            | AstNode::EnumShorthand {
+                ..
+            }
+            | AstNode::FullRange
+            | AstNode::Error => {}
         }
     }
 

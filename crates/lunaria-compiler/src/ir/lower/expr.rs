@@ -390,6 +390,28 @@ impl<'a> Lowerer<'a> {
         if op == BinOp::Add && self.expr_type(lhs) == Type::Str {
             return self.lower_str_concat(lhs, rhs);
         }
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let lhs_is_nil = matches!(*self.module.arena.get(lhs), AstNode::NilLit);
+            let rhs_is_nil = matches!(*self.module.arena.get(rhs), AstNode::NilLit);
+            let opt_ast = if rhs_is_nil && matches!(self.expr_type(lhs), Type::Optional(_)) {
+                Some(lhs)
+            } else if lhs_is_nil && matches!(self.expr_type(rhs), Type::Optional(_)) {
+                Some(rhs)
+            } else {
+                None
+            };
+            if let Some(opt_expr) = opt_ast {
+                let Some(opt_lv) = self.lower_expr(opt_expr)? else {
+                    return Ok(None);
+                };
+                let cmp = if op == BinOp::Eq {
+                    self.opt_is_none(opt_lv)
+                } else {
+                    self.opt_is_some(opt_lv)
+                };
+                return Ok(cmp.map(|v| LoweredVal::scalar(v, Type::Bool)));
+            }
+        }
         if matches!(op, BinOp::Eq | BinOp::Ne) && self.expr_type(lhs) == Type::Str {
             let (Some(lv), Some(rv)) = (self.lower_expr(lhs)?, self.lower_expr(rhs)?) else {
                 return Ok(None);

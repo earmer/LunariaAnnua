@@ -784,3 +784,92 @@ end
 "#;
     assert_eq!(run_source(src), 43);
 }
+
+#[test]
+fn match_inside_loops_mutates_scalar_and_multi_slot_vars() {
+    let src = r#"
+enum Kind
+    A
+    B
+    C
+end
+
+struct Acc
+    x: i64
+    y: i64
+end
+
+pub fn main() -> i64
+    let items: [..]Kind = [Kind.A, Kind.C, Kind.B, Kind.A]
+    var out = ""
+    var sum = 0
+    var acc = Acc { x = 0, y = 0 }
+    for k in items do
+        match k
+            case .A =>
+                out = out + "a"
+                sum += 10
+                acc.x += 1
+            case .B =>
+                out = out + "b"
+                acc.y += 2
+            case .C =>
+                sum += 1
+        end
+    end
+    var i = 0
+    while i < 3 do
+        match i
+            case 0 => out = out + "0"
+            case 2 => out = out + "2"
+            case _ => sum += 100
+        end
+        i += 1
+    end
+    if out != "aba02" then return 1 end
+    if sum != 121 then return 2 end
+    if acc.x != 2 or acc.y != 2 then return 3 end
+    return 0
+end
+"#;
+    assert_eq!(run_source(src), 0);
+}
+
+#[test]
+fn optional_nil_equality_and_inequality() {
+    let src = r#"
+ref struct Boxed
+    v: i64
+end
+
+fn opt_i64(ok: bool) -> ?i64
+    if ok then return 7 end
+    return nil
+end
+
+fn opt_str(ok: bool) -> ?str
+    if ok then return "long_heap_optional_string" end
+    return nil
+end
+
+fn opt_box(ok: bool) -> ?Boxed
+    if ok then return Boxed { v = 9 } end
+    return nil
+end
+
+pub fn main() -> i64
+    var score = 0
+    if opt_i64(false) == nil and nil == opt_i64(false) then score += 1 end
+    if opt_i64(true) != nil and nil != opt_i64(true) then score += 2 end
+    if opt_str(false) == nil and nil == opt_str(false) then score += 4 end
+    if opt_str(true) != nil and nil != opt_str(true) then score += 8 end
+    if opt_box(false) == nil and nil == opt_box(false) then score += 16 end
+    if opt_box(true) != nil and nil != opt_box(true) then score += 32 end
+    if not (opt_i64(true) == nil) and not (opt_str(false) != nil) and not (opt_box(true) == nil) then
+        score += 64
+    end
+    return score
+end
+"#;
+    assert_eq!(run_source(src), 127);
+}
