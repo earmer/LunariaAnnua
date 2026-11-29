@@ -1,0 +1,94 @@
+-- demo/main.luna
+-- CommonMark 0.31.2 Markdown-to-HTML parser test suite & demo runner.
+
+import std.io
+import std.fs
+import ast
+import block_parser
+import renderer
+
+fn md_to_html(md: str) -> str
+    let link_defs: [str]ast.LinkDef = {}
+    let doc = block_parser.parse_document(md, link_defs)
+    return renderer.render_document(doc, link_defs)
+end
+
+fn check(name: str, md: str, expected: str) -> i64
+    let actual = md_to_html(md)
+    if actual == expected then
+        io.println(f"[PASS] {name}")
+        return 0
+    else
+        io.println(f"[FAIL] {name}")
+        io.println("  expected: " + expected)
+        io.println("  actual:   " + actual)
+        return 1
+    end
+end
+
+pub fn main() -> i64
+    var fails: i64 = 0
+
+    -- 1. Thematic breaks
+    fails = fails + check("thematic_break", "***\n---\n___", "<hr />\n<hr />\n<hr />\n")
+
+    -- 2. ATX headings (levels 1..6, closing hashes, escaping)
+    fails = fails + check("atx_headings", "# H1\n## H2 ##\n###### H6", "<h1>H1</h1>\n<h2>H2</h2>\n<h6>H6</h6>\n")
+
+    -- 3. Setext headings
+    fails = fails + check("setext_headings", "Title\n===\n\nSub\n---", "<h1>Title</h1>\n<h2>Sub</h2>\n")
+
+    -- 4. Indented & fenced code blocks
+    fails = fails + check("indented_code", "    let x = 1\n    let y = 2", "<pre><code>let x = 1\nlet y = 2\n</code></pre>\n")
+    fails = fails + check("fenced_code", "```luna\nfn hi()\nend\n```", "<pre><code class=\"language-luna\">fn hi()\nend\n</code></pre>\n")
+
+    -- 5. Block quotes & nested block quotes
+    fails = fails + check("blockquote", "> # Heading\n>\n> Para\n> lazy", "<blockquote>\n<h1>Heading</h1>\n<p>Para\nlazy</p>\n</blockquote>\n")
+    fails = fails + check("nested_blockquote", "> outer\n> > inner", "<blockquote>\n<p>outer</p>\n<blockquote>\n<p>inner</p>\n</blockquote>\n</blockquote>\n")
+
+    -- 6. Tight & loose lists (bullet & ordered)
+    fails = fails + check("tight_bullet_list", "- one\n- two\n- three", "<ul>\n<li>one</li>\n<li>two</li>\n<li>three</li>\n</ul>\n")
+    fails = fails + check("loose_bullet_list", "- one\n\n- two", "<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>\n")
+    fails = fails + check("ordered_list_start", "3. third\n4. fourth", "<ol start=\"3\">\n<li>third</li>\n<li>fourth</li>\n</ol>\n")
+
+    -- 7. Emphasis & strong emphasis (CommonMark flanking + rule of 3 + intraword _)
+    fails = fails + check("emph_basic", "*em* and **strong** and ***both***", "<p><em>em</em> and <strong>strong</strong> and <em><strong>both</strong></em></p>\n")
+    fails = fails + check("emph_intraword_under", "foo_bar_baz vs *foo*bar*", "<p>foo_bar_baz vs <em>foo</em>bar*</p>\n")
+
+    -- 8. Code spans
+    fails = fails + check("code_span", "`` `foo` `` and `a < b`", "<p><code>`foo`</code> and <code>a &lt; b</code></p>\n")
+
+    -- 9. Backslash escapes & entities
+    fails = fails + check("escapes_entities", "\\*not em\\* &amp; &#60;tag&#62;", "<p>*not em* &amp; &lt;tag&gt;</p>\n")
+
+    -- 10. Inline links, images, autolinks & reference links
+    fails = fails + check("inline_link_img", "[Lunaria](https://example.com \"Title\") ![alt](img.png)", "<p><a href=\"https://example.com\" title=\"Title\">Lunaria</a> <img src=\"img.png\" alt=\"alt\" /></p>\n")
+    fails = fails + check("ref_link", "[click][ref]\n\n[REF]: https://example.org \"Org\"", "<p><a href=\"https://example.org\" title=\"Org\">click</a></p>\n")
+    fails = fails + check("autolink", "<https://lunaria.dev> <hi@lunaria.dev>", "<p><a href=\"https://lunaria.dev\">https://lunaria.dev</a> <a href=\"mailto:hi@lunaria.dev\">hi@lunaria.dev</a></p>\n")
+
+    -- 11. Hard & soft line breaks
+    fails = fails + check("line_breaks", "line1  \nline2\\\nline3\nline4", "<p>line1<br />\nline2<br />\nline3\nline4</p>\n")
+
+    -- 12. HTML blocks & inline HTML
+    fails = fails + check("html_block", "<div>\n*raw*\n</div>", "<div>\n*raw*\n</div>\n")
+
+    -- 13. File I/O roundtrip on demo/sample.md -> demo/sample.html
+    if fs.exists("demo/sample.md") then
+        let sample_md = fs.read_text("demo/sample.md")
+        let sample_html = md_to_html(sample_md)
+        let ok = fs.write_text("demo/sample.html", sample_html)
+        if ok then
+            io.println("[PASS] file_io_sample_md_to_html")
+        else
+            io.println("[FAIL] file_io_sample_md_to_html")
+            fails = fails + 1
+        end
+    end
+
+    if fails == 0 then
+        io.println("ALL COMMONMARK TESTS PASSED")
+    else
+        io.println(f"TOTAL FAILURES: {fails}")
+    end
+    return fails
+end

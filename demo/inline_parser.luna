@@ -1,0 +1,821 @@
+-- demo/inline_parser.luna
+-- CommonMark 0.31.2 Phase 2: Inline parser with delimiter stack & bracket stack.
+
+import str_util
+import ast
+
+ref struct PoolNode
+    pub item: ast.Inline
+    pub prev: i64
+    pub next: i64
+end
+
+ref struct Delim
+    pub pool_idx: i64
+    pub ch: str
+    pub count: i64
+    pub orig_count: i64
+    pub can_open: bool
+    pub can_close: bool
+    pub active: bool
+end
+
+ref struct Bracket
+    pub pool_idx: i64
+    pub delim_bottom: i64
+    pub is_image: bool
+    pub active: bool
+    pub bracket_after: bool
+end
+
+ref struct InlineState
+    pub pool: [..]PoolNode
+    pub head: i64
+    pub tail: i64
+    pub delims: [..]Delim
+    pub brackets: [..]Bracket
+end
+
+fn make_state() -> InlineState
+    let p: [..]PoolNode = []
+    let d: [..]Delim = []
+    let b: [..]Bracket = []
+    return InlineState{ pool = p, head = -1, tail = -1, delims = d, brackets = b }
+end
+
+fn append_inline(st: InlineState, item: ast.Inline) -> i64
+    let idx = st.pool.len()
+    let pn = PoolNode{ item = item, prev = st.tail, next = -1 }
+    st.pool.push(pn)
+    if st.tail >= 0 then
+        st.pool[st.tail].next = idx
+    else
+        st.head = idx
+    end
+    st.tail = idx
+    return idx
+end
+
+fn append_text_merged(st: InlineState, text: str)
+    if text == "" then
+        return
+    end
+    if st.tail >= 0 then
+        let last = st.pool[st.tail].item
+        if last.kind == ast.InlineKind.Text then
+            var is_special = false
+            var k: i64 = st.delims.len() - 1
+            while k >= 0 do
+                if st.delims[k].pool_idx == st.tail then
+                    is_special = true
+                    break
+                end
+                k = k - 1
+            end
+            if not is_special then
+                var b: i64 = st.brackets.len() - 1
+                while b >= 0 do
+                    if st.brackets[b].pool_idx == st.tail then
+                        is_special = true
+                        break
+                    end
+                    b = b - 1
+                end
+            end
+            if not is_special then
+                last.text = last.text + text
+                return
+            end
+        end
+    end
+    let _ = append_inline(st, ast.make_text(text))
+end
+
+fn is_unicode_ws_or_eof(s: str, pos: i64) -> bool
+    if pos < 0 or pos >= s.len() then
+        return true
+    end
+    return str_util.is_whitespace(s.slice(pos, pos + 1))
+end
+
+fn is_punct_at(s: str, pos: i64) -> bool
+    if pos < 0 or pos >= s.len() then
+        return false
+    end
+    return str_util.is_ascii_punct(s.slice(pos, pos + 1))
+end
+
+-- CommonMark Section 6.2: flanking delimiter run rules.
+fn scan_delim_run(s: str, start: i64, ch: str) -> Delim
+    let n = s.len()
+    var end_pos = start
+    while end_pos < n and s.slice(end_pos, end_pos + 1) == ch do
+        end_pos = end_pos + 1
+    end
+    let count = end_pos - start
+    let before_ws = is_unicode_ws_or_eof(s, start - 1)
+    let after_ws = is_unicode_ws_or_eof(s, end_pos)
+    let before_punct = is_punct_at(s, start - 1)
+    let after_punct = is_punct_at(s, end_pos)
+
+    let left_flanking = (not after_ws) and ((not after_punct) or before_ws or before_punct)
+    let right_flanking = (not before_ws) and ((not before_punct) or after_ws or after_punct)
+
+    var can_open = false
+    var can_close = false
+    if ch == "_" then
+        can_open = left_flanking and ((not right_flanking) or before_punct)
+        can_close = right_flanking and ((not left_flanking) or after_punct)
+    else
+        can_open = left_flanking
+        can_close = right_flanking
+    end
+
+    return Delim{
+        pool_idx = -1,
+        ch = ch,
+        count = count,
+        orig_count = count,
+        can_open = can_open,
+        can_close = can_close,
+        active = true,
+    }
+end
+
+-- Wrap pool nodes strictly between opener_pool_idx and closer_pool_idx
+-- into an Emph or Strong node, and splice it into the pool.
+fn wrap_emphasis(st: InlineState, opener_pool_idx: i64, closer_pool_idx: i64, is_strong: bool)
+    var children: [..]ast.Inline = []
+    var cur = st.pool[opener_pool_idx].next
+    while cur >= 0 and cur != closer_pool_idx do
+        let node = st.pool[cur].item
+        if node.kind != ast.InlineKind.Text or node.text != "" then
+            children.push(node)
+        end
+        cur = st.pool[cur].next
+    end
+
+    var emph_node = ast.make_emph(children)
+    if is_strong then
+        emph_node = ast.make_strong(children)
+    end
+
+    let new_idx = st.pool.len()
+    let pn = PoolNode{ item = emph_node, prev = opener_pool_idx, next = closer_pool_idx }
+    st.pool.push(pn)
+    st.pool[opener_pool_idx].next = new_idx
+    st.pool[closer_pool_idx].prev = new_idx
+end
+
+fn find_emph_opener(st: InlineState, cur_idx: i64, closer: Delim, bottom: i64) -> i64
+    var op_idx = cur_idx - 1
+    while op_idx >= bottom do
+        let op = st.delims[op_idx]
+        if op.active and op.can_open and op.count > 0 and op.ch == closer.ch then
+            var rule_ok = true
+            if (op.can_close or closer.can_open) and ((op.orig_count + closer.orig_count) % 3 == 0) then
+                if (op.orig_count % 3 != 0) or (closer.orig_count % 3 != 0) then
+                    rule_ok = false
+                end
+            end
+            if rule_ok then
+                return op_idx
+            end
+        end
+        op_idx = op_idx - 1
+    end
+    return -1
+end
+
+fn process_emphasis(st: InlineState, stack_bottom: i64)
+    let dn = st.delims.len()
+    var bottoms_star: [..]i64 = [stack_bottom, stack_bottom, stack_bottom]
+    var bottoms_under: [..]i64 = [stack_bottom, stack_bottom, stack_bottom]
+
+    var cur_idx = stack_bottom
+    while cur_idx < dn do
+        let closer = st.delims[cur_idx]
+        if not closer.active or not closer.can_close or closer.count == 0 then
+            cur_idx = cur_idx + 1
+        else
+            let mod3 = closer.orig_count % 3
+            var bottom = bottoms_under[mod3]
+            if closer.ch == "*" then
+                bottom = bottoms_star[mod3]
+            end
+
+            let opener_found = find_emph_opener(st, cur_idx, closer, bottom)
+            if opener_found >= 0 then
+                let op = st.delims[opener_found]
+                var use_delims: i64 = 1
+                if op.count >= 2 and closer.count >= 2 then
+                    use_delims = 2
+                end
+                let is_strong = use_delims == 2
+
+                op.count = op.count - use_delims
+                closer.count = closer.count - use_delims
+
+                st.pool[op.pool_idx].item.text = str_util.repeat_str(op.ch, op.count)
+                st.pool[closer.pool_idx].item.text = str_util.repeat_str(closer.ch, closer.count)
+
+                var k = opener_found + 1
+                while k < cur_idx do
+                    st.delims[k].active = false
+                    k = k + 1
+                end
+
+                wrap_emphasis(st, op.pool_idx, closer.pool_idx, is_strong)
+
+                if op.count == 0 then
+                    op.active = false
+                end
+                if closer.count == 0 then
+                    closer.active = false
+                    cur_idx = cur_idx + 1
+                end
+            else
+                if closer.ch == "*" then
+                    bottoms_star[mod3] = cur_idx
+                else
+                    bottoms_under[mod3] = cur_idx
+                end
+                if not closer.can_open then
+                    closer.active = false
+                end
+                cur_idx = cur_idx + 1
+            end
+        end
+    end
+
+    var k = stack_bottom
+    while k < dn do
+        st.delims[k].active = false
+        k = k + 1
+    end
+end
+
+-- Try parsing a code span starting at `start` (pointing to '`').
+-- Returns new index after closing backticks, or -1 if no match.
+fn try_code_span(st: InlineState, s: str, start: i64) -> i64
+    let n = s.len()
+    var tick_end = start
+    while tick_end < n and s.slice(tick_end, tick_end + 1) == "`" do
+        tick_end = tick_end + 1
+    end
+    let tick_len = tick_end - start
+    var i = tick_end
+    while i < n do
+        if s.slice(i, i + 1) == "`" then
+            var close_end = i
+            while close_end < n and s.slice(close_end, close_end + 1) == "`" do
+                close_end = close_end + 1
+            end
+            if close_end - i == tick_len then
+                let content = s.slice(tick_end, i)
+                var norm = ""
+                var k: i64 = 0
+                let cn = content.len()
+                while k < cn do
+                    let ch = content.slice(k, k + 1)
+                    if ch == "\n" then
+                        norm = norm + " "
+                    else
+                        norm = norm + ch
+                    end
+                    k = k + 1
+                end
+                let nn = norm.len()
+                if nn >= 2 and norm.slice(0, 1) == " " and norm.slice(nn - 1, nn) == " " then
+                    var all_space = true
+                    var p: i64 = 0
+                    while p < nn do
+                        if norm.slice(p, p + 1) != " " then
+                            all_space = false
+                            break
+                        end
+                        p = p + 1
+                    end
+                    if not all_space then
+                        norm = norm.slice(1, nn - 1)
+                    end
+                end
+                let _ = append_inline(st, ast.make_code_span(norm))
+                return close_end
+            end
+            i = close_end
+        else
+            i = i + 1
+        end
+    end
+    return -1
+end
+
+-- Try parsing an autolink (<https://...> or <user@example.com>) or inline HTML tag/comment.
+fn try_angle_bracket(st: InlineState, s: str, start: i64) -> i64
+    let n = s.len()
+    var i = start + 1
+    var has_colon = false
+    var has_at = false
+    var valid_auto = true
+    var auto_end = -1
+    var k = i
+    while k < n do
+        let ch = s.slice(k, k + 1)
+        if ch == ">" then
+            auto_end = k
+            break
+        elseif ch == "<" or str_util.is_whitespace(ch) then
+            valid_auto = false
+            break
+        elseif ch == ":" then
+            has_colon = true
+        elseif ch == "@" then
+            has_at = true
+        end
+        k = k + 1
+    end
+    if valid_auto and auto_end > i then
+        let inner = s.slice(i, auto_end)
+        if has_colon and str_util.find_char_from(inner, ":", 0) >= 2 then
+            if str_util.is_ascii_alpha(inner.slice(0, 1)) then
+                var kids: [..]ast.Inline = []
+                kids.push(ast.make_text(inner))
+                let _ = append_inline(st, ast.make_link(inner, "", kids))
+                return auto_end + 1
+            end
+        end
+        if has_at and not has_colon and str_util.find_char_from(inner, ".", 0) >= 0 then
+            var kids: [..]ast.Inline = []
+            kids.push(ast.make_text(inner))
+            let _ = append_inline(st, ast.make_link("mailto:" + inner, "", kids))
+            return auto_end + 1
+        end
+    end
+
+    -- HTML comment <!-- ... -->
+    if start + 4 <= n and s.slice(start, start + 4) == "<!--" then
+        let close = str_util.find_substr_from(s, "-->", start + 4)
+        if close >= 0 then
+            let _ = append_inline(st, ast.make_raw_html_inline(s.slice(start, close + 3)))
+            return close + 3
+        end
+    end
+
+    -- Simple inline HTML tag <tag ...> or </tag>
+    if i < n then
+        let first = s.slice(i, i + 1)
+        var tag_ok = false
+        var p = i
+        if first == "/" then
+            p = p + 1
+        end
+        if p < n and str_util.is_ascii_alpha(s.slice(p, p + 1)) then
+            while p < n do
+                let ch = s.slice(p, p + 1)
+                if ch == ">" then
+                    tag_ok = true
+                    break
+                elseif ch == "<" then
+                    break
+                end
+                p = p + 1
+            end
+        end
+        if tag_ok then
+            let _ = append_inline(st, ast.make_raw_html_inline(s.slice(start, p + 1)))
+            return p + 1
+        end
+    end
+
+    return -1
+end
+
+-- Try parsing an HTML entity (&amp;, &#123;, &#x1F;).
+fn try_entity(st: InlineState, s: str, start: i64) -> i64
+    let semi = str_util.find_char_from(s, ";", start + 1)
+    if semi < 0 or semi - start > 32 then
+        return -1
+    end
+    let body = s.slice(start + 1, semi)
+    if body.len() == 0 then
+        return -1
+    end
+    if body.slice(0, 1) == "#" then
+        -- Numeric character reference (ASCII range supported in pure Lunaria)
+        var code: i64 = -1
+        if body.len() >= 2 and (body.slice(1, 2) == "x" or body.slice(1, 2) == "X") then
+            if body.len() > 2 then
+                code = str_util.parse_hex_int(body.slice(2, body.len()))
+            end
+        elseif body.len() >= 2 and str_util.is_digit(body.slice(1, 2)) then
+            code = str_util.parse_int_prefix(body.slice(1, body.len()))
+        end
+        if code == 34 then append_text_merged(st, "\""); return semi + 1 end
+        if code == 38 then append_text_merged(st, "&"); return semi + 1 end
+        if code == 39 then append_text_merged(st, "'"); return semi + 1 end
+        if code == 60 then append_text_merged(st, "<"); return semi + 1 end
+        if code == 62 then append_text_merged(st, ">"); return semi + 1 end
+        if code == 32 then append_text_merged(st, " "); return semi + 1 end
+        return -1
+    end
+    if str_util.decode_entity(body) |decoded| then
+        append_text_merged(st, decoded)
+        return semi + 1
+    end
+    return -1
+end
+
+ref struct LinkTarget
+    pub url: str
+    pub title: str
+    pub end_pos: i64
+end
+
+-- Try parsing inline link destination & optional title: `(url "title")`
+fn try_parse_inline_link_dest(s: str, start: i64) -> ?LinkTarget
+    let n = s.len()
+    if start >= n or s.slice(start, start + 1) != "(" then
+        return nil
+    end
+    var i = start + 1
+    while i < n and str_util.is_whitespace(s.slice(i, i + 1)) do
+        i = i + 1
+    end
+    if i < n and s.slice(i, i + 1) == ")" then
+        return LinkTarget{ url = "", title = "", end_pos = i + 1 }
+    end
+
+    var url = ""
+    if i < n and s.slice(i, i + 1) == "<" then
+        i = i + 1
+        let dstart = i
+        var closed = false
+        while i < n do
+            let ch = s.slice(i, i + 1)
+            if ch == "\\" and i + 1 < n then
+                i = i + 2
+            elseif ch == "<" or ch == "\n" then
+                return nil
+            elseif ch == ">" then
+                closed = true
+                break
+            else
+                i = i + 1
+            end
+        end
+        if not closed then
+            return nil
+        end
+        url = str_util.unescape_string(s.slice(dstart, i))
+        i = i + 1
+    else
+        let dstart = i
+        var parens: i64 = 0
+        while i < n do
+            let ch = s.slice(i, i + 1)
+            if ch == "\\" and i + 1 < n then
+                i = i + 2
+            elseif str_util.is_whitespace(ch) then
+                break
+            elseif ch == "(" then
+                parens = parens + 1
+                i = i + 1
+            elseif ch == ")" then
+                if parens == 0 then
+                    break
+                end
+                parens = parens - 1
+                i = i + 1
+            else
+                i = i + 1
+            end
+        end
+        if parens != 0 then
+            return nil
+        end
+        url = str_util.unescape_string(s.slice(dstart, i))
+    end
+
+    var has_ws = false
+    while i < n and str_util.is_whitespace(s.slice(i, i + 1)) do
+        has_ws = true
+        i = i + 1
+    end
+
+    var title = ""
+    if has_ws and i < n then
+        let q = s.slice(i, i + 1)
+        if q == "\"" or q == "'" or q == "(" then
+            var end_q = q
+            if q == "(" then
+                end_q = ")"
+            end
+            i = i + 1
+            let tstart = i
+            var tclose = false
+            while i < n do
+                let ch = s.slice(i, i + 1)
+                if ch == "\\" and i + 1 < n then
+                    i = i + 2
+                elseif ch == end_q then
+                    tclose = true
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            if not tclose then
+                return nil
+            end
+            title = str_util.unescape_string(s.slice(tstart, i))
+            i = i + 1
+            while i < n and str_util.is_whitespace(s.slice(i, i + 1)) do
+                i = i + 1
+            end
+        end
+    end
+
+    if i >= n or s.slice(i, i + 1) != ")" then
+        return nil
+    end
+    return LinkTarget{ url = url, title = title, end_pos = i + 1 }
+end
+
+-- Extract plain alt text from inline AST nodes (for <img alt="...">).
+fn collect_alt_text(nodes: [..]ast.Inline) -> str
+    var out = ""
+    for node in nodes do
+        if node.kind == ast.InlineKind.Text or node.kind == ast.InlineKind.CodeSpan then
+            out = out + node.text
+        elseif node.kind == ast.InlineKind.SoftBreak or node.kind == ast.InlineKind.HardBreak then
+            out = out + " "
+        elseif node.kind == ast.InlineKind.Image then
+            out = out + node.text
+        else
+            out = out + collect_alt_text(node.children)
+        end
+    end
+    return out
+end
+
+-- Handle closing bracket `]`. Returns new index in `s`.
+fn handle_close_bracket(st: InlineState, s: str, pos: i64, link_defs: [str]ast.LinkDef) -> i64
+    var b_idx: i64 = st.brackets.len() - 1
+    var found_idx: i64 = -1
+    while b_idx >= 0 do
+        if st.brackets[b_idx].active then
+            found_idx = b_idx
+            break
+        end
+        b_idx = b_idx - 1
+    end
+
+    if found_idx < 0 then
+        append_text_merged(st, "]")
+        return pos + 1
+    end
+
+    let opener = st.brackets[found_idx]
+    var matched = false
+    var url = ""
+    var title = ""
+    var after_pos = pos + 1
+
+    if after_pos < s.len() and s.slice(after_pos, after_pos + 1) == "(" then
+        if try_parse_inline_link_dest(s, after_pos) |lt| then
+            matched = true
+            url = lt.url
+            title = lt.title
+            after_pos = lt.end_pos
+        end
+    end
+
+    -- Check reference link: [text][label], [label][], or [label]
+    if not matched then
+        var ref_label = ""
+        if after_pos < s.len() and s.slice(after_pos, after_pos + 1) == "[" then
+            var lpos = after_pos + 1
+            let n = s.len()
+            var lclose = -1
+            while lpos < n do
+                let ch = s.slice(lpos, lpos + 1)
+                if ch == "\\" and lpos + 1 < n then
+                    lpos = lpos + 2
+                elseif ch == "[" then
+                    break
+                elseif ch == "]" then
+                    lclose = lpos
+                    break
+                else
+                    lpos = lpos + 1
+                end
+            end
+            if lclose >= 0 then
+                ref_label = s.slice(after_pos + 1, lclose)
+                after_pos = lclose + 1
+            end
+        end
+
+        if ref_label == "" and not opener.bracket_after then
+            var raw = ""
+            var cur = st.pool[opener.pool_idx].next
+            while cur >= 0 do
+                let item = st.pool[cur].item
+                if item.kind == ast.InlineKind.Text or item.kind == ast.InlineKind.CodeSpan or item.kind == ast.InlineKind.RawHtml then
+                    raw = raw + item.text
+                elseif item.kind == ast.InlineKind.SoftBreak or item.kind == ast.InlineKind.HardBreak then
+                    raw = raw + " "
+                end
+                cur = st.pool[cur].next
+            end
+            ref_label = raw
+        end
+
+        let norm = str_util.normalize_label(ref_label)
+        if norm != "" then
+            if link_defs.get(norm) |ldef| then
+                matched = true
+                url = ldef.url
+                title = ldef.title
+            end
+        end
+    end
+
+    if not matched then
+        opener.active = false
+        append_text_merged(st, "]")
+        return pos + 1
+    end
+
+    process_emphasis(st, opener.delim_bottom)
+
+    var children: [..]ast.Inline = []
+    var cur = st.pool[opener.pool_idx].next
+    while cur >= 0 do
+        let node = st.pool[cur].item
+        if node.kind != ast.InlineKind.Text or node.text != "" then
+            children.push(node)
+        end
+        cur = st.pool[cur].next
+    end
+
+    if opener.is_image then
+        let alt = collect_alt_text(children)
+        st.pool[opener.pool_idx].item = ast.make_image(url, title, alt, children)
+    else
+        st.pool[opener.pool_idx].item = ast.make_link(url, title, children)
+        var k: i64 = 0
+        while k < found_idx do
+            if not st.brackets[k].is_image then
+                st.brackets[k].active = false
+            end
+            k = k + 1
+        end
+    end
+
+    st.pool[opener.pool_idx].next = -1
+    st.tail = opener.pool_idx
+    opener.active = false
+    return after_pos
+end
+
+pub fn parse_inlines(s: str, link_defs: [str]ast.LinkDef) -> [..]ast.Inline
+    let st = make_state()
+    let n = s.len()
+    var i: i64 = 0
+
+    while i < n do
+        let ch = s.slice(i, i + 1)
+
+        if ch == "\\" then
+            if i + 1 < n then
+                let next_ch = s.slice(i + 1, i + 2)
+                if next_ch == "\n" then
+                    let _ = append_inline(st, ast.make_hard_break())
+                    i = i + 2
+                    while i < n and (s.slice(i, i + 1) == " " or s.slice(i, i + 1) == "\t") do
+                        i = i + 1
+                    end
+                elseif str_util.is_ascii_punct(next_ch) then
+                    append_text_merged(st, next_ch)
+                    i = i + 2
+                else
+                    append_text_merged(st, "\\")
+                    i = i + 1
+                end
+            else
+                append_text_merged(st, "\\")
+                i = i + 1
+            end
+        elseif ch == "\n" then
+            var is_hard = false
+            if st.tail >= 0 then
+                let prev_item = st.pool[st.tail].item
+                if prev_item.kind == ast.InlineKind.Text then
+                    let plen = prev_item.text.len()
+                    var sp: i64 = 0
+                    while sp < plen and prev_item.text.slice(plen - 1 - sp, plen - sp) == " " do
+                        sp = sp + 1
+                    end
+                    if sp >= 2 then
+                        prev_item.text = prev_item.text.slice(0, plen - sp)
+                        is_hard = true
+                    elseif sp == 1 then
+                        prev_item.text = prev_item.text.slice(0, plen - 1)
+                    end
+                end
+            end
+            if is_hard then
+                let _ = append_inline(st, ast.make_hard_break())
+            else
+                let _ = append_inline(st, ast.make_soft_break())
+            end
+            i = i + 1
+            while i < n and (s.slice(i, i + 1) == " " or s.slice(i, i + 1) == "\t") do
+                i = i + 1
+            end
+        elseif ch == "`" then
+            let next_i = try_code_span(st, s, i)
+            if next_i >= 0 then
+                i = next_i
+            else
+                var tick_end = i
+                while tick_end < n and s.slice(tick_end, tick_end + 1) == "`" do
+                    tick_end = tick_end + 1
+                end
+                append_text_merged(st, s.slice(i, tick_end))
+                i = tick_end
+            end
+        elseif ch == "*" or ch == "_" then
+            let delim = scan_delim_run(s, i, ch)
+            let pidx = append_inline(st, ast.make_text(s.slice(i, i + delim.count)))
+            if delim.can_open or delim.can_close then
+                delim.pool_idx = pidx
+                st.delims.push(delim)
+            end
+            i = i + delim.count
+        elseif ch == "[" then
+            let pidx = append_inline(st, ast.make_text("["))
+            let br = Bracket{
+                pool_idx = pidx,
+                delim_bottom = st.delims.len(),
+                is_image = false,
+                active = true,
+                bracket_after = false,
+            }
+            var bk: i64 = 0
+            while bk < st.brackets.len() do
+                st.brackets[bk].bracket_after = true
+                bk = bk + 1
+            end
+            st.brackets.push(br)
+            i = i + 1
+        elseif ch == "!" and i + 1 < n and s.slice(i + 1, i + 2) == "[" then
+            let pidx = append_inline(st, ast.make_text("!["))
+            let br = Bracket{
+                pool_idx = pidx,
+                delim_bottom = st.delims.len(),
+                is_image = true,
+                active = true,
+                bracket_after = false,
+            }
+            st.brackets.push(br)
+            i = i + 2
+        elseif ch == "]" then
+            i = handle_close_bracket(st, s, i, link_defs)
+        elseif ch == "<" then
+            let next_i = try_angle_bracket(st, s, i)
+            if next_i >= 0 then
+                i = next_i
+            else
+                append_text_merged(st, "<")
+                i = i + 1
+            end
+        elseif ch == "&" then
+            let next_i = try_entity(st, s, i)
+            if next_i >= 0 then
+                i = next_i
+            else
+                append_text_merged(st, "&")
+                i = i + 1
+            end
+        else
+            append_text_merged(st, ch)
+            i = i + 1
+        end
+    end
+
+    process_emphasis(st, 0)
+
+    var out: [..]ast.Inline = []
+    var cur = st.head
+    while cur >= 0 do
+        let node = st.pool[cur].item
+        if node.kind != ast.InlineKind.Text or node.text != "" then
+            out.push(node)
+        end
+        cur = st.pool[cur].next
+    end
+    return out
+end

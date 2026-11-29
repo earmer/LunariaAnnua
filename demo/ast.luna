@@ -1,0 +1,112 @@
+-- demo/ast.luna
+-- CommonMark AST definitions: Document, Block, Inline, LinkDef.
+
+pub enum InlineKind
+    Text
+    SoftBreak
+    HardBreak
+    CodeSpan
+    Emph
+    Strong
+    Link
+    Image
+    RawHtml
+end
+
+pub ref struct Inline
+    pub kind: InlineKind
+    pub text: str
+    pub url: str
+    pub title: str
+    pub children: [..]Inline
+end
+
+pub fn make_text(t: str) -> Inline
+    let empty: [..]Inline = []
+    return Inline{ kind = InlineKind.Text, text = t, url = "", title = "", children = empty }
+end
+
+pub fn make_soft_break() -> Inline
+    let empty: [..]Inline = []
+    return Inline{ kind = InlineKind.SoftBreak, text = "", url = "", title = "", children = empty }
+end
+
+pub fn make_hard_break() -> Inline
+    let empty: [..]Inline = []
+    return Inline{ kind = InlineKind.HardBreak, text = "", url = "", title = "", children = empty }
+end
+
+pub fn make_code_span(code: str) -> Inline
+    let empty: [..]Inline = []
+    return Inline{ kind = InlineKind.CodeSpan, text = code, url = "", title = "", children = empty }
+end
+
+pub fn make_raw_html_inline(html: str) -> Inline
+    let empty: [..]Inline = []
+    return Inline{ kind = InlineKind.RawHtml, text = html, url = "", title = "", children = empty }
+end
+
+pub fn make_emph(children: [..]Inline) -> Inline
+    return Inline{ kind = InlineKind.Emph, text = "", url = "", title = "", children = children }
+end
+
+pub fn make_strong(children: [..]Inline) -> Inline
+    return Inline{ kind = InlineKind.Strong, text = "", url = "", title = "", children = children }
+end
+
+pub fn make_link(url: str, title: str, children: [..]Inline) -> Inline
+    return Inline{ kind = InlineKind.Link, text = "", url = url, title = title, children = children }
+end
+
+pub fn make_image(url: str, title: str, alt: str, children: [..]Inline) -> Inline
+    return Inline{ kind = InlineKind.Image, text = alt, url = url, title = title, children = children }
+end
+
+pub enum BlockKind
+    Document
+    ThematicBreak
+    Heading
+    CodeBlock
+    HtmlBlock
+    Paragraph
+    BlockQuote
+    List
+    ListItem
+end
+
+pub ref struct Block
+    pub kind: BlockKind
+    pub level: i64
+    pub ordered: bool
+    pub start: i64
+    pub tight: bool
+    pub info: str
+    pub literal: str
+    pub children: [..]Block
+    pub inlines: [..]Inline
+end
+
+pub ref struct LinkDef
+    pub url: str
+    pub title: str
+end
+
+pub fn make_link_def(url: str, title: str) -> LinkDef
+    return LinkDef{ url = url, title = title }
+end
+
+pub fn make_block(kind: BlockKind) -> Block
+    let cb: [..]Block = []
+    let ci: [..]Inline = []
+    return Block{
+        kind = kind,
+        level = 0,
+        ordered = false,
+        start = 1,
+        tight = true,
+        info = "",
+        literal = "",
+        children = cb,
+        inlines = ci,
+    }
+end

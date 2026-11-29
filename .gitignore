@@ -22,3 +22,7 @@ lcov.info
 .idea/
 .vscode/
 *.swp
+
+# Demo CommonMark suite generated artifacts
+/demo/sample.html
+/demo/main.lbc

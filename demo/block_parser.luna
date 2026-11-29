@@ -1,0 +1,930 @@
+-- demo/block_parser.luna
+-- CommonMark 0.31.2 Phase 1: Block structure parser.
+
+import str_util
+import ast
+
+-- Check if a line (with <= 3 leading spaces) is a thematic break (---, ***, ___).
+fn is_thematic_break(line: str) -> bool
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return false
+    end
+    let s = str_util.trim_left(line)
+    let n = s.len()
+    if n < 3 then
+        return false
+    end
+    let marker = s.slice(0, 1)
+    if marker != "-" and marker != "*" and marker != "_" then
+        return false
+    end
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if ch == marker then
+            count = count + 1
+        elseif not str_util.is_space_or_tab(ch) then
+            return false
+        end
+        i = i + 1
+    end
+    return count >= 3
+end
+
+-- Try parsing an ATX heading. Returns level (1..6) or 0 if not an ATX heading.
+fn atx_heading_level(line: str) -> i64
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return 0
+    end
+    let s = str_util.trim_left(line)
+    let n = s.len()
+    var level: i64 = 0
+    while level < n and level < 7 do
+        if s.slice(level, level + 1) != "#" then
+            break
+        end
+        level = level + 1
+    end
+    if level < 1 or level > 6 then
+        return 0
+    end
+    if level < n then
+        if not str_util.is_space_or_tab(s.slice(level, level + 1)) then
+            return 0
+        end
+    end
+    return level
+end
+
+fn extract_atx_content(line: str, level: i64) -> str
+    let s = str_util.trim_left(line)
+    let after = str_util.trim(s.slice(level, s.len()))
+    let n = after.len()
+    if n == 0 then
+        return ""
+    end
+    -- Strip optional closing `#` sequence preceded by space/tab (or all `#`s)
+    var i: i64 = n
+    while i > 0 do
+        if after.slice(i - 1, i) != "#" then
+            break
+        end
+        i = i - 1
+    end
+    if i == 0 then
+        return ""
+    end
+    if i < n and str_util.is_space_or_tab(after.slice(i - 1, i)) then
+        return str_util.trim_right(after.slice(0, i))
+    end
+    return after
+end
+
+-- Check if a line is a Setext heading underline. Returns 1 for '=', 2 for '-', or 0.
+fn setext_underline_level(line: str) -> i64
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return 0
+    end
+    let s = str_util.trim(line)
+    let n = s.len()
+    if n == 0 then
+        return 0
+    end
+    let ch = s.slice(0, 1)
+    if ch != "=" and ch != "-" then
+        return 0
+    end
+    var i: i64 = 0
+    while i < n do
+        if s.slice(i, i + 1) != ch then
+            return 0
+        end
+        i = i + 1
+    end
+    if ch == "=" then
+        return 1
+    end
+    return 2
+end
+
+-- Fenced code block opener info.
+ref struct FenceInfo
+    char_type: str
+    length: i64
+    indent: i64
+    info: str
+end
+
+fn parse_fence_open(line: str) -> ?FenceInfo
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return nil
+    end
+    let s = str_util.trim_left(line)
+    let n = s.len()
+    if n < 3 then
+        return nil
+    end
+    let ch = s.slice(0, 1)
+    if ch != "`" and ch != "~" then
+        return nil
+    end
+    var count: i64 = 0
+    while count < n do
+        if s.slice(count, count + 1) != ch then
+            break
+        end
+        count = count + 1
+    end
+    if count < 3 then
+        return nil
+    end
+    let rest = s.slice(count, n)
+    if ch == "`" and str_util.find_char_from(rest, "`", 0) >= 0 then
+        return nil
+    end
+    let info_trimmed = str_util.trim(rest)
+    var word_end: i64 = 0
+    let in_len = info_trimmed.len()
+    while word_end < in_len do
+        if str_util.is_space_or_tab(info_trimmed.slice(word_end, word_end + 1)) then
+            break
+        end
+        word_end = word_end + 1
+    end
+    let info_word = str_util.unescape_string(info_trimmed.slice(0, word_end))
+    return FenceInfo{ char_type = ch, length = count, indent = indent, info = info_word }
+end
+
+fn is_fence_close(line: str, ch: str, min_len: i64) -> bool
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return false
+    end
+    let s = str_util.trim(line)
+    let n = s.len()
+    if n < min_len then
+        return false
+    end
+    var i: i64 = 0
+    while i < n do
+        if s.slice(i, i + 1) != ch then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+-- Check if a line starts a blockquote (`>` with <= 3 leading spaces).
+fn is_blockquote_line(line: str) -> bool
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return false
+    end
+    let s = str_util.trim_left(line)
+    if s.len() == 0 then
+        return false
+    end
+    return s.slice(0, 1) == ">"
+end
+
+fn strip_blockquote_marker(line: str) -> str
+    let indent = str_util.count_leading_spaces(line)
+    let after_indent = str_util.advance_columns(line, indent)
+    let rest = after_indent.slice(1, after_indent.len())
+    if rest.len() > 0 then
+        let first = rest.slice(0, 1)
+        if first == " " then
+            return rest.slice(1, rest.len())
+        elseif first == "\t" then
+            -- Tab after '>' counts as 3 spaces (1 consumed by space, 2 left)
+            return "  " + rest.slice(1, rest.len())
+        end
+    end
+    return rest
+end
+
+-- List marker descriptor.
+ref struct ListMarker
+    ordered: bool
+    marker_char: str
+    start: i64
+    indent: i64
+    marker_len: i64
+    pad: i64
+    content_col: i64
+    is_empty: bool
+end
+
+fn parse_list_marker(line: str) -> ?ListMarker
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return nil
+    end
+    let s = str_util.advance_columns(line, indent)
+    let n = s.len()
+    if n == 0 then
+        return nil
+    end
+    let ch = s.slice(0, 1)
+    if ch == "-" or ch == "+" or ch == "*" then
+        if n == 1 then
+            return ListMarker{
+                ordered = false,
+                marker_char = ch,
+                start = 1,
+                indent = indent,
+                marker_len = 1,
+                pad = 1,
+                content_col = indent + 2,
+                is_empty = true,
+            }
+        end
+        if not str_util.is_space_or_tab(s.slice(1, 2)) then
+            return nil
+        end
+        let after_marker = s.slice(1, n)
+        if str_util.is_blank_line(after_marker) then
+            return ListMarker{
+                ordered = false,
+                marker_char = ch,
+                start = 1,
+                indent = indent,
+                marker_len = 1,
+                pad = 1,
+                content_col = indent + 2,
+                is_empty = true,
+            }
+        end
+        let spaces_after = str_util.count_leading_spaces(after_marker)
+        var pad: i64 = 1
+        if spaces_after <= 4 then
+            pad = spaces_after
+        end
+        return ListMarker{
+            ordered = false,
+            marker_char = ch,
+            start = 1,
+            indent = indent,
+            marker_len = 1,
+            pad = pad,
+            content_col = indent + 1 + pad,
+            is_empty = false,
+        }
+    end
+
+    -- Ordered list: 1-9 digits followed by '.' or ')'
+    if str_util.is_digit(ch) then
+        var dlen: i64 = 0
+        while dlen < n and dlen < 9 do
+            if not str_util.is_digit(s.slice(dlen, dlen + 1)) then
+                break
+            end
+            dlen = dlen + 1
+        end
+        if dlen == 0 or dlen >= n then
+            return nil
+        end
+        let delim = s.slice(dlen, dlen + 1)
+        if delim != "." and delim != ")" then
+            return nil
+        end
+        let num = str_util.parse_int_prefix(s.slice(0, dlen))
+        if dlen + 1 == n then
+            return ListMarker{
+                ordered = true,
+                marker_char = delim,
+                start = num,
+                indent = indent,
+                marker_len = dlen + 1,
+                pad = 1,
+                content_col = indent + dlen + 2,
+                is_empty = true,
+            }
+        end
+        if not str_util.is_space_or_tab(s.slice(dlen + 1, dlen + 2)) then
+            return nil
+        end
+        let after_marker = s.slice(dlen + 1, n)
+        if str_util.is_blank_line(after_marker) then
+            return ListMarker{
+                ordered = true,
+                marker_char = delim,
+                start = num,
+                indent = indent,
+                marker_len = dlen + 1,
+                pad = 1,
+                content_col = indent + dlen + 2,
+                is_empty = true,
+            }
+        end
+        let spaces_after = str_util.count_leading_spaces(after_marker)
+        var pad: i64 = 1
+        if spaces_after <= 4 then
+            pad = spaces_after
+        end
+        return ListMarker{
+            ordered = true,
+            marker_char = delim,
+            start = num,
+            indent = indent,
+            marker_len = dlen + 1,
+            pad = pad,
+            content_col = indent + dlen + 1 + pad,
+            is_empty = false,
+        }
+    end
+    return nil
+end
+
+fn is_block_html_tag(tag_lower: str) -> bool
+    return tag_lower == "address" or tag_lower == "article" or tag_lower == "aside"
+        or tag_lower == "base" or tag_lower == "basefont" or tag_lower == "blockquote"
+        or tag_lower == "body" or tag_lower == "caption" or tag_lower == "center"
+        or tag_lower == "col" or tag_lower == "colgroup" or tag_lower == "dd"
+        or tag_lower == "details" or tag_lower == "dialog" or tag_lower == "dir"
+        or tag_lower == "div" or tag_lower == "dl" or tag_lower == "dt"
+        or tag_lower == "fieldset" or tag_lower == "figcaption" or tag_lower == "figure"
+        or tag_lower == "footer" or tag_lower == "form" or tag_lower == "frame"
+        or tag_lower == "frameset" or tag_lower == "h1" or tag_lower == "h2"
+        or tag_lower == "h3" or tag_lower == "h4" or tag_lower == "h5"
+        or tag_lower == "h6" or tag_lower == "head" or tag_lower == "header"
+        or tag_lower == "hr" or tag_lower == "html" or tag_lower == "iframe"
+        or tag_lower == "legend" or tag_lower == "li" or tag_lower == "link"
+        or tag_lower == "main" or tag_lower == "menu" or tag_lower == "menuitem"
+        or tag_lower == "nav" or tag_lower == "noframes" or tag_lower == "ol"
+        or tag_lower == "optgroup" or tag_lower == "option" or tag_lower == "p"
+        or tag_lower == "param" or tag_lower == "search" or tag_lower == "section"
+        or tag_lower == "summary" or tag_lower == "table" or tag_lower == "tbody"
+        or tag_lower == "td" or tag_lower == "tfoot" or tag_lower == "th"
+        or tag_lower == "thead" or tag_lower == "title" or tag_lower == "tr"
+        or tag_lower == "track" or tag_lower == "ul"
+end
+
+-- Returns HTML block type (1..7), or 0 if not an HTML block start.
+fn html_block_type(line: str) -> i64
+    let indent = str_util.count_leading_spaces(line)
+    if indent > 3 then
+        return 0
+    end
+    let s = str_util.trim_left(line)
+    let n = s.len()
+    if n < 2 or s.slice(0, 1) != "<" then
+        return 0
+    end
+    let sl = str_util.to_lower_ascii(s)
+    if str_util.starts_with(sl, "<!--") then return 2 end
+    if str_util.starts_with(sl, "<?") then return 3 end
+    if str_util.starts_with(sl, "<![cdata[") then return 5 end
+    if n >= 3 and s.slice(1, 2) == "!" and str_util.is_ascii_alpha(s.slice(2, 3)) then
+        return 4
+    end
+
+    -- Type 1: <pre, <script, <style, <textarea
+    var i: i64 = 1
+    if i < n and s.slice(i, i + 1) == "/" then
+        i = i + 1
+    end
+    let tag_start = i
+    while i < n and str_util.is_ascii_alnum(s.slice(i, i + 1)) do
+        i = i + 1
+    end
+    let tag = str_util.to_lower_ascii(s.slice(tag_start, i))
+    let is_close = tag_start == 2
+    if not is_close and (tag == "pre" or tag == "script" or tag == "style" or tag == "textarea") then
+        if i == n or str_util.is_space_or_tab(s.slice(i, i + 1)) or s.slice(i, i + 1) == ">" then
+            return 1
+        end
+    end
+    if is_block_html_tag(tag) then
+        if i == n or str_util.is_space_or_tab(s.slice(i, i + 1)) or s.slice(i, i + 1) == ">" then
+            return 6
+        end
+        if i + 1 < n and s.slice(i, i + 2) == "/>" then
+            return 6
+        end
+    end
+    return 0
+end
+
+fn html_block_ends_on_line(line: str, btype: i64) -> bool
+    let sl = str_util.to_lower_ascii(line)
+    if btype == 1 then
+        return str_util.find_substr_from(sl, "</pre>", 0) >= 0
+            or str_util.find_substr_from(sl, "</script>", 0) >= 0
+            or str_util.find_substr_from(sl, "</style>", 0) >= 0
+            or str_util.find_substr_from(sl, "</textarea>", 0) >= 0
+    elseif btype == 2 then
+        return str_util.find_substr_from(line, "-->", 0) >= 0
+    elseif btype == 3 then
+        return str_util.find_substr_from(line, "?>", 0) >= 0
+    elseif btype == 4 then
+        return str_util.find_substr_from(line, ">", 0) >= 0
+    elseif btype == 5 then
+        return str_util.find_substr_from(line, "]]>", 0) >= 0
+    end
+    return false
+end
+
+-- Check if a line can interrupt a paragraph.
+fn can_interrupt_paragraph(line: str) -> bool
+    if str_util.is_blank_line(line) then return true end
+    if is_thematic_break(line) then return true end
+    if atx_heading_level(line) > 0 then return true end
+    if parse_fence_open(line) |_| then return true end
+    if is_blockquote_line(line) then return true end
+    let htype = html_block_type(line)
+    if htype >= 1 and htype <= 6 then return true end
+    if parse_list_marker(line) |lm| then
+        if lm.is_empty then
+            return false
+        end
+        if lm.ordered and lm.start != 1 then
+            return false
+        end
+        return true
+    end
+    return false
+end
+
+-- Try to consume one link reference definition from `text` starting at `pos`.
+-- Returns new position after consuming the definition, or -1 if invalid.
+fn try_parse_link_def(text: str, start_pos: i64, link_defs: [str]ast.LinkDef) -> i64
+    let n = text.len()
+    var i: i64 = start_pos
+    -- Skip up to 3 spaces
+    var spaces: i64 = 0
+    while i < n and spaces < 3 do
+        if text.slice(i, i + 1) == " " then
+            i = i + 1
+            spaces = spaces + 1
+        else
+            break
+        end
+    end
+    if i >= n or text.slice(i, i + 1) != "[" then
+        return -1
+    end
+    i = i + 1
+    let label_start = i
+    var found_close = false
+    while i < n do
+        let ch = text.slice(i, i + 1)
+        if ch == "\\" and i + 1 < n then
+            i = i + 2
+        elseif ch == "[" then
+            return -1
+        elseif ch == "]" then
+            found_close = true
+            break
+        else
+            i = i + 1
+        end
+    end
+    if not found_close then
+        return -1
+    end
+    let norm_label = str_util.normalize_label(text.slice(label_start, i))
+    if norm_label == "" then
+        return -1
+    end
+    i = i + 1
+    if i >= n or text.slice(i, i + 1) != ":" then
+        return -1
+    end
+    i = i + 1
+    -- Skip optional whitespace (including at most one newline)
+    var newlines: i64 = 0
+    while i < n do
+        let ch = text.slice(i, i + 1)
+        if ch == " " or ch == "\t" then
+            i = i + 1
+        elseif ch == "\n" and newlines == 0 then
+            newlines = 1
+            i = i + 1
+        else
+            break
+        end
+    end
+    if i >= n then
+        return -1
+    end
+    -- Parse destination
+    var dest = ""
+    if text.slice(i, i + 1) == "<" then
+        i = i + 1
+        let dstart = i
+        var dclose = false
+        while i < n do
+            let ch = text.slice(i, i + 1)
+            if ch == "\\" and i + 1 < n then
+                i = i + 2
+            elseif ch == "<" or ch == "\n" then
+                return -1
+            elseif ch == ">" then
+                dclose = true
+                break
+            else
+                i = i + 1
+            end
+        end
+        if not dclose then
+            return -1
+        end
+        dest = str_util.unescape_string(text.slice(dstart, i))
+        i = i + 1
+    else
+        let dstart = i
+        var parens: i64 = 0
+        while i < n do
+            let ch = text.slice(i, i + 1)
+            if ch == "\\" and i + 1 < n then
+                i = i + 2
+            elseif str_util.is_whitespace(ch) then
+                break
+            elseif ch == "(" then
+                parens = parens + 1
+                i = i + 1
+            elseif ch == ")" then
+                if parens == 0 then
+                    return -1
+                end
+                parens = parens - 1
+                i = i + 1
+            else
+                i = i + 1
+            end
+        end
+        if parens != 0 or i == dstart then
+            return -1
+        end
+        dest = str_util.unescape_string(text.slice(dstart, i))
+    end
+
+    -- Check optional title
+    let after_dest = i
+    var has_ws = false
+    var nl_count: i64 = 0
+    while i < n do
+        let ch = text.slice(i, i + 1)
+        if ch == " " or ch == "\t" then
+            has_ws = true
+            i = i + 1
+        elseif ch == "\n" and nl_count == 0 then
+            has_ws = true
+            nl_count = 1
+            i = i + 1
+        else
+            break
+        end
+    end
+    var title = ""
+    var parsed_title = false
+    if has_ws and i < n then
+        let q = text.slice(i, i + 1)
+        if q == "\"" or q == "'" or q == "(" then
+            var end_q = q
+            if q == "(" then
+                end_q = ")"
+            end
+            i = i + 1
+            let tstart = i
+            var tclose = false
+            while i < n do
+                let ch = text.slice(i, i + 1)
+                if ch == "\\" and i + 1 < n then
+                    i = i + 2
+                elseif q == "(" and ch == "(" then
+                    break
+                elseif ch == end_q then
+                    tclose = true
+                    break
+                else
+                    i = i + 1
+                end
+            end
+            if tclose then
+                title = str_util.unescape_string(text.slice(tstart, i))
+                i = i + 1
+                parsed_title = true
+            end
+        end
+    end
+
+    if not parsed_title then
+        i = after_dest
+    end
+    -- Must be followed only by spaces/tabs until newline or EOF
+    while i < n do
+        let ch = text.slice(i, i + 1)
+        if ch == " " or ch == "\t" then
+            i = i + 1
+        elseif ch == "\n" then
+            i = i + 1
+            break
+        else
+            if parsed_title then
+                i = after_dest
+                parsed_title = false
+                title = ""
+                var ok_end = true
+                while i < n do
+                    let c2 = text.slice(i, i + 1)
+                    if c2 == " " or c2 == "\t" then
+                        i = i + 1
+                    elseif c2 == "\n" then
+                        i = i + 1
+                        break
+                    else
+                        ok_end = false
+                        break
+                    end
+                end
+                if not ok_end then
+                    return -1
+                end
+                break
+            else
+                return -1
+            end
+        end
+    end
+
+    -- First definition wins
+    if link_defs.get(norm_label) |_| then
+        let _ = 0
+    else
+        link_defs[norm_label] = ast.make_link_def(dest, title)
+    end
+    return i
+end
+
+pub fn parse_blocks_from_lines(lines: [..]str, link_defs: [str]ast.LinkDef) -> [..]ast.Block
+    var blocks: [..]ast.Block = []
+    let n = lines.len()
+    var i: i64 = 0
+
+    while i < n do
+        let line = lines[i]
+
+        -- 1. Blank line
+        if str_util.is_blank_line(line) then
+            i = i + 1
+        -- 2. Thematic break
+        elseif is_thematic_break(line) then
+            blocks.push(ast.make_block(ast.BlockKind.ThematicBreak))
+            i = i + 1
+        -- 3. ATX heading
+        elseif atx_heading_level(line) > 0 then
+            let lvl = atx_heading_level(line)
+            let b = ast.make_block(ast.BlockKind.Heading)
+            b.level = lvl
+            b.literal = extract_atx_content(line, lvl)
+            blocks.push(b)
+            i = i + 1
+        -- 4. Fenced code block
+        elseif parse_fence_open(line) |fi| then
+            i = i + 1
+            var code = ""
+            while i < n do
+                let cl = lines[i]
+                if is_fence_close(cl, fi.char_type, fi.length) then
+                    i = i + 1
+                    break
+                end
+                code = code + str_util.advance_columns(cl, fi.indent) + "\n"
+                i = i + 1
+            end
+            let b = ast.make_block(ast.BlockKind.CodeBlock)
+            b.info = fi.info
+            b.literal = code
+            blocks.push(b)
+        -- 5. Indented code block
+        elseif str_util.count_leading_spaces(line) >= 4 then
+            var code_lines: [..]str = []
+            while i < n do
+                let cl = lines[i]
+                if str_util.is_blank_line(cl) then
+                    code_lines.push("")
+                    i = i + 1
+                elseif str_util.count_leading_spaces(cl) >= 4 then
+                    code_lines.push(str_util.advance_columns(cl, 4))
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            var end_k = code_lines.len()
+            while end_k > 0 and code_lines[end_k - 1] == "" do
+                end_k = end_k - 1
+            end
+            var code = ""
+            var k: i64 = 0
+            while k < end_k do
+                code = code + code_lines[k] + "\n"
+                k = k + 1
+            end
+            let b = ast.make_block(ast.BlockKind.CodeBlock)
+            b.literal = code
+            blocks.push(b)
+        -- 6. HTML block
+        elseif html_block_type(line) > 0 then
+            let htype = html_block_type(line)
+            var html = line + "\n"
+            var done = (htype <= 5) and html_block_ends_on_line(line, htype)
+            i = i + 1
+            while i < n and not done do
+                let hl = lines[i]
+                if htype >= 6 then
+                    if str_util.is_blank_line(hl) then
+                        break
+                    end
+                    html = html + hl + "\n"
+                    i = i + 1
+                else
+                    html = html + hl + "\n"
+                    if html_block_ends_on_line(hl, htype) then
+                        done = true
+                    end
+                    i = i + 1
+                end
+            end
+            let b = ast.make_block(ast.BlockKind.HtmlBlock)
+            b.literal = html
+            blocks.push(b)
+        -- 7. Block quote
+        elseif is_blockquote_line(line) then
+            var bq_lines: [..]str = []
+            var in_para = false
+            while i < n do
+                let bl = lines[i]
+                if is_blockquote_line(bl) then
+                    let inner = strip_blockquote_marker(bl)
+                    bq_lines.push(inner)
+                    in_para = (not str_util.is_blank_line(inner)) and (not can_interrupt_paragraph(inner))
+                    i = i + 1
+                elseif in_para and not str_util.is_blank_line(bl) and not can_interrupt_paragraph(bl) then
+                    bq_lines.push(bl)
+                    i = i + 1
+                else
+                    break
+                end
+            end
+            let b = ast.make_block(ast.BlockKind.BlockQuote)
+            b.children = parse_blocks_from_lines(bq_lines, link_defs)
+            blocks.push(b)
+        -- 8. List
+        elseif parse_list_marker(line) |first_lm| then
+            let list_block = ast.make_block(ast.BlockKind.List)
+            list_block.ordered = first_lm.ordered
+            list_block.start = first_lm.start
+            var is_tight = true
+            var prev_item_had_trailing_blank = false
+
+            while i < n do
+                let cur_line = lines[i]
+                let opt_lm = parse_list_marker(cur_line)
+                var matches_list = false
+                if opt_lm |lm| then
+                    if lm.ordered == first_lm.ordered and lm.marker_char == first_lm.marker_char then
+                        matches_list = true
+                    end
+                end
+                if not matches_list then
+                    break
+                end
+                if prev_item_had_trailing_blank then
+                    is_tight = false
+                end
+                let lm = opt_lm ?? first_lm
+                var item_lines: [..]str = []
+                if lm.is_empty then
+                    item_lines.push("")
+                else
+                    let after_ind = str_util.advance_columns(cur_line, lm.indent)
+                    let after_mk = after_ind.slice(lm.marker_len, after_ind.len())
+                    item_lines.push(str_util.advance_columns(after_mk, lm.pad))
+                end
+                i = i + 1
+
+                var blank_count: i64 = 0
+                var saw_internal_blank = false
+                var item_has_nonblank_after_blank = false
+                var trailing_blank = false
+
+                while i < n do
+                    let nl = lines[i]
+                    if str_util.is_blank_line(nl) then
+                        blank_count = blank_count + 1
+                        item_lines.push("")
+                        trailing_blank = true
+                        i = i + 1
+                    else
+                        let ind = str_util.count_leading_spaces(nl)
+                        if ind >= lm.content_col then
+                            if trailing_blank then
+                                saw_internal_blank = true
+                                item_has_nonblank_after_blank = true
+                            end
+                            trailing_blank = false
+                            blank_count = 0
+                            item_lines.push(str_util.advance_columns(nl, lm.content_col))
+                            i = i + 1
+                        elseif blank_count == 0 and not can_interrupt_paragraph(nl) and not lm.is_empty and parse_list_marker(nl) == nil then
+                            trailing_blank = false
+                            item_lines.push(nl)
+                            i = i + 1
+                        else
+                            break
+                        end
+                    end
+                end
+
+                if saw_internal_blank and item_has_nonblank_after_blank then
+                    is_tight = false
+                end
+                prev_item_had_trailing_blank = trailing_blank
+
+                let item_block = ast.make_block(ast.BlockKind.ListItem)
+                item_block.children = parse_blocks_from_lines(item_lines, link_defs)
+                list_block.children.push(item_block)
+            end
+            list_block.tight = is_tight
+            blocks.push(list_block)
+        -- 9. Paragraph (and Setext heading / Link reference definitions)
+        else
+            var para_lines: [..]str = []
+            para_lines.push(str_util.trim_left(line))
+            i = i + 1
+            var setext_lvl: i64 = 0
+            while i < n do
+                let pl = lines[i]
+                if str_util.is_blank_line(pl) then
+                    break
+                end
+                let slvl = setext_underline_level(pl)
+                if slvl > 0 then
+                    setext_lvl = slvl
+                    i = i + 1
+                    break
+                end
+                if can_interrupt_paragraph(pl) then
+                    break
+                end
+                para_lines.push(str_util.trim_left(pl))
+                i = i + 1
+            end
+
+            var para_text = ""
+            var k: i64 = 0
+            let pn = para_lines.len()
+            while k < pn do
+                if k > 0 then
+                    para_text = para_text + "\n"
+                end
+                para_text = para_text + para_lines[k]
+                k = k + 1
+            end
+
+            -- Consume leading link reference definitions (only if not a setext heading)
+            var pos: i64 = 0
+            if setext_lvl == 0 then
+                while pos < para_text.len() do
+                    let next_pos = try_parse_link_def(para_text, pos, link_defs)
+                    if next_pos < 0 then
+                        break
+                    end
+                    pos = next_pos
+                end
+            end
+
+            let remaining = str_util.trim_all_ws(para_text.slice(pos, para_text.len()))
+            if remaining != "" then
+                if setext_lvl > 0 then
+                    let h = ast.make_block(ast.BlockKind.Heading)
+                    h.level = setext_lvl
+                    h.literal = remaining
+                    blocks.push(h)
+                else
+                    let p = ast.make_block(ast.BlockKind.Paragraph)
+                    p.literal = remaining
+                    blocks.push(p)
+                end
+            end
+        end
+    end
+
+    return blocks
+end
+
+pub fn parse_document(markdown: str, link_defs: [str]ast.LinkDef) -> ast.Block
+    let lines = str_util.split_lines(markdown)
+    let doc = ast.make_block(ast.BlockKind.Document)
+    doc.children = parse_blocks_from_lines(lines, link_defs)
+    return doc
+end

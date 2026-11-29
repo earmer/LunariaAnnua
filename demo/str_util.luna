@@ -1,0 +1,429 @@
+-- demo/str_util.luna
+-- String, character classification, tab expansion, and HTML escaping helpers.
+
+pub fn is_space_or_tab(ch: str) -> bool
+    return ch == " " or ch == "\t"
+end
+
+pub fn is_whitespace(ch: str) -> bool
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+end
+
+pub fn is_digit(ch: str) -> bool
+    return ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4"
+        or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9"
+end
+
+pub fn is_hex_digit(ch: str) -> bool
+    if is_digit(ch) then
+        return true
+    end
+    return ch == "a" or ch == "b" or ch == "c" or ch == "d" or ch == "e" or ch == "f"
+        or ch == "A" or ch == "B" or ch == "C" or ch == "D" or ch == "E" or ch == "F"
+end
+
+pub fn is_ascii_alpha(ch: str) -> bool
+    if ch == "a" or ch == "b" or ch == "c" or ch == "d" or ch == "e" or ch == "f" or ch == "g"
+        or ch == "h" or ch == "i" or ch == "j" or ch == "k" or ch == "l" or ch == "m" or ch == "n"
+        or ch == "o" or ch == "p" or ch == "q" or ch == "r" or ch == "s" or ch == "t" or ch == "u"
+        or ch == "v" or ch == "w" or ch == "x" or ch == "y" or ch == "z" then
+        return true
+    end
+    return ch == "A" or ch == "B" or ch == "C" or ch == "D" or ch == "E" or ch == "F" or ch == "G"
+        or ch == "H" or ch == "I" or ch == "J" or ch == "K" or ch == "L" or ch == "M" or ch == "N"
+        or ch == "O" or ch == "P" or ch == "Q" or ch == "R" or ch == "S" or ch == "T" or ch == "U"
+        or ch == "V" or ch == "W" or ch == "X" or ch == "Y" or ch == "Z"
+end
+
+pub fn is_ascii_alnum(ch: str) -> bool
+    return is_ascii_alpha(ch) or is_digit(ch)
+end
+
+pub fn is_ascii_punct(ch: str) -> bool
+    return ch == "!" or ch == "\"" or ch == "#" or ch == "$" or ch == "%" or ch == "&"
+        or ch == "'" or ch == "(" or ch == ")" or ch == "*" or ch == "+" or ch == ","
+        or ch == "-" or ch == "." or ch == "/" or ch == ":" or ch == ";" or ch == "<"
+        or ch == "=" or ch == ">" or ch == "?" or ch == "@" or ch == "[" or ch == "\\"
+        or ch == "]" or ch == "^" or ch == "_" or ch == "`" or ch == "{" or ch == "|"
+        or ch == "}" or ch == "~"
+end
+
+pub fn to_lower_char(ch: str) -> str
+    if ch == "A" then return "a" end
+    if ch == "B" then return "b" end
+    if ch == "C" then return "c" end
+    if ch == "D" then return "d" end
+    if ch == "E" then return "e" end
+    if ch == "F" then return "f" end
+    if ch == "G" then return "g" end
+    if ch == "H" then return "h" end
+    if ch == "I" then return "i" end
+    if ch == "J" then return "j" end
+    if ch == "K" then return "k" end
+    if ch == "L" then return "l" end
+    if ch == "M" then return "m" end
+    if ch == "N" then return "n" end
+    if ch == "O" then return "o" end
+    if ch == "P" then return "p" end
+    if ch == "Q" then return "q" end
+    if ch == "R" then return "r" end
+    if ch == "S" then return "s" end
+    if ch == "T" then return "t" end
+    if ch == "U" then return "u" end
+    if ch == "V" then return "v" end
+    if ch == "W" then return "w" end
+    if ch == "X" then return "x" end
+    if ch == "Y" then return "y" end
+    if ch == "Z" then return "z" end
+    return ch
+end
+
+pub fn to_lower_ascii(s: str) -> str
+    var out = ""
+    let n = s.len()
+    var i: i64 = 0
+    while i < n do
+        out = out + to_lower_char(s.slice(i, i + 1))
+        i = i + 1
+    end
+    return out
+end
+
+pub fn char_at(s: str, i: i64) -> str
+    return s.slice(i, i + 1)
+end
+
+pub fn starts_with(s: str, prefix: str) -> bool
+    let sn = s.len()
+    let pn = prefix.len()
+    if pn > sn then
+        return false
+    end
+    return s.slice(0, pn) == prefix
+end
+
+pub fn ends_with(s: str, suffix: str) -> bool
+    let sn = s.len()
+    let pn = suffix.len()
+    if pn > sn then
+        return false
+    end
+    return s.slice(sn - pn, sn) == suffix
+end
+
+pub fn trim_left(s: str) -> str
+    let n = s.len()
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if not is_space_or_tab(ch) then
+            break
+        end
+        i = i + 1
+    end
+    return s.slice(i, n)
+end
+
+pub fn trim_right(s: str) -> str
+    let n = s.len()
+    var i: i64 = n
+    while i > 0 do
+        let ch = s.slice(i - 1, i)
+        if not is_space_or_tab(ch) then
+            break
+        end
+        i = i - 1
+    end
+    return s.slice(0, i)
+end
+
+pub fn trim(s: str) -> str
+    return trim_right(trim_left(s))
+end
+
+pub fn trim_all_ws(s: str) -> str
+    let n = s.len()
+    var i: i64 = 0
+    while i < n and is_whitespace(s.slice(i, i + 1)) do
+        i = i + 1
+    end
+    var j: i64 = n
+    while j > i and is_whitespace(s.slice(j - 1, j)) do
+        j = j - 1
+    end
+    return s.slice(i, j)
+end
+
+pub fn is_blank_line(s: str) -> bool
+    let n = s.len()
+    var i: i64 = 0
+    while i < n do
+        if not is_space_or_tab(s.slice(i, i + 1)) then
+            return false
+        end
+        i = i + 1
+    end
+    return true
+end
+
+pub fn count_leading_spaces(s: str) -> i64
+    let n = s.len()
+    var cols: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if ch == " " then
+            cols = cols + 1
+        elseif ch == "\t" then
+            let rem = cols % 4
+            cols = cols + (4 - rem)
+        else
+            break
+        end
+        i = i + 1
+    end
+    return cols
+end
+
+-- Advance past `target_cols` visual columns (expanding tabs at 4-column stops).
+pub fn advance_columns(s: str, target_cols: i64) -> str
+    let n = s.len()
+    var cols: i64 = 0
+    var i: i64 = 0
+    while i < n and cols < target_cols do
+        let ch = s.slice(i, i + 1)
+        if ch == " " then
+            cols = cols + 1
+            i = i + 1
+        elseif ch == "\t" then
+            let rem = cols % 4
+            let step = 4 - rem
+            if cols + step > target_cols then
+                -- Partial tab: replace remaining tab columns with spaces
+                let spaces_needed = (cols + step) - target_cols
+                var pad = ""
+                var k: i64 = 0
+                while k < spaces_needed do
+                    pad = pad + " "
+                    k = k + 1
+                end
+                return pad + s.slice(i + 1, n)
+            end
+            cols = cols + step
+            i = i + 1
+        else
+            break
+        end
+    end
+    return s.slice(i, n)
+end
+
+pub fn repeat_str(s: str, count: i64) -> str
+    var out = ""
+    var i: i64 = 0
+    while i < count do
+        out = out + s
+        i = i + 1
+    end
+    return out
+end
+
+pub fn find_char_from(s: str, target: str, start: i64) -> i64
+    let n = s.len()
+    var i: i64 = start
+    while i < n do
+        if s.slice(i, i + 1) == target then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+pub fn find_substr_from(s: str, sub: str, start: i64) -> i64
+    let n = s.len()
+    let m = sub.len()
+    if m == 0 then
+        return start
+    end
+    if m > n then
+        return -1
+    end
+    var i: i64 = start
+    while i <= n - m do
+        if s.slice(i, i + m) == sub then
+            return i
+        end
+        i = i + 1
+    end
+    return -1
+end
+
+pub fn split_lines(input: str) -> [..]str
+    var lines: [..]str = []
+    let n = input.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let ch = input.slice(i, i + 1)
+        if ch == "\r" then
+            lines.push(input.slice(start, i))
+            if i + 1 < n and input.slice(i + 1, i + 2) == "\n" then
+                i = i + 2
+            else
+                i = i + 1
+            end
+            start = i
+        elseif ch == "\n" then
+            lines.push(input.slice(start, i))
+            i = i + 1
+            start = i
+        else
+            i = i + 1
+        end
+    end
+    if start < n then
+        lines.push(input.slice(start, n))
+    end
+    return lines
+end
+
+pub fn escape_html(s: str) -> str
+    var out = ""
+    let n = s.len()
+    var last: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if ch == "&" then
+            out = out + s.slice(last, i) + "&amp;"
+            last = i + 1
+        elseif ch == "<" then
+            out = out + s.slice(last, i) + "&lt;"
+            last = i + 1
+        elseif ch == ">" then
+            out = out + s.slice(last, i) + "&gt;"
+            last = i + 1
+        elseif ch == "\"" then
+            out = out + s.slice(last, i) + "&quot;"
+            last = i + 1
+        end
+        i = i + 1
+    end
+    if last < n then
+        out = out + s.slice(last, n)
+    end
+    return out
+end
+
+pub fn parse_int_prefix(s: str) -> i64
+    let n = s.len()
+    var val: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if ch == "0" then val = val * 10 + 0
+        elseif ch == "1" then val = val * 10 + 1
+        elseif ch == "2" then val = val * 10 + 2
+        elseif ch == "3" then val = val * 10 + 3
+        elseif ch == "4" then val = val * 10 + 4
+        elseif ch == "5" then val = val * 10 + 5
+        elseif ch == "6" then val = val * 10 + 6
+        elseif ch == "7" then val = val * 10 + 7
+        elseif ch == "8" then val = val * 10 + 8
+        elseif ch == "9" then val = val * 10 + 9
+        else break
+        end
+        i = i + 1
+    end
+    return val
+end
+
+pub fn parse_hex_int(s: str) -> i64
+    let n = s.len()
+    var val: i64 = 0
+    var i: i64 = 0
+    while i < n do
+        let raw_ch = s.slice(i, i + 1)
+        let ch = to_lower_char(raw_ch)
+        var d: i64 = -1
+        if ch == "0" then d = 0
+        elseif ch == "1" then d = 1
+        elseif ch == "2" then d = 2
+        elseif ch == "3" then d = 3
+        elseif ch == "4" then d = 4
+        elseif ch == "5" then d = 5
+        elseif ch == "6" then d = 6
+        elseif ch == "7" then d = 7
+        elseif ch == "8" then d = 8
+        elseif ch == "9" then d = 9
+        elseif ch == "a" then d = 10
+        elseif ch == "b" then d = 11
+        elseif ch == "c" then d = 12
+        elseif ch == "d" then d = 13
+        elseif ch == "e" then d = 14
+        elseif ch == "f" then d = 15
+        else break
+        end
+        val = val * 16 + d
+        i = i + 1
+    end
+    return val
+end
+
+pub fn normalize_label(label: str) -> str
+    let trimmed = trim_all_ws(label)
+    let n = trimmed.len()
+    var out = ""
+    var in_ws = false
+    var i: i64 = 0
+    while i < n do
+        let ch = trimmed.slice(i, i + 1)
+        if is_whitespace(ch) then
+            if not in_ws then
+                out = out + " "
+                in_ws = true
+            end
+        else
+            out = out + to_lower_char(ch)
+            in_ws = false
+        end
+        i = i + 1
+    end
+    return out
+end
+
+pub fn unescape_string(s: str) -> str
+    var out = ""
+    let n = s.len()
+    var i: i64 = 0
+    while i < n do
+        let ch = s.slice(i, i + 1)
+        if ch == "\\" and i + 1 < n then
+            let next_ch = s.slice(i + 1, i + 2)
+            if is_ascii_punct(next_ch) then
+                out = out + next_ch
+                i = i + 2
+                continue
+            end
+        end
+        out = out + ch
+        i = i + 1
+    end
+    return out
+end
+
+pub fn decode_entity(name: str) -> ?str
+    if name == "amp" then return "&" end
+    if name == "lt" then return "<" end
+    if name == "gt" then return ">" end
+    if name == "quot" then return "\"" end
+    if name == "apos" then return "'" end
+    if name == "nbsp" then return " " end
+    if name == "copy" then return "(c)" end
+    if name == "reg" then return "(R)" end
+    if name == "trade" then return "(TM)" end
+    if name == "mdash" then return "--" end
+    if name == "ndash" then return "-" end
+    return nil
+end
