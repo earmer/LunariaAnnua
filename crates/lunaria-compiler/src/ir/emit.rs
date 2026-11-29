@@ -75,6 +75,35 @@ impl<'a> EmitContext<'a> {
     }
 }
 
+fn emit_alloc_with_masks(
+    ctx: &mut EmitContext<'_>,
+    op: Opcode,
+    dst: u8,
+    arg_b: u8,
+    arc_mask: u64,
+    str_mask: u64,
+) -> Result<(), String> {
+    if arc_mask == 0 && str_mask == 0 {
+        ctx.abc(op, dst, arg_b, 0);
+        return Ok(());
+    }
+    let intern_opt = |ctx: &mut EmitContext<'_>, mask: u64| -> Result<u16, String> {
+        if mask == 0 {
+            return Ok(u16::MAX);
+        }
+        let idx = ctx.intern_const(mask)?;
+        if idx == u16::MAX {
+            return Err("constant pool overflow (> 65534 constants)".to_string());
+        }
+        Ok(idx)
+    };
+    let aci = intern_opt(ctx, arc_mask)?;
+    let sci = intern_opt(ctx, str_mask)?;
+    ctx.abc(op, dst, arg_b, 1);
+    ctx.emit(Instruction(u32::from(aci) | (u32::from(sci) << 16)));
+    Ok(())
+}
+
 enum PatchKind {
     JmpE {
         pc: usize,
@@ -228,9 +257,17 @@ pub fn emit_function(
                 }
                 InstOp::ArrayNew {
                     elem_slots,
-                    child_mask,
+                    arc_mask,
+                    str_mask,
                 } => {
-                    ctx.abc(Opcode::ArrayNew, dst, *elem_slots, *child_mask);
+                    emit_alloc_with_masks(
+                        ctx,
+                        Opcode::ArrayNew,
+                        dst,
+                        *elem_slots,
+                        *arc_mask,
+                        *str_mask,
+                    )?;
                 }
                 InstOp::ArrayLen {
                     arr,
@@ -613,28 +650,24 @@ pub fn emit_function(
                     ptr,
                     slot_off,
                 } => {
-                    ctx.emit(Instruction::abc(Opcode::LoadArenaField, dst, reg(*ptr), *slot_off));
+                    ctx.emit(Instruction::abc(Opcode::LoadOff, dst, reg(*ptr), *slot_off));
                 }
                 InstOp::StoreArenaField {
                     ptr,
                     slot_off,
                     val,
                 } => {
-                    ctx.emit(Instruction::abc(
-                        Opcode::StoreArenaField,
-                        reg(*val),
-                        reg(*ptr),
-                        *slot_off,
-                    ));
+                    ctx.emit(Instruction::abc(Opcode::StoreOff, reg(*val), reg(*ptr), *slot_off));
                 }
                 InstOp::ArcAlloc {
                     size_bytes,
-                    child_mask,
+                    arc_mask,
+                    str_mask,
                 } => {
                     let s_reg = max_stack;
                     max_stack = max_stack.saturating_add(1);
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.abc(Opcode::ArcAlloc, dst, s_reg, *child_mask);
+                    emit_alloc_with_masks(ctx, Opcode::ArcAlloc, dst, s_reg, *arc_mask, *str_mask)?;
                 }
                 InstOp::LoadField {
                     obj,

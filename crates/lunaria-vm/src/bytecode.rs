@@ -6,7 +6,7 @@ use std::fmt;
 pub const LBC_MAGIC: u32 = 0x4C55_4E41;
 
 /// Current `.lbc` bytecode format version.
-pub const LBC_VERSION: u16 = 2;
+pub const LBC_VERSION: u16 = 3;
 
 /// `.lbc` header flag indicating a trailing `host_imports` section before the CRC32.
 pub const LBC_FLAG_HAS_HOST_IMPORTS: u16 = 1 << 0;
@@ -68,80 +68,76 @@ define_opcodes!(
     CtxPush = 0x18,
     CtxPop = 0x19,
     ArcAlloc = 0x1A,
-    RcInc = 0x1B,
-    RcDec = 0x1C,
-    WeakNew = 0x1D,
-    WeakUpgrade = 0x1E,
-    ArenaAlloc = 0x1F,
-    JmpUnlessEq = 0x20,
-    JmpUnlessLtI64 = 0x21,
-    JmpUnlessLeI64 = 0x22,
-    AddI64Imm = 0x23,
-    LoopIfLtI64 = 0x24,
-    LoopIfLeI64 = 0x25,
-    LoopIfLtI64Const = 0x26,
-    Mov2 = 0x27,
-    RemI64 = 0x28,
-    BitAnd = 0x29,
-    BitOr = 0x2A,
-    BitXor = 0x2B,
-    Shl = 0x2C,
-    Shr = 0x2D,
-    LoadField = 0x2E,
-    StoreField = 0x2F,
-    LoadArenaField = 0x30,
-    StoreArenaField = 0x31,
-    ArrayNew = 0x32,
-    ArrayLoad = 0x33,
-    ArrayStore = 0x34,
-    ArrayLen = 0x35,
-    ArraySlice = 0x36,
-    ArrayPush = 0x37,
-    LoadStr = 0x38,
-    CmpEqStr = 0x39,
-    CmpEqF64 = 0x3A,
-    CmpLtF64 = 0x3B,
-    CmpLeF64 = 0x3C,
-    MapFind = 0x3D,
-    RemU64 = 0x3E,
-    ShrU64 = 0x3F,
-    DivU64 = 0x40,
-    CmpLtU64 = 0x41,
-    CmpLeU64 = 0x42,
-    ArrHdr = 0x43,
-    ElemAddr = 0x44,
-    BoundsCheck = 0x45,
-    ElemAddrUnchecked = 0x46,
-    PtrAdd8 = 0x47,
-    PtrAdd16 = 0x48,
-    ArrGet1Raw = 0x49,
-    ArrSet1Raw = 0x4A,
-    LoadOff = 0x4B,
-    StoreOff = 0x4C,
-    CopySlots = 0x4D,
-    ArrGet1 = 0x4E,
-    ArrSet1 = 0x4F,
-    JmpUnlessNe = 0x50,
-    JmpUnlessGtI64 = 0x51,
-    JmpUnlessGeI64 = 0x52,
-    JmpUnlessLtI64Imm = 0x53,
-    JmpUnlessEqImm = 0x54,
-    LoopIfGtI64 = 0x55,
-    Retain = 0x56,
-    Release = 0x57,
-    PtrAddScaled = 0x58,
-    MapNew = 0x59,
-    MapInsert = 0x5A,
-    MapGet = 0x5B,
-    Cast = 0x5C,
-    StrRetain = 0x5D,
-    StrRelease = 0x5E,
-    StrLen = 0x5F,
-    StrConcat = 0x60,
-    StrSlice = 0x61,
-    FmtNew = 0x62,
-    FmtPush = 0x63,
-    FmtFinish = 0x64,
+    WeakNew = 0x1B,
+    WeakUpgrade = 0x1C,
+    ArenaAlloc = 0x1D,
+    JmpUnlessEq = 0x1E,
+    JmpUnlessLtI64 = 0x1F,
+    JmpUnlessLeI64 = 0x20,
+    AddI64Imm = 0x21,
+    LoopIfLtI64 = 0x22,
+    LoopIfLeI64 = 0x23,
+    LoopIfLtI64Const = 0x24,
+    Mov2 = 0x25,
+    RemI64 = 0x26,
+    BitAnd = 0x27,
+    BitOr = 0x28,
+    BitXor = 0x29,
+    Shl = 0x2A,
+    Shr = 0x2B,
+    LoadField = 0x2C,
+    StoreField = 0x2D,
+    ArrayNew = 0x2E,
+    ArrayLoad = 0x2F,
+    ArrayStore = 0x30,
+    ArrayLen = 0x31,
+    ArraySlice = 0x32,
+    ArrayPush = 0x33,
+    LoadStr = 0x34,
+    CmpEqStr = 0x35,
+    CmpEqF64 = 0x36,
+    CmpLtF64 = 0x37,
+    CmpLeF64 = 0x38,
+    MapFind = 0x39,
+    RemU64 = 0x3A,
+    ShrU64 = 0x3B,
+    DivU64 = 0x3C,
+    CmpLtU64 = 0x3D,
+    CmpLeU64 = 0x3E,
+    ArrHdr = 0x3F,
+    ElemAddr = 0x40,
+    BoundsCheck = 0x41,
+    ElemAddrUnchecked = 0x42,
+    PtrAdd8 = 0x43,
+    PtrAdd16 = 0x44,
+    ArrGet1Raw = 0x45,
+    ArrSet1Raw = 0x46,
+    LoadOff = 0x47,
+    StoreOff = 0x48,
+    CopySlots = 0x49,
+    ArrGet1 = 0x4A,
+    ArrSet1 = 0x4B,
+    JmpUnlessNe = 0x4C,
+    JmpUnlessGtI64 = 0x4D,
+    JmpUnlessGeI64 = 0x4E,
+    JmpUnlessLtI64Imm = 0x4F,
+    JmpUnlessEqImm = 0x50,
+    LoopIfGtI64 = 0x51,
+    Retain = 0x52,
+    Release = 0x53,
+    PtrAddScaled = 0x54,
+    MapNew = 0x55,
+    MapInsert = 0x56,
+    MapGet = 0x57,
+    Cast = 0x58,
+    StrRetain = 0x59,
+    StrRelease = 0x5A,
+    StrLen = 0x5B,
+    StrConcat = 0x5C,
+    StrSlice = 0x5D,
+    FmtNew = 0x5E,
+    FmtPush = 0x5F,
+    FmtFinish = 0x60,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -156,7 +152,7 @@ define_opcodes!(
 /// `AddI64Imm` adds a signed C immediate to register B with wrapping arithmetic.
 /// `LoopIf*` charges fuel, compares A and B, and jumps backwards by C words on true.
 /// `LoopIfLtI64Const` uses B as a constant-pool index.
-/// `Mov2` copies two consecutive slots in ascending order from B to A.
+/// `Mov2` copies two consecutive slots from B to A safely even when overlapping.
 /// Shifts use the low six bits of C's register value. `Shr` sign-extends and
 /// `ShrU64` zero-extends. Signed remainder uses the dividend's sign.
 ///
@@ -515,6 +511,9 @@ impl Module {
             return Err(DecodeError::UnsupportedVersion(version));
         }
         let flags = u16::from_le_bytes(r.take::<2>()?);
+        if (flags & !(LBC_FLAG_HAS_HOST_IMPORTS | LBC_FLAG_HAS_DEBUG_INFO)) != 0 {
+            return Err(DecodeError::UnexpectedEof);
+        }
 
         let func_count = r.u32_le()? as usize;
         let const_count = r.u32_le()? as usize;
@@ -582,7 +581,7 @@ impl Module {
                 let zz = r.uleb32()?;
                 let delta = ((zz >> 1) as i32) ^ -((zz & 1) as i32);
                 line += i64::from(delta);
-                if line < 0 {
+                if line < 0 || line > i64::from(u32::MAX) {
                     return Err(DecodeError::UnexpectedEof);
                 }
                 line_table.push(LineEntry {
@@ -676,7 +675,7 @@ impl<'a> Reader<'a> {
         let mut shift = 0_u32;
         loop {
             let [b] = self.take()?;
-            if shift >= 32 {
+            if shift >= 32 || (shift == 28 && (b & 0xF0) != 0) {
                 return Err(DecodeError::UnexpectedEof);
             }
             out |= u32::from(b & 0x7F) << shift;

@@ -5,7 +5,7 @@ import sys
 import zlib
 
 LBC_MAGIC = 0x4C554E41
-LBC_VERSION = 2
+LBC_VERSION = 3
 
 OP_HALT = 0x01
 OP_LOAD_IMM = 0x03
@@ -14,7 +14,7 @@ OP_CMP_LT_I64 = 0x0E
 OP_JMP_IF_NOT = 0x12
 OP_JMP_BACK = 0x13
 OP_RET = 0x15
-OP_ARENA_ALLOC = 0x1F
+OP_ARENA_ALLOC = 0x1D
 
 
 def abc(op: int, a: int, b: int, c: int) -> int:

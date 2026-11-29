@@ -93,25 +93,37 @@ impl<'a> TypeChecker<'a> {
                     self.mark_current_alloc();
                 }
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
-                if is_const {
-                    self.define_const(var_name.clone());
-                }
-                self.define_var(var_name, final_ty);
+                self.define_binding(var_name, final_ty, is_const);
             }
             AstNode::Assign {
                 target,
                 value,
                 ..
             } => {
-                if let AstNode::Ident(sym) = *m.arena.get(target) {
-                    let name = self.sym(mod_id, sym);
-                    if self.is_const_var(mod_id, &name) {
-                        self.err(
-                            mod_id,
-                            "E3005",
-                            format!("cannot reassign `const` `{name}`"),
-                            span,
-                        );
+                let mut root = target;
+                loop {
+                    match *m.arena.get(root) {
+                        AstNode::Ident(sym) => {
+                            let name = self.sym(mod_id, sym);
+                            if self.is_const_var(mod_id, &name) {
+                                self.err(
+                                    mod_id,
+                                    "E3005",
+                                    format!("cannot reassign `const` `{name}`"),
+                                    span,
+                                );
+                            }
+                            break;
+                        }
+                        AstNode::FieldAccess {
+                            object,
+                            ..
+                        }
+                        | AstNode::Index {
+                            object,
+                            ..
+                        } => root = object,
+                        _ => break,
                     }
                 }
                 let tty = self.check_expr(target, None);

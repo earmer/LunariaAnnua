@@ -139,6 +139,26 @@ pub fn h2_tag(hash: u64) -> u8 {
     0x80 | ((hash >> 57) as u8)
 }
 
+/// Bitmasks of u64 slot offsets containing child ARC handles (`arc_mask`) or
+/// 2-slot `LunaStr` values (`str_mask`, bit set at the `lo` slot index).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DropDesc {
+    pub arc_mask: u64,
+    pub str_mask: u64,
+}
+
+impl DropDesc {
+    pub const POD: Self = Self {
+        arc_mask: 0,
+        str_mask: 0,
+    };
+
+    #[inline]
+    pub const fn is_pod(self) -> bool {
+        self.arc_mask == 0 && self.str_mask == 0
+    }
+}
+
 /// Non-atomic `u32` intrusive ARC heap integrated with [`SlotMap`] for weak references.
 ///
 /// Tracks all live objects via an O(1) intrusive doubly-linked list (zero HashMap overhead).
@@ -148,8 +168,8 @@ pub struct ArcHeap {
     allocated_bytes: usize,
     max_heap_bytes: usize,
     weak_slots: SlotMap<*mut ArcHeader>,
-    /// Bitmasks of u64 slot offsets containing child ARC pointers (index 0 = 0 / POD).
-    drop_masks: Vec<u64>,
+    /// Drop descriptors describing child ARC/string slots (index 0 = POD).
+    drop_descs: Vec<DropDesc>,
     drop_worklist: Vec<*mut ArcHeader>,
     /// In-flight `OP_FMT_NEW` string builders, reclaimed on trap or `ArcHeap::drop`.
     fmt_builders: Vec<*mut Vec<u8>>,
@@ -171,7 +191,7 @@ impl ArcHeap {
             allocated_bytes: 0,
             max_heap_bytes,
             weak_slots: SlotMap::new(),
-            drop_masks: vec![0],
+            drop_descs: vec![DropDesc::POD],
             drop_worklist: Vec::new(),
             fmt_builders: Vec::new(),
         }
@@ -241,14 +261,22 @@ impl ArcHeap {
     /// Registers a 64-bit slot bitmask describing which u64 slots of an object/element hold
     /// child ARC pointers, returning its `drop_desc_idx`.
     pub fn register_drop_mask(&mut self, mask: u64) -> u16 {
-        if mask == 0 {
+        self.register_drop_desc(DropDesc {
+            arc_mask: mask,
+            str_mask: 0,
+        })
+    }
+
+    /// Registers a [`DropDesc`] describing child ARC handle and `LunaStr` slots.
+    pub fn register_drop_desc(&mut self, desc: DropDesc) -> u16 {
+        if desc.is_pod() {
             return 0;
         }
-        if let Some(pos) = self.drop_masks.iter().position(|&m| m == mask) {
+        if let Some(pos) = self.drop_descs.iter().position(|&d| d == desc) {
             return pos as u16;
         }
-        let idx = u16::try_from(self.drop_masks.len()).expect("drop_masks table full");
-        self.drop_masks.push(mask);
+        let idx = u16::try_from(self.drop_descs.len()).expect("drop_descs table full");
+        self.drop_descs.push(desc);
         idx
     }
 
@@ -257,10 +285,27 @@ impl ArcHeap {
     /// # Safety
     /// `hdr` must point to a live `ArcHeader` in this heap.
     pub unsafe fn set_drop_mask(&mut self, hdr: *mut ArcHeader, child_mask: u64) {
-        if hdr.is_null() || child_mask == 0 {
+        // SAFETY: caller guarantees `hdr` is live.
+        unsafe {
+            self.set_drop_desc(
+                hdr,
+                DropDesc {
+                    arc_mask: child_mask,
+                    str_mask: 0,
+                },
+            );
+        }
+    }
+
+    /// Marks `hdr` as containing child ARC handles and/or `LunaStr` fields per `desc`.
+    ///
+    /// # Safety
+    /// `hdr` must point to a live `ArcHeader` in this heap.
+    pub unsafe fn set_drop_desc(&mut self, hdr: *mut ArcHeader, desc: DropDesc) {
+        if hdr.is_null() || desc.is_pod() {
             return;
         }
-        let idx = self.register_drop_mask(child_mask);
+        let idx = self.register_drop_desc(desc);
         // SAFETY: caller guarantees `hdr` is live.
         unsafe {
             (*hdr).drop_desc_idx = idx;
@@ -693,13 +738,13 @@ impl ArcHeap {
                     let _ = self.weak_slots.remove(key);
                 }
                 if ((*cur).flags & ARC_FLAG_HAS_RC_FIELDS) != 0 {
-                    let mask = self
-                        .drop_masks
+                    let desc = self
+                        .drop_descs
                         .get(usize::from((*cur).drop_desc_idx))
                         .copied()
-                        .unwrap_or(0);
-                    if mask != 0 {
-                        self.release_children(cur, mask);
+                        .unwrap_or(DropDesc::POD);
+                    if !desc.is_pod() {
+                        self.release_children(cur, desc);
                     }
                 }
                 free_arc_object(cur);
@@ -707,7 +752,7 @@ impl ArcHeap {
         }
     }
 
-    unsafe fn release_children(&mut self, cur: *mut ArcHeader, mask: u64) {
+    unsafe fn release_children(&mut self, cur: *mut ArcHeader, desc: DropDesc) {
         let mut push_child = |raw: u64| {
             if raw == 0 {
                 return;
@@ -723,6 +768,31 @@ impl ArcHeap {
                 }
             }
         };
+        let mut release_slots = |base: *const u64, slots: usize| {
+            // SAFETY: `base` points to `slots` valid `u64` words (possibly unaligned for ArcBytes).
+            unsafe {
+                let mut m = desc.arc_mask;
+                while m != 0 {
+                    let s = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if s < slots {
+                        push_child(ptr::read_unaligned(base.add(s)));
+                    }
+                }
+                let mut sm = desc.str_mask;
+                while sm != 0 {
+                    let s = sm.trailing_zeros() as usize;
+                    sm &= sm - 1;
+                    if s + 1 < slots {
+                        let lo = ptr::read_unaligned(base.add(s));
+                        let hi = ptr::read_unaligned(base.add(s + 1));
+                        if let Some(p) = LunaStr::from_slots(&[lo, hi]).heap_ptr() {
+                            push_child(p as usize as u64);
+                        }
+                    }
+                }
+            }
+        };
         // SAFETY: `cur` is a live object of `(*cur).kind`.
         unsafe {
             match (*cur).kind {
@@ -731,15 +801,7 @@ impl ArcHeap {
                     if !(*arr).data.is_null() {
                         let w = (*arr).elem_width as usize;
                         for i in 0..((*arr).len as usize) {
-                            let elem = (*arr).data.add(i * w);
-                            let mut m = mask;
-                            while m != 0 {
-                                let s = m.trailing_zeros() as usize;
-                                m &= m - 1;
-                                if s < w {
-                                    push_child(*elem.add(s));
-                                }
-                            }
+                            release_slots((*arr).data.add(i * w), w);
                         }
                     }
                 }
@@ -750,15 +812,7 @@ impl ArcHeap {
                         let stride = (*map).entry_stride as usize;
                         for i in 0..cap {
                             if *(*map).ctrl.add(i) >= 0x80 {
-                                let entry = (*map).entries.add(i * stride);
-                                let mut m = mask;
-                                while m != 0 {
-                                    let s = m.trailing_zeros() as usize;
-                                    m &= m - 1;
-                                    if s < stride {
-                                        push_child(*entry.add(s));
-                                    }
-                                }
+                                release_slots((*map).entries.add(i * stride), stride);
                             }
                         }
                     }
@@ -767,14 +821,7 @@ impl ArcHeap {
                     let obj = cur.cast::<ArcBytes>();
                     let slots = (*obj).byte_len / std::mem::size_of::<u64>();
                     let base = cur.cast::<u8>().add(std::mem::size_of::<ArcBytes>()).cast::<u64>();
-                    let mut m = mask;
-                    while m != 0 {
-                        let s = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        if s < slots {
-                            push_child(ptr::read_unaligned(base.add(s)));
-                        }
-                    }
+                    release_slots(base, slots);
                 }
             }
         }

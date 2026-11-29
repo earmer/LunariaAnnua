@@ -172,9 +172,8 @@ pub(super) struct TypeChecker<'a> {
     pub(super) graph: &'a ModuleGraph,
     pub(super) diags: &'a mut CompilerDiagnostics,
     pub(super) program: CheckedProgram,
-    /// Per-function scopes during body checking.
-    pub(super) scopes: Vec<HashMap<String, Type>>,
-    pub(super) const_scopes: Vec<std::collections::HashSet<String>>,
+    /// Per-function scopes during body checking: `name -> (Type, is_const)`.
+    pub(super) scopes: Vec<HashMap<String, (Type, bool)>>,
     pub(super) current_module: ModuleId,
     pub(super) current_fn: Option<FnId>,
     pub(super) current_ret: Type,
@@ -188,7 +187,6 @@ impl<'a> TypeChecker<'a> {
             diags,
             program: CheckedProgram::default(),
             scopes: Vec::new(),
-            const_scopes: Vec::new(),
             current_module: graph.entry,
             current_fn: None,
             current_ret: Type::Unit,
@@ -337,34 +335,32 @@ impl<'a> TypeChecker<'a> {
 
     pub(super) fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.scopes.push(HashMap::new());
-        self.const_scopes.push(std::collections::HashSet::new());
         let r = f(self);
-        self.const_scopes.pop();
         self.scopes.pop();
         r
     }
 
-    pub(super) fn define_const(&mut self, name: String) {
-        if let Some(top) = self.const_scopes.last_mut() {
-            top.insert(name);
-        }
-    }
-
     pub(super) fn is_const_var(&self, mod_id: ModuleId, name: &str) -> bool {
-        if self.const_scopes.iter().rev().any(|s| s.contains(name)) {
-            return true;
+        for scope in self.scopes.iter().rev() {
+            if let Some(&(_, is_const)) = scope.get(name) {
+                return is_const;
+            }
         }
         self.program.module_consts.contains_key(&(mod_id, name.to_owned()))
     }
 
-    pub(super) fn define_var(&mut self, name: String, ty: Type) {
+    pub(super) fn define_binding(&mut self, name: String, ty: Type, is_const: bool) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, ty);
+            top.insert(name, (ty, is_const));
         }
     }
 
+    pub(super) fn define_var(&mut self, name: String, ty: Type) {
+        self.define_binding(name, ty, false);
+    }
+
     pub(super) fn lookup_var(&self, name: &str) -> Option<Type> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+        self.scopes.iter().rev().find_map(|s| s.get(name).map(|(ty, _)| ty.clone()))
     }
 
     pub(super) fn lookup_struct_field_type(&self, ty: &Type, field_name: &str) -> Option<Type> {

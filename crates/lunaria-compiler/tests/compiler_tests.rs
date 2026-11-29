@@ -816,9 +816,8 @@ fn multi_file_imports_transitive_isolation_missing_and_cycles() {
 }
 
 #[test]
-fn p0_arc_early_exit_and_opt_e2e_edge_cases() {
-    // 1. Early break / continue / return inside ARC loops allocating ref struct, array, and >14B str -> 0 leaks.
-    let early_exit_src = r#"
+fn p0_arc_early_exit_loop_zero_leaks() {
+    let src = r#"
 ref struct Item
     v: i64
 end
@@ -845,10 +844,100 @@ pub fn main() -> i64
     return find_target(20)
 end
 "#;
-    // i=4: it.v=3, arr[1]=4, s.len()=32 -> 3 + 4 + 32 = 39
-    assert_eq!(run_source(early_exit_src), 39);
+    assert_eq!(run_source(src), 39);
+}
 
-    // 2. BCE with len == 0 (empty array, 0 iterations -> Ok(0), not TrapOob) and negative index -> TrapOob + 0 leaks.
+#[test]
+fn p0_arc_external_array_push_in_loop_and_branch() {
+    // Previously UAF + double-free when pushing to an uninitialized/nil array inside a loop or branch.
+    let loop_src = r#"
+pub fn main() -> i64
+    var a: [..]i64
+    var i: i64 = 0
+    while i < 5 do
+        a.push(i * 10)
+        i += 1
+    end
+    return a[0] + a[4] + a.len()
+end
+"#;
+    assert_eq!(run_source(loop_src), 45);
+
+    let branch_src = r#"
+pub fn main() -> i64
+    var a: [..]i64
+    let cond = true
+    if cond then
+        a.push(7)
+        a.push(9)
+    end
+    return a.len() + a[1]
+end
+"#;
+    assert_eq!(run_source(branch_src), 11);
+}
+
+#[test]
+fn p0_arc_escaping_slice_alias_and_single_eval_receiver() {
+    // Alias/slice escaping across a branch/loop must not UAF the backing array.
+    let slice_src = r#"
+pub fn main() -> i64
+    let a = [10, 20, 30, 40]
+    let s = a[1..3]
+    var sum: i64 = 0
+    if s.len == 2 then
+        sum = s[0] + s[1]
+    end
+    return sum
+end
+"#;
+    assert_eq!(run_source(slice_src), 50);
+
+    // Side-effecting receiver `get_holder().items.push(x)` must evaluate `get_holder()` strictly once.
+    let receiver_src = r#"
+ref struct Counter
+    calls: i64
+end
+ref struct Holder
+    items: [..]i64
+end
+fn get_holder(c: Counter, h: Holder) -> Holder
+    c.calls += 1
+    return h
+end
+pub fn main() -> i64
+    let c = Counter{ calls = 0 }
+    let h = Holder{}
+    get_holder(c, h).items.push(42)
+    get_holder(c, h).items.push(8)
+    return c.calls * 100 + h.items[0] + h.items[1]
+end
+"#;
+    assert_eq!(run_source(receiver_src), 250);
+}
+
+#[test]
+fn p1_arc_heap_str_containers_zero_leaks() {
+    let src = r#"
+ref struct BoxedStr
+    label: str
+    tags: [..]str
+end
+pub fn main() -> i64
+    let s1 = "heap_string_over_14_bytes_alpha"
+    let s2 = "heap_string_over_14_bytes_beta_"
+    var arr: [..]str = [s1]
+    arr.push(s2)
+    let b = BoxedStr{ label = s1 + "_copy" }
+    b.tags.push(s2 + "_tag")
+    return arr[0].len() + arr[1].len() + b.label.len() + b.tags[0].len()
+end
+"#;
+    assert_eq!(run_source(src), 31 + 31 + 36 + 35);
+}
+
+#[test]
+fn p0_opt_bce_licm_sroa_edge_cases() {
     let bce_empty_src = r#"
 fn sum_n(arr: [..]i64, n: i64) -> i64
     var i: i64 = 0
@@ -865,17 +954,11 @@ pub fn main() -> i64
 end
 "#;
     assert_eq!(run_source(bce_empty_src), 0);
+    execute_source(
+        "pub fn main() -> i64\n let a = [10, 20, 30]\n let idx = -1\n return a[idx]\nend\n",
+        VmStatus::TrapOob,
+    );
 
-    let bce_neg_src = r#"
-pub fn main() -> i64
-    let a = [10, 20, 30]
-    let idx = -1
-    return a[idx]
-end
-"#;
-    execute_source(bce_neg_src, VmStatus::TrapOob);
-
-    // 3. LICM with callee aliasing push (array mutated through alias inside loop -> sees new elements, 0 leaks).
     let licm_alias_src = r#"
 fn push_val(xs: [..]i64, v: i64)
     xs.push(v)
@@ -892,10 +975,8 @@ pub fn main() -> i64
     return sum + a.len()
 end
 "#;
-    // sum = 20+21+22+23 = 86, a.len() = 5 -> 91
     assert_eq!(run_source(licm_alias_src), 91);
 
-    // 4. SROA with loop-mutated value struct fields.
     let sroa_loop_src = r#"
 struct Vec2
     x: i64
@@ -911,101 +992,83 @@ pub fn main() -> i64
     return p.x * 100 + p.y
 end
 "#;
-    // i=0: (3, 3), i=1: (5, 6), i=2: (7, 11), i=3: (9, 18), i=4: (11, 27) -> 1127
     assert_eq!(run_source(sroa_loop_src), 1127);
 }
 
 #[test]
-fn p1_const_visibility_diamond_imports_casts_and_host_errors() {
-    // 1. const reassignment rejected with exact error code (E3001 / E3005 / E3008).
-    let const_reassign = r#"
+fn p1_const_reassign_field_mutation_and_shadowing() {
+    for (name, src) in [
+        ("const_reassign", "pub fn main() -> i64\n const X: i64 = 10\n X = 20\n return X\nend\n"),
+        (
+            "const_field_mutate",
+            "struct Pt\n x: i64\nend\npub fn main() -> i64\n const p = Pt{ x = 1 }\n p.x = 2\n return p.x\nend\n",
+        ),
+    ] {
+        let err = compile_source(name, src).expect_err(name);
+        assert!(
+            err.diagnostics.items.iter().any(|d| d.code == "E3005"),
+            "{name}: expected E3005, got {:?}",
+            err.diagnostics.items
+        );
+    }
+
+    // Inner `var X` cleanly shadows outer/module `const X`.
+    let shadow_src = r#"
+const X: i64 = 100
 pub fn main() -> i64
-    const X: i64 = 10
-    X = 20
-    return X
+    var res: i64 = X
+    if true then
+        var X: i64 = 0
+        X = 7
+        res += X
+    end
+    return res
 end
 "#;
-    let err = compile_source("const_reassign.luna", const_reassign).expect_err("const reassign");
-    assert!(
-        err.diagnostics
-            .items
-            .iter()
-            .any(|d| d.code == "E3001" || d.code == "E3005" || d.code == "E3008"),
-        "unexpected const reassign error: {:?}",
-        err.diagnostics.items
-    );
+    assert_eq!(run_source(shadow_src), 107);
+}
 
-    // 2. Full pub visibility matrix (private fn, private struct, private field, private enum, private const).
+#[test]
+fn p1_visibility_and_diamond_imports() {
     let vis_dir = std::env::temp_dir().join("lunaria_p1_vis_matrix");
     let _ = std::fs::remove_dir_all(&vis_dir);
     std::fs::create_dir_all(&vis_dir).unwrap();
     std::fs::write(
         vis_dir.join("libm.luna"),
-        r#"
-pub const PUB_C: i64 = 1
-const PRIV_C: i64 = 2
-pub struct PubBox
-    pub open: i64
-    secret: i64
-end
-struct PrivBox
-    pub x: i64
-end
-enum PrivEnum
-    A
-    B
-end
-fn priv_fn() -> i64
-    return 9
-end
-"#,
+        "pub struct PubBox\n pub open: i64\n secret: i64\nend\nenum PrivEnum\n A\nend\nfn priv_fn() -> i64\n return 9\nend\n",
     )
     .unwrap();
-    for (fname, body, code) in [
-        (
-            "bad_fn.luna",
-            "import libm\npub fn main() -> i64\n    return libm.priv_fn()\nend\n",
-            "E3004",
-        ),
+    for (fname, body) in [
+        ("bad_fn.luna", "import libm\npub fn main() -> i64\n return libm.priv_fn()\nend\n"),
         (
             "bad_field.luna",
-            "import libm\npub fn main() -> i64\n    let b = libm.PubBox{ open = 1, secret = 2 }\n    return b.secret\nend\n",
-            "E3004",
+            "import libm\npub fn main() -> i64\n let b = libm.PubBox{ open = 1, secret = 2 }\n return b.secret\nend\n",
         ),
-        (
-            "bad_enum.luna",
-            "import libm\npub fn main(e: libm.PrivEnum) -> i64\n    return 0\nend\n",
-            "E3004",
-        ),
+        ("bad_enum.luna", "import libm\npub fn main(e: libm.PrivEnum) -> i64\n return 0\nend\n"),
     ] {
         std::fs::write(vis_dir.join(fname), body).unwrap();
         let err = lunaria_compiler::compile_file(&vis_dir.join(fname)).expect_err(fname);
-        assert!(
-            err.diagnostics.items.iter().any(|d| d.code == code),
-            "{fname}: expected {code}, got {:?}",
-            err.diagnostics.items
-        );
+        assert!(err.diagnostics.items.iter().any(|d| d.code == "E3004"), "{fname}: {err:?}");
     }
     let _ = std::fs::remove_dir_all(&vis_dir);
 
-    // 3. Diamond imports (A -> B, C -> D) + shadowed private helper names across B and C.
     let dia_dir = std::env::temp_dir().join("lunaria_p1_diamond");
     let _ = std::fs::remove_dir_all(&dia_dir);
     std::fs::create_dir_all(&dia_dir).unwrap();
-    std::fs::write(dia_dir.join("d.luna"), "pub fn base() -> i64\n    return 100\nend\n").unwrap();
+    std::fs::write(dia_dir.join("d.luna"), "pub fn base() -> i64\n return 100\nend\n").unwrap();
     std::fs::write(
         dia_dir.join("b.luna"),
-        "import d\nfn helper() -> i64\n    return 7\nend\npub fn compute() -> i64\n    return d.base() + helper()\nend\n",
+        "import d\nfn helper() -> i64\n return 7\nend\npub fn compute() -> i64\n return d.base() + helper()\nend\n",
     )
     .unwrap();
     std::fs::write(
         dia_dir.join("c.luna"),
-        "import d\nfn helper() -> i64\n    return 13\nend\npub fn compute() -> i64\n    return d.base() + helper()\nend\n",
+        "import d\nfn helper() -> i64\n return 13\nend\npub fn compute() -> i64\n return d.base() + helper()\nend\n",
     )
     .unwrap();
     std::fs::write(
         dia_dir.join("a.luna"),
-        "import b\nimport c\npub fn main() -> i64\n    return b.compute() + c.compute()\nend\n",
+        "import b\nimport c\npub fn main() -> i64\n return b.compute() + c.compute()\nend\n",
     )
     .unwrap();
     let dia_out = lunaria_compiler::compile_file(&dia_dir.join("a.luna")).expect("diamond compile");
@@ -1014,55 +1077,30 @@ end
     assert_eq!(dvm.reg(0), Some(220));
     assert_eq!(dvm.arc_live_count(), 0);
     let _ = std::fs::remove_dir_all(&dia_dir);
+}
 
-    // 4. Illegal casts ("hi" as i64, Struct{} as i64, 1 as str) + NaN as i64.
+#[test]
+fn p1_illegal_casts_and_host_fn_errors() {
     for (name, src) in [
-        ("str_to_i64", "pub fn main() -> i64\n    return \"hi\" as i64\nend\n"),
+        ("str_to_i64", "pub fn main() -> i64\n return \"hi\" as i64\nend\n"),
         (
             "struct_to_i64",
-            "struct S\n    x: i64\nend\npub fn main() -> i64\n    return S{ x = 1 } as i64\nend\n",
+            "struct S\n x: i64\nend\npub fn main() -> i64\n return S{ x = 1 } as i64\nend\n",
         ),
-        ("i64_to_str", "pub fn main() -> str\n    return 1 as str\nend\n"),
+        ("i64_to_str", "pub fn main() -> str\n return 1 as str\nend\n"),
     ] {
         assert!(compile_source(name, src).is_err(), "{name} cast should be rejected");
     }
-    let nan_cast = r#"
-pub fn main() -> i64
-    let z = 0.0
-    let nan = z / z
-    return nan as i64
-end
-"#;
-    // NaN as i64 compiles cleanly and does not trap.
-    let _ = run_source(nan_cast);
+    let _ = run_source(
+        "pub fn main() -> i64\n let z = 0.0\n let nan = z / z\n return nan as i64\nend\n",
+    );
 
-    // 5. @host fn illegal parameter type and wrong arity.
-    let bad_host_param = r#"
-struct Pair
-    a: i64
-    b: i64
-end
-@host
-fn take_pair(p: Pair) -> i64
-    return 0
-end
-pub fn main() -> i64
-    return 0
-end
-"#;
-    let err = compile_source("bad_host_param", bad_host_param).expect_err("bad host param");
+    let bad_param = "struct Pair\n a: i64\n b: i64\nend\n@host\nfn take_pair(p: Pair) -> i64\n return 0\nend\npub fn main() -> i64\n return 0\nend\n";
+    let err = compile_source("bad_host_param", bad_param).expect_err("bad host param");
     assert!(err.diagnostics.items.iter().any(|d| d.code == "E3015"));
 
-    let bad_host_arity = r#"
-@host
-fn ping(x: i64) -> i64
-    return 0
-end
-pub fn main() -> i64
-    return ping(1, 2)
-end
-"#;
-    let err = compile_source("bad_host_arity", bad_host_arity).expect_err("bad host arity");
+    let bad_arity = "@host\nfn ping(x: i64) -> i64\n return 0\nend\npub fn main() -> i64\n return ping(1, 2)\nend\n";
+    let err = compile_source("bad_host_arity", bad_arity).expect_err("bad host arity");
     assert!(err.diagnostics.items.iter().any(|d| d.code == "E3002"));
 }
 

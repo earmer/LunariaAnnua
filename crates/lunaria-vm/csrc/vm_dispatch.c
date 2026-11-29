@@ -63,6 +63,172 @@ static inline uint64_t arithmetic_shr(uint64_t value, uint64_t amount) {
     return ((value ^ sign) >> shift) ^ sign;
 }
 
+static inline int is_arc_bytes_kind(uint8_t kind) {
+    return kind == ARC_KIND_BYTES || kind == ARC_KIND_STRUCT;
+}
+
+static inline void arc_retain_raw(ArcHeader *h) {
+    if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
+        h->rc += 1u;
+    }
+}
+
+static inline void arc_release_raw(VmContext *ctx, ArcHeader *h) {
+    if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
+        if (--h->rc == 0u) {
+            lunaria_rt_arc_drop(ctx, h);
+        }
+    }
+}
+
+static inline int arena_try_alloc_fast(
+    FrameArena *arena, uint64_t size, uint8_t align_shift, uint64_t *out
+) {
+    if (LUNARIA_UNLIKELY(arena == NULL || align_shift >= 31u || size == 0u)) {
+        return 0;
+    }
+    uintptr_t cur = (uintptr_t)arena->ptr;
+    uintptr_t start = (uintptr_t)arena->start;
+    if (LUNARIA_UNLIKELY(cur < start || size > (uint64_t)(cur - start))) {
+        return 0;
+    }
+    uintptr_t align_mask = ((uintptr_t)1u << align_shift) - 1u;
+    uintptr_t next = (cur - (uintptr_t)size) & ~align_mask;
+    if (LUNARIA_UNLIKELY(next < start)) {
+        return 0;
+    }
+    arena->ptr = (uint8_t *)next;
+    *out = (uint64_t)next;
+    return 1;
+}
+
+static inline uint64_t map_hash_u64(uint64_t key, uint8_t *out_tag) {
+    uint64_t h = key * MAP_HASH_MUL;
+    h ^= h >> 32;
+    *out_tag = (uint8_t)(MAP_CTRL_OCCUPIED_BIT | (h >> 57));
+    return h;
+}
+
+/* Bounded open-addressing probe: returns slot index or UINT64_MAX if absent. */
+static inline uint64_t map_find_u64_slot(const ArcMap *m, uint64_t key) {
+    if (m->ctrl == NULL || m->len == 0u) {
+        return UINT64_MAX;
+    }
+    uint8_t tag;
+    uint32_t mask = m->cap_mask;
+    uint32_t idx = (uint32_t)map_hash_u64(key, &tag) & mask;
+    uint32_t stride = m->entry_stride;
+    for (uint32_t step = 0u; step <= mask; step++) {
+        uint8_t ctrl = m->ctrl[idx];
+        if (ctrl == MAP_CTRL_EMPTY) {
+            return UINT64_MAX;
+        }
+        if (ctrl == tag && m->entries[(size_t)idx * stride] == key) {
+            return (uint64_t)idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return UINT64_MAX;
+}
+
+/* Fast-path u64 insert/update when load factor permits; returns 0 to fall back to Rust rehash. */
+static inline int map_try_insert_u64_fast(ArcMap *m, uint64_t key, const uint64_t *val) {
+    uint32_t cap = (m->ctrl != NULL) ? (m->cap_mask + 1u) : 0u;
+    if (LUNARIA_UNLIKELY(cap == 0u || (m->len + m->tombstones + 1u) * 8u >= cap * 7u)) {
+        return 0;
+    }
+    uint8_t tag;
+    uint32_t mask = m->cap_mask;
+    uint32_t idx = (uint32_t)map_hash_u64(key, &tag) & mask;
+    uint32_t stride = m->entry_stride;
+    uint32_t vw = m->val_width;
+    uint32_t first_tomb = UINT32_MAX;
+    for (uint32_t step = 0u; step <= mask; step++) {
+        uint8_t ctrl = m->ctrl[idx];
+        if (ctrl == MAP_CTRL_EMPTY) {
+            uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : idx;
+            if (first_tomb != UINT32_MAX) {
+                m->tombstones -= 1u;
+            }
+            m->ctrl[dst] = tag;
+            uint64_t *slot = m->entries + (size_t)dst * stride;
+            slot[0] = key;
+            for (uint32_t k = 0u; k < vw; k++) {
+                slot[1u + k] = val[k];
+            }
+            m->len += 1u;
+            return 1;
+        }
+        if (ctrl == MAP_CTRL_TOMBSTONE) {
+            if (first_tomb == UINT32_MAX) {
+                first_tomb = idx;
+            }
+        } else if (ctrl == tag) {
+            uint64_t *slot = m->entries + (size_t)idx * stride;
+            if (slot[0] == key) {
+                for (uint32_t k = 0u; k < vw; k++) {
+                    slot[1u + k] = val[k];
+                }
+                return 1;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return 0;
+}
+
+static inline int eval_cast(uint64_t raw, uint8_t kind, uint64_t *out) {
+    switch (kind) {
+        case CAST_I64_TO_F64:
+            *out = f64_to_bits((double)(int64_t)raw);
+            return 1;
+        case CAST_U64_TO_F64:
+            *out = f64_to_bits((double)raw);
+            return 1;
+        case CAST_F64_TO_I64: {
+            double d = bits_to_f64(raw);
+            if (d != d) {
+                *out = 0u;
+            } else if (d >= 9223372036854775808.0) {
+                *out = (uint64_t)INT64_MAX;
+            } else if (d <= -9223372036854775808.0) {
+                *out = (uint64_t)INT64_MIN;
+            } else {
+                *out = (uint64_t)(int64_t)d;
+            }
+            return 1;
+        }
+        case CAST_F64_TO_U64: {
+            double d = bits_to_f64(raw);
+            if (d != d || d <= 0.0) {
+                *out = 0u;
+            } else if (d >= 18446744073709551616.0) {
+                *out = UINT64_MAX;
+            } else {
+                *out = (uint64_t)d;
+            }
+            return 1;
+        }
+        case CAST_TRUNC_I32:
+            *out = (uint64_t)(int64_t)(int32_t)(uint32_t)raw;
+            return 1;
+        case CAST_TRUNC_U8:
+            *out = raw & 0xFFu;
+            return 1;
+        case CAST_F64_TO_F32:
+            *out = f64_to_bits((double)(float)bits_to_f64(raw));
+            return 1;
+        case CAST_INT_TO_BOOL:
+            *out = (raw != 0u) ? 1u : 0u;
+            return 1;
+        case CAST_F64_TO_BOOL:
+            *out = (bits_to_f64(raw) != 0.0) ? 1u : 0u;
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 /* Direct C ArcArray view resolution (zero FFI!) */
 typedef struct ArrayBuffer {
     uint64_t *slots;
@@ -166,49 +332,48 @@ static LUNARIA_COLD uint32_t lunaria_vm_run_checked(VmContext *ctx) {
 #define LUNARIA_PRESERVE_NONE
 #endif
 
-/* 16-byte fast call frame overlaid on ctx->frames_base during fast-path execution.
-   Stores direct pointers so OP_CALL/OP_RET do a single stp/ldp with zero offset math. */
-typedef struct FastFrame {
-    const uint32_t *ret_pc;
-    uint64_t       *caller_base;
-} FastFrame;
-_Static_assert(sizeof(FastFrame) == sizeof(CallFrame), "FastFrame must match CallFrame size");
-
 /* 6-register hot signature: (ctx, pc, base, fuel, table, fp).
-   Entered only when `base_offset + 512 <= regs_cap` (guaranteed by entry & OP_CALL),
+   Entered only when `base_offset + FAST_PATH_REG_WINDOW <= regs_cap` (guaranteed by entry & OP_CALL),
    so every u8 register index + u8 width is in-bounds with ZERO per-op reg checks!
    A sentinel 0xFF at code_base[code_len] guarantees fallthrough traps with ZERO pc checks! */
 typedef uint32_t (LUNARIA_PRESERVE_NONE *OpHandler)(
     VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel,
-    const void *table, FastFrame *fp);
+    const void *table, VmFrame *fp);
 #define OP_SIG VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel, \
-               const void *table, FastFrame *fp
+               const void *table, VmFrame *fp
 
 static const OpHandler k_dispatch_table[256];
 
-static LUNARIA_COLD void sync_fast_to_call_frames(VmContext *ctx, FastFrame *fp) {
-    FastFrame *base_fp = (FastFrame *)ctx->frames_base;
+static LUNARIA_COLD void sync_fast_to_call_frames(VmContext *ctx, VmFrame *fp) {
+    VmFrame *base_fp = ctx->frames_base;
     uint32_t count = (uint32_t)(fp - base_fp);
+    const uint32_t *code_end = ctx->code_base + ctx->code_len;
     ctx->frame_count = count;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint32_t *ret_pc = base_fp[i].ret_pc;
-        uint64_t *caller_base = base_fp[i].caller_base;
-        ctx->frames_base[i] = (CallFrame){
-            .func_id = 0u,
-            .base_offset = (uint32_t)(caller_base - ctx->regs_base),
-            .saved_pc = (uint32_t)(ret_pc - ctx->code_base),
-            .ret_reg = LUNARIA_INSN_C(ret_pc[-1]),
+    for (uint32_t i = 0u; i < count; i++) {
+        FastFrame ff = base_fp[i].fast;
+        uint32_t func_id = 0u;
+        uint8_t ret_reg = 0u;
+        if (ff.ret_pc > ctx->code_base && ff.ret_pc <= code_end) {
+            uint32_t call_insn = ff.ret_pc[-1];
+            func_id = LUNARIA_INSN_B(call_insn);
+            ret_reg = LUNARIA_INSN_C(call_insn);
+        }
+        base_fp[i].call = (CallFrame){
+            .func_id = func_id,
+            .base_offset = (uint32_t)(ff.caller_base - ctx->regs_base),
+            .saved_pc = (uint32_t)(ff.ret_pc - ctx->code_base),
+            .ret_reg = ret_reg,
             ._pad = {0, 0, 0},
         };
     }
 }
 
-static LUNARIA_COLD FastFrame *rebuild_fast_from_call_frames(VmContext *ctx) {
-    FastFrame *base_fp = (FastFrame *)ctx->frames_base;
+static LUNARIA_COLD VmFrame *rebuild_fast_from_call_frames(VmContext *ctx) {
+    VmFrame *base_fp = ctx->frames_base;
     uint32_t count = ctx->frame_count;
-    for (uint32_t i = 0; i < count; i++) {
-        CallFrame cf = ctx->frames_base[i];
-        base_fp[i] = (FastFrame){
+    for (uint32_t i = 0u; i < count; i++) {
+        CallFrame cf = base_fp[i].call;
+        base_fp[i].fast = (FastFrame){
             .ret_pc = ctx->code_base + cf.saved_pc,
             .caller_base = ctx->regs_base + cf.base_offset,
         };
@@ -223,10 +388,25 @@ static LUNARIA_COLD LUNARIA_PRESERVE_NONE uint32_t trap_oob_fast(OP_SIG) {
 }
 
 static LUNARIA_COLD uint32_t trap_status_fast(
-    VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel, FastFrame *fp, uint32_t st
+    VmContext *ctx, const uint32_t *pc, uint64_t *base, uint64_t fuel, VmFrame *fp, uint32_t st
 ) {
     sync_fast_to_call_frames(ctx, fp);
     return trap_exit(ctx, pc, base, fuel, st);
+}
+
+/* Transitions a valid OP_CALL into the checked loop when remaining regs < FAST_PATH_REG_WINDOW. */
+static LUNARIA_COLD uint32_t op_call_fallback_checked(
+    VmContext *ctx, const uint32_t *ret_pc, uint64_t *caller_base,
+    uint64_t fuel, VmFrame *fp, uint8_t win_off, uint32_t entry_pc
+) {
+    fp->fast.ret_pc = ret_pc;
+    fp->fast.caller_base = caller_base;
+    fp += 1;
+    sync_fast_to_call_frames(ctx, fp);
+    ctx->pc_idx = entry_pc;
+    ctx->base_offset = (uint32_t)(caller_base - ctx->regs_base) + (uint32_t)win_off;
+    ctx->fuel = fuel;
+    return lunaria_vm_run_checked(ctx);
 }
 
 #define LUNARIA_FAST_PATH 1
@@ -252,9 +432,7 @@ static LUNARIA_COLD uint32_t trap_status_fast(
     } while (0)
 
 static LUNARIA_PRESERVE_NONE uint32_t op_invalid(OP_SIG) {
-    (void)table;
-    ctx->frame_count = (uint32_t)(fp - (FastFrame *)ctx->frames_base);
-    return trap_exit(ctx, pc, base, fuel, STATUS_TRAP_OOB);
+    LUNARIA_MUSTTAIL return trap_oob_fast(ctx, pc, base, fuel, table, fp);
 }
 
 #include "vm_ops.inc"
@@ -295,8 +473,6 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_CTX_PUSH]     = op_ctx_push,
     [OP_CTX_POP]      = op_ctx_pop,
     [OP_ARC_ALLOC]    = op_arc_alloc,
-    [OP_RC_INC]       = op_rc_inc,
-    [OP_RC_DEC]       = op_rc_dec,
     [OP_WEAK_NEW]     = op_weak_new,
     [OP_WEAK_UPGRADE] = op_weak_upgrade,
     [OP_ARENA_ALLOC]  = op_arena_alloc,
@@ -316,8 +492,6 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_SHR] = op_shr,
     [OP_LOAD_FIELD] = op_load_field,
     [OP_STORE_FIELD] = op_store_field,
-    [OP_LOAD_ARENA_FIELD] = op_load_arena_field,
-    [OP_STORE_ARENA_FIELD] = op_store_arena_field,
     [OP_ARRAY_NEW] = op_array_new,
     [OP_ARRAY_LOAD] = op_array_load,
     [OP_ARRAY_STORE] = op_array_store,
@@ -376,14 +550,15 @@ uint32_t lunaria_vm_run(VmContext *ctx) {
     if (LUNARIA_UNLIKELY(!validate_entry_ctx(ctx))) {
         return STATUS_TRAP_OOB;
     }
-    if (LUNARIA_UNLIKELY(ctx->regs_cap < 512u || ctx->base_offset > ctx->regs_cap - 512u)) {
+    if (LUNARIA_UNLIKELY(ctx->regs_cap < FAST_PATH_REG_WINDOW ||
+                         ctx->base_offset > ctx->regs_cap - FAST_PATH_REG_WINDOW)) {
         return lunaria_vm_run_checked(ctx);
     }
     const uint32_t *pc = ctx->code_base + ctx->pc_idx;
     uint64_t *base = ctx->regs_base + ctx->base_offset;
     uint64_t fuel = ctx->fuel;
-    FastFrame *fp = (ctx->frame_count == 0u)
-        ? (FastFrame *)ctx->frames_base
+    VmFrame *fp = (ctx->frame_count == 0u)
+        ? ctx->frames_base
         : rebuild_fast_from_call_frames(ctx);
     return k_dispatch_table[LUNARIA_INSN_OP(*pc)](ctx, pc, base, fuel, k_dispatch_table, fp);
 }

@@ -436,34 +436,157 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn type_arc_mask(&self, ty: &Type) -> u8 {
+    fn shift_drop_masks(arc: u64, str_: u64, shift: u32) -> Option<(u64, u64)> {
+        let fits = |m: u64| m == 0 || (shift < 64 && (64 - m.leading_zeros()) + shift <= 64);
+        (fits(arc) && fits(str_))
+            .then(|| (arc.checked_shl(shift).unwrap_or(0), str_.checked_shl(shift).unwrap_or(0)))
+    }
+
+    fn type_drop_masks(&self, ty: &Type) -> Result<(u64, u64), String> {
         match ty {
-            Type::DynArray(_)
-            | Type::Map {
-                ..
+            Type::DynArray(_) | Type::Map(..) | Type::RefStruct(_) | Type::Slice(_) => Ok((1, 0)),
+            Type::Str => Ok((0, 1)),
+            Type::Struct(id) => self.struct_drop_masks(*id),
+            Type::Optional(inner) => {
+                let (am, sm) = self.type_drop_masks(inner)?;
+                Self::shift_drop_masks(am, sm, 1).ok_or_else(|| {
+                    "optional ARC/str payload exceeds 64-slot drop mask limit".into()
+                })
             }
-            | Type::RefStruct(_)
-            | Type::Slice(_) => 1,
-            Type::Struct(id) => self.struct_arc_mask(*id),
-            Type::Optional(inner) => self.type_arc_mask(inner).wrapping_shl(1),
-            _ => 0,
+            _ => Ok((0, 0)),
         }
     }
 
-    fn struct_arc_mask(&self, id: crate::types::TypeDefId) -> u8 {
+    fn struct_drop_masks(&self, id: crate::types::TypeDefId) -> Result<(u64, u64), String> {
         let Some(s) = self.checked.get_struct(id) else {
-            return 0;
+            return Ok((0, 0));
         };
-        let mut mask = 0u8;
-        let mut off = 0u8;
+        let (mut arc_mask, mut str_mask, mut off) = (0u64, 0u64, 0u32);
         for f in &s.fields {
-            let fmask = self.type_arc_mask(&f.ty);
-            if off < 8 && fmask != 0 {
-                mask |= fmask.wrapping_shl(u32::from(off));
-            }
-            off = off.saturating_add(self.type_slots(&f.ty).max(1));
+            let (fam, fsm) = self.type_drop_masks(&f.ty)?;
+            let (sam, ssm) = Self::shift_drop_masks(fam, fsm, off).ok_or_else(|| {
+                format!(
+                    "struct `{}` ARC/str field `{}` exceeds 64-slot drop mask limit",
+                    s.name, f.name
+                )
+            })?;
+            arc_mask |= sam;
+            str_mask |= ssm;
+            off += u32::from(self.type_slots(&f.ty).max(1));
         }
-        mask
+        Ok((arc_mask, str_mask))
+    }
+
+    fn emit_str_retains(&mut self, ty: &Type, vals: &[ValId]) {
+        match ty {
+            Type::Str if vals.len() >= 2 => {
+                self.func.push_inst(self.cur_bb, None, InstOp::StrRetain([vals[0], vals[1]]));
+            }
+            Type::Optional(inner) if vals.len() > 1 => {
+                self.emit_str_retains(inner, &vals[1..]);
+            }
+            Type::Struct(id) => {
+                if let Some(s) = self.checked.get_struct(*id) {
+                    let fields: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+                    let mut off = 0usize;
+                    for fty in fields {
+                        let w = self.type_slots(&fty).max(1) as usize;
+                        if off + w <= vals.len() {
+                            self.emit_str_retains(&fty, &vals[off..off + w]);
+                        }
+                        off += w;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn has_eager_default(&self, ty: &Type) -> bool {
+        match ty {
+            Type::DynArray(_) | Type::Map(..) => true,
+            Type::Struct(id) => self
+                .checked
+                .get_struct(*id)
+                .is_some_and(|s| s.fields.iter().any(|f| self.has_eager_default(&f.ty))),
+            _ => false,
+        }
+    }
+
+    fn emit_new_map(&mut self, key_ty: &Type, val_ty: &Type) -> Result<ValId, String> {
+        if key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool) {
+            return Ok(self
+                .func
+                .push_inst(
+                    self.cur_bb,
+                    Some(IrType::ArcHandle),
+                    InstOp::MapNew {
+                        val_slots: 1,
+                        key_kind: 0,
+                    },
+                )
+                .1
+                .unwrap());
+        }
+        let key_slots = self.type_slots(key_ty);
+        let entry_w = key_slots + self.type_slots(val_ty).max(1);
+        let (kam, ksm) = self.type_drop_masks(key_ty)?;
+        let (vam, vsm) = self.type_drop_masks(val_ty)?;
+        let (svam, svsm) = Self::shift_drop_masks(vam, vsm, u32::from(key_slots))
+            .ok_or_else(|| "map entry exceeds 64-slot ARC drop mask limit".to_string())?;
+        Ok(self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::ArcHandle),
+                InstOp::ArrayNew {
+                    elem_slots: entry_w,
+                    arc_mask: kam | svam,
+                    str_mask: ksm | svsm,
+                },
+            )
+            .1
+            .unwrap())
+    }
+
+    fn emit_default_vals(&mut self, ty: &Type) -> Result<Vec<ValId>, String> {
+        match ty {
+            Type::DynArray(elem) => {
+                let elem_slots =
+                    lower_type(self.checked, elem).map(|t| t.slots().max(1)).unwrap_or(1);
+                let (arc_mask, str_mask) = self.type_drop_masks(elem)?;
+                let arr = self
+                    .func
+                    .push_inst(
+                        self.cur_bb,
+                        Some(IrType::ArcHandle),
+                        InstOp::ArrayNew {
+                            elem_slots,
+                            arc_mask,
+                            str_mask,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                Ok(vec![arr])
+            }
+            Type::Map(k, v) => Ok(vec![self.emit_new_map(k, v)?]),
+            Type::Struct(id) => {
+                let Some(s) = self.checked.get_struct(*id) else {
+                    return Ok(vec![self.emit_const_i64(0)]);
+                };
+                let field_tys: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+                let mut out = Vec::new();
+                for fty in field_tys {
+                    out.extend(self.emit_default_vals(&fty)?);
+                }
+                Ok(out)
+            }
+            _ => {
+                let w = self.type_slots(ty).max(1) as usize;
+                Ok((0..w).map(|_| self.emit_const_i64(0)).collect())
+            }
+        }
     }
 
     fn field_offset(&self, ty: &Type, name: &str) -> Option<(u8, u8)> {
@@ -921,6 +1044,15 @@ impl<'a> Lowerer<'a> {
                         return Ok(Some(vs[off as usize..off as usize + w].to_vec()));
                     }
                 }
+                if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(expr_id)
+                    && let Some(obj) = self.lower_expr(base_ast)?
+                {
+                    let w = self.type_slots(&self.expr_type(expr_id)).max(1);
+                    let out = (0..w)
+                        .map(|i| self.emit_mem_load(obj, off + i, is_arena, IrType::I64))
+                        .collect();
+                    return Ok(Some(out));
+                }
                 Ok(None)
             }
             AstNode::StructLit {
@@ -934,6 +1066,17 @@ impl<'a> Lowerer<'a> {
                 let Some(s) = self.checked.get_struct(id) else {
                     return Ok(None);
                 };
+                let field_defs: Vec<(String, Type, usize)> = {
+                    let mut off = 0usize;
+                    s.fields
+                        .iter()
+                        .map(|f| {
+                            let cur = off;
+                            off += self.type_slots(&f.ty).max(1) as usize;
+                            (f.name.clone(), f.ty.clone(), cur)
+                        })
+                        .collect()
+                };
                 let total_slots = self.type_slots(&Type::Struct(id)) as usize;
                 let mut vals: Vec<Option<ValId>> = vec![None; total_slots];
                 for &fid in self.module.arena.slice(fields) {
@@ -945,35 +1088,24 @@ impl<'a> Lowerer<'a> {
                         return Ok(None);
                     };
                     let fname = self.module.interner.resolve(name);
-                    let Some((off, _)) = self.field_offset(&Type::Struct(id), fname) else {
+                    let Some((_, fty, off)) = field_defs.iter().find(|(n, _, _)| n == fname) else {
                         return Ok(None);
                     };
-                    let Some(finfo) = s.fields.iter().find(|f| f.name == fname) else {
+                    let Some(fvals) = self.lower_any_vals(value, fty)? else {
                         return Ok(None);
-                    };
-                    let fvals = if self.type_slots(&finfo.ty) > 1 {
-                        let Some(vs) = self.lower_struct_expr(value)? else {
-                            return Ok(None);
-                        };
-                        vs
-                    } else {
-                        let Some(v) = self.lower_expr(value)? else {
-                            return Ok(None);
-                        };
-                        vec![v]
                     };
                     for (i, v) in fvals.into_iter().enumerate() {
-                        vals[off as usize + i] = Some(v);
+                        vals[*off + i] = Some(v);
                     }
                 }
-                let mut out = Vec::with_capacity(vals.len());
-                for v in vals {
-                    out.push(match v {
-                        Some(id) => id,
-                        None => self.emit_const_i64(0),
-                    });
+                for (_, fty, off) in &field_defs {
+                    if vals[*off].is_none() {
+                        for (i, v) in self.emit_default_vals(fty)?.into_iter().enumerate() {
+                            vals[*off + i] = Some(v);
+                        }
+                    }
                 }
-                Ok(Some(out))
+                Ok(Some(vals.into_iter().map(|v| v.unwrap()).collect()))
             }
             AstNode::Call {
                 callee,
@@ -1171,6 +1303,7 @@ impl<'a> Lowerer<'a> {
                 let Some(et) = lower_type(self.checked, &elem) else {
                     return Ok(None);
                 };
+                let (arc_mask, str_mask) = self.type_drop_masks(&elem)?;
                 let arr = self
                     .func
                     .push_inst(
@@ -1178,23 +1311,17 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::ArcHandle),
                         InstOp::ArrayNew {
                             elem_slots: et.slots().max(1),
-                            child_mask: self.type_arc_mask(&elem),
+                            arc_mask,
+                            str_mask,
                         },
                     )
                     .1
                     .unwrap();
                 for &eid in self.module.arena.slice(elems) {
-                    let vals = if self.type_slots(&elem) > 1 {
-                        let Some(vs) = self.lower_struct_expr(eid)? else {
-                            return Ok(None);
-                        };
-                        vs
-                    } else {
-                        let Some(v) = self.lower_expr(eid)? else {
-                            return Ok(None);
-                        };
-                        vec![v]
+                    let Some(vals) = self.lower_any_vals(eid, &elem)? else {
+                        return Ok(None);
                     };
+                    self.emit_str_retains(&elem, &vals);
                     self.func.push_inst(
                         self.cur_bb,
                         None,
@@ -1306,17 +1433,14 @@ impl<'a> Lowerer<'a> {
                 if !self.expr_type(index).is_int() {
                     return Err("array indices and slice endpoints must be integers".into());
                 }
-                let Type::Struct(id) = elem else {
+                let slots = self.type_slots(&elem);
+                if slots <= 1 && !matches!(elem, Type::Struct(_)) {
                     return Ok(None);
-                };
-                let Some(s) = self.checked.get_struct(id) else {
-                    return Ok(None);
-                };
-                let slots = self.type_slots(&Type::Struct(id));
+                }
                 let Some(idx) = self.lower_expr(index)? else {
                     return Ok(None);
                 };
-                if slice_meta.is_some() {
+                if slice_meta.is_some() || !matches!(elem, Type::Struct(_)) {
                     let mut extra_dsts = Vec::with_capacity(slots.saturating_sub(1) as usize);
                     for _ in 1..slots {
                         extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
@@ -1341,6 +1465,12 @@ impl<'a> Lowerer<'a> {
                     vals.extend(extra_dsts);
                     return Ok(Some(vals));
                 }
+                let Type::Struct(id) = elem else {
+                    unreachable!()
+                };
+                let Some(s) = self.checked.get_struct(id) else {
+                    return Ok(None);
+                };
                 let ptr = self
                     .func
                     .push_inst(
@@ -1410,44 +1540,33 @@ impl<'a> Lowerer<'a> {
                     return Ok(false);
                 };
                 if ir_ty.slots() > 1 || matches!(ty, Type::Struct(_)) {
-                    let Some(iid) = init else {
-                        return Ok(false);
-                    };
-                    let vs = if let Some(vs) = self.lower_struct_expr(iid)? {
-                        vs
-                    } else if let Type::Optional(_) = &ty
-                        && let Some(v) = self.lower_expr(iid)?
-                    {
-                        let one = self.emit_const_i64(1);
-                        vec![one, v]
+                    let vs = if let Some(iid) = init {
+                        if let Some(vs) = self.lower_struct_expr(iid)? {
+                            vs
+                        } else if let Type::Optional(_) = &ty
+                            && let Some(v) = self.lower_expr(iid)?
+                        {
+                            let one = self.emit_const_i64(1);
+                            vec![one, v]
+                        } else {
+                            return Ok(false);
+                        }
                     } else {
-                        return Ok(false);
+                        self.emit_default_vals(&ty)?
                     };
                     self.env.insert(vname, EnvVal::Struct(vs));
                     return Ok(true);
                 }
-                let val = if let Some(iid) = init {
+                let val = if let Some(iid) = init
+                    && !(matches!(self.module.arena.get(iid), AstNode::NilLit)
+                        && self.has_eager_default(&ty))
+                {
                     let Some(v) = self.lower_expr(iid)? else {
                         return Ok(false);
                     };
                     v
-                } else if let Type::DynArray(elem) = &ty {
-                    let Some(et) = lower_type(self.checked, elem) else {
-                        return Ok(false);
-                    };
-                    self.func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(IrType::ArcHandle),
-                            InstOp::ArrayNew {
-                                elem_slots: et.slots().max(1),
-                                child_mask: self.type_arc_mask(elem),
-                            },
-                        )
-                        .1
-                        .unwrap()
                 } else {
-                    self.emit_const_i64(0)
+                    self.emit_default_vals(&ty)?[0]
                 };
                 self.env.insert(vname, EnvVal::Scalar(val));
                 Ok(true)
@@ -1494,13 +1613,25 @@ impl<'a> Lowerer<'a> {
                         let Some(obj) = self.lower_expr(base_ast)? else {
                             return Ok(false);
                         };
+                        let ty = self.expr_type(target);
+                        if op == AssignOp::Assign && self.type_slots(&ty) > 1 {
+                            let Some(vals) = self.lower_any_vals(value, &ty)? else {
+                                return Ok(false);
+                            };
+                            if !is_arena {
+                                self.emit_str_retains(&ty, &vals);
+                            }
+                            for (i, v) in vals.into_iter().enumerate() {
+                                self.emit_mem_store(obj, off + i as u8, is_arena, v);
+                            }
+                            return Ok(true);
+                        }
                         let Some(rhs_raw) = self.lower_expr(value)? else {
                             return Ok(false);
                         };
                         let rhs = if op == AssignOp::Assign {
                             rhs_raw
                         } else {
-                            let ty = self.expr_type(target);
                             let Some(ir_ty) = lower_type(self.checked, &ty) else {
                                 return Ok(false);
                             };
@@ -1715,10 +1846,7 @@ impl<'a> Lowerer<'a> {
                         let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
                             return Ok(false);
                         };
-                        let was_nil = self.emit_is_zero(map);
-                        self.emit_general_map_insert(map, kvals, vvals, *key_ty == Type::Str);
-                        // Write back `map` only when it was initialized from `nil` (0) on first insert.
-                        self.writeback_collection_place_if_nil(object, map, was_nil)?;
+                        self.emit_general_map_insert(map, &key_ty, kvals, &val_ty, vvals);
                         return Ok(true);
                     }
                     if let Type::Slice(elem) = self.expr_type(object) {
@@ -3125,25 +3253,7 @@ impl<'a> Lowerer<'a> {
                     }
                     return Ok(Some(map));
                 }
-                let entry_w = self.type_slots(&key_ty) + self.type_slots(&val_ty).max(1);
-                let key_slots = self.type_slots(&key_ty);
-                let val_mask = if key_slots < 8 {
-                    self.type_arc_mask(&val_ty).wrapping_shl(u32::from(key_slots))
-                } else {
-                    0
-                };
-                let map = self
-                    .func
-                    .push_inst(
-                        self.cur_bb,
-                        Some(IrType::ArcHandle),
-                        InstOp::ArrayNew {
-                            elem_slots: entry_w,
-                            child_mask: val_mask,
-                        },
-                    )
-                    .1
-                    .unwrap();
+                let map = self.emit_new_map(&key_ty, &val_ty)?;
                 for &eid in self.module.arena.slice(entries) {
                     let AstNode::MapEntry {
                         key,
@@ -3158,7 +3268,7 @@ impl<'a> Lowerer<'a> {
                     let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
                         return Ok(None);
                     };
-                    self.emit_general_map_insert(map, kvals, vvals, *key_ty == Type::Str);
+                    self.emit_general_map_insert(map, &key_ty, kvals, &val_ty, vvals);
                 }
                 Ok(Some(map))
             }
@@ -3171,6 +3281,7 @@ impl<'a> Lowerer<'a> {
                 let Some(et) = lower_type(self.checked, &elem) else {
                     return Ok(None);
                 };
+                let (arc_mask, str_mask) = self.type_drop_masks(&elem)?;
                 let arr = self
                     .func
                     .push_inst(
@@ -3178,7 +3289,8 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::ArcHandle),
                         InstOp::ArrayNew {
                             elem_slots: et.slots().max(1),
-                            child_mask: self.type_arc_mask(&elem),
+                            arc_mask,
+                            str_mask,
                         },
                     )
                     .1
@@ -3193,17 +3305,10 @@ impl<'a> Lowerer<'a> {
                             "expected `{elem}`, found `{actual}` in bytecode expression"
                         ));
                     }
-                    let vals = if matches!(*elem, Type::Struct(_)) {
-                        let Some(vs) = self.lower_struct_expr(eid)? else {
-                            return Ok(None);
-                        };
-                        vs
-                    } else {
-                        let Some(v) = self.lower_expr(eid)? else {
-                            return Ok(None);
-                        };
-                        vec![v]
+                    let Some(vals) = self.lower_any_vals(eid, &elem)? else {
+                        return Ok(None);
                     };
+                    self.emit_str_retains(&elem, &vals);
                     self.func.push_inst(
                         self.cur_bb,
                         None,
@@ -3235,18 +3340,10 @@ impl<'a> Lowerer<'a> {
                     let Some(arr) = self.lower_expr(object)? else {
                         return Ok(None);
                     };
-                    let vals = if matches!(*elem, Type::Struct(_)) {
-                        let Some(vs) = self.lower_struct_expr(value)? else {
-                            return Ok(None);
-                        };
-                        vs
-                    } else {
-                        let Some(v) = self.lower_expr(value)? else {
-                            return Ok(None);
-                        };
-                        vec![v]
+                    let Some(vals) = self.lower_any_vals(value, &elem)? else {
+                        return Ok(None);
                     };
-                    let was_nil = self.emit_is_zero(arr);
+                    self.emit_str_retains(&elem, &vals);
                     self.func.push_inst(
                         self.cur_bb,
                         None,
@@ -3255,7 +3352,6 @@ impl<'a> Lowerer<'a> {
                             vals,
                         },
                     );
-                    self.writeback_collection_place_if_nil(object, arr, was_nil)?;
                     return Ok(Some(self.emit_const_i64(0)));
                 }
                 // `arena_alloc(StructLit)` or `arena_alloc(existing_arena_struct)`
@@ -3843,127 +3939,8 @@ impl<'a> Lowerer<'a> {
         Ok(true)
     }
 
-    fn emit_is_zero(&mut self, val: ValId) -> ValId {
-        let zero = self.emit_const_i64(0);
-        self.func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: CmpOp::Eq,
-                    lhs: val,
-                    rhs: zero,
-                },
-            )
-            .1
-            .unwrap()
-    }
-
-    fn writeback_collection_place_if_nil(
-        &mut self,
-        place_ast: AstId,
-        handle: ValId,
-        was_nil: ValId,
-    ) -> Result<(), String> {
-        let wb_bb = self.func.new_block();
-        let done_bb = self.func.new_block();
-        self.func.set_term(
-            self.cur_bb,
-            Terminator::Branch {
-                cond: was_nil,
-                then_bb: wb_bb,
-                then_args: Vec::new(),
-                else_bb: done_bb,
-                else_args: Vec::new(),
-            },
-        );
-        self.cur_bb = wb_bb;
-        let wrote_back = self.writeback_collection_place(place_ast, handle)?;
-        if wrote_back {
-            self.func.push_inst(self.cur_bb, None, InstOp::Release(handle));
-        }
-        self.func.set_term(
-            self.cur_bb,
-            Terminator::Jump {
-                target: done_bb,
-                args: Vec::new(),
-            },
-        );
-        self.cur_bb = done_bb;
-        Ok(())
-    }
-
-    fn writeback_collection_place(
-        &mut self,
-        place_ast: AstId,
-        handle: ValId,
-    ) -> Result<bool, String> {
-        if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(place_ast) {
-            if let Some(obj) = self.lower_expr(base_ast)? {
-                let op = if is_arena {
-                    InstOp::StoreArenaField {
-                        ptr: obj,
-                        slot_off: off,
-                        val: handle,
-                    }
-                } else {
-                    InstOp::StoreField {
-                        obj,
-                        slot_off: off,
-                        val: handle,
-                    }
-                };
-                self.func.push_inst(self.cur_bb, None, op);
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        if let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(place_ast)
-            && let AstNode::Index {
-                object: arr_ast,
-                index: idx_ast,
-            } = *self.module.arena.get(object)
-            && matches!(self.expr_type(arr_ast), Type::DynArray(_))
-        {
-            let fname = self.module.interner.resolve(field);
-            let elem_ty = self.expr_type(object);
-            if let Some((off, slots)) = self.field_offset(&elem_ty, fname)
-                && let (Some(arr), Some(idx)) =
-                    (self.lower_expr(arr_ast)?, self.lower_expr(idx_ast)?)
-            {
-                let ptr = self
-                    .func
-                    .push_inst(
-                        self.cur_bb,
-                        Some(IrType::Ptr),
-                        InstOp::ElemAddr {
-                            arr,
-                            idx,
-                            stride_slots: slots,
-                        },
-                    )
-                    .1
-                    .unwrap();
-                self.func.push_inst(
-                    self.cur_bb,
-                    None,
-                    InstOp::StoreOff {
-                        ptr,
-                        slot_off: off,
-                        val: handle,
-                    },
-                );
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn lower_any_vals(&mut self, expr_id: AstId, ty: &Type) -> Result<Option<Vec<ValId>>, String> {
-        if self.type_slots(ty) > 1 {
+        if self.type_slots(ty) > 1 || matches!(ty, Type::Struct(_)) {
             self.lower_struct_expr(expr_id)
         } else {
             Ok(self.lower_expr(expr_id)?.map(|v| vec![v]))
@@ -3973,10 +3950,12 @@ impl<'a> Lowerer<'a> {
     fn emit_general_map_insert(
         &mut self,
         map: ValId,
+        key_ty: &Type,
         key_vals: Vec<ValId>,
+        val_ty: &Type,
         val_vals: Vec<ValId>,
-        is_str: bool,
     ) {
+        let is_str = *key_ty == Type::Str;
         let key_w = key_vals.len() as u8;
         let idx = self
             .func
@@ -4018,6 +3997,9 @@ impl<'a> Lowerer<'a> {
                 else_args: Vec::new(),
             },
         );
+        self.cur_bb = push_bb;
+        self.emit_str_retains(key_ty, &key_vals);
+        self.emit_str_retains(val_ty, &val_vals);
         let mut entry = key_vals;
         entry.extend_from_slice(&val_vals);
         self.func.push_inst(
@@ -4035,6 +4017,8 @@ impl<'a> Lowerer<'a> {
                 args: Vec::new(),
             },
         );
+        self.cur_bb = store_bb;
+        self.emit_str_retains(val_ty, &val_vals);
         self.func.push_inst(
             store_bb,
             None,
@@ -4086,13 +4070,15 @@ impl<'a> Lowerer<'a> {
                 .1
                 .unwrap()
         } else {
+            let (arc_mask, str_mask) = self.struct_drop_masks(id)?;
             self.func
                 .push_inst(
                     self.cur_bb,
                     Some(IrType::ArcHandle),
                     InstOp::ArcAlloc {
                         size_bytes,
-                        child_mask: self.struct_arc_mask(id),
+                        arc_mask,
+                        str_mask,
                     },
                 )
                 .1
@@ -4111,53 +4097,31 @@ impl<'a> Lowerer<'a> {
             let Some((_, off, fty, _)) = slot_offsets.iter().find(|(n, _, _, _)| n == fname) else {
                 return Ok(None);
             };
-            let vals = if matches!(fty, Type::Struct(_)) {
-                let Some(vs) = self.lower_struct_expr(value)? else {
-                    return Ok(None);
-                };
-                vs
-            } else {
-                let Some(v) = self.lower_expr(value)? else {
-                    return Ok(None);
-                };
-                vec![v]
+            let Some(vals) = self.lower_any_vals(value, fty)? else {
+                return Ok(None);
             };
+            if !is_arena {
+                self.emit_str_retains(fty, &vals);
+            }
             for (i, v) in vals.into_iter().enumerate() {
                 let slot_off = *off + i as u8;
                 inited[slot_off as usize] = true;
-                let op = if is_arena {
-                    InstOp::StoreArenaField {
-                        ptr: obj,
-                        slot_off,
-                        val: v,
-                    }
-                } else {
-                    InstOp::StoreField {
-                        obj,
-                        slot_off,
-                        val: v,
-                    }
-                };
-                self.func.push_inst(self.cur_bb, None, op);
+                self.emit_mem_store(obj, slot_off, is_arena, v);
             }
         }
-        for (slot_off, was_inited) in inited.into_iter().enumerate() {
-            if !was_inited {
-                let z = self.emit_const_i64(0);
-                let op = if is_arena {
-                    InstOp::StoreArenaField {
-                        ptr: obj,
-                        slot_off: slot_off as u8,
-                        val: z,
+        for (_, off, fty, w) in &slot_offsets {
+            if !inited[*off as usize] {
+                if !is_arena && self.has_eager_default(fty) {
+                    let vals = self.emit_default_vals(fty)?;
+                    for (i, v) in vals.into_iter().enumerate() {
+                        self.emit_mem_store(obj, *off + i as u8, false, v);
                     }
-                } else {
-                    InstOp::StoreField {
-                        obj,
-                        slot_off: slot_off as u8,
-                        val: z,
+                } else if is_arena {
+                    let z = self.emit_const_i64(0);
+                    for i in 0..*w {
+                        self.emit_mem_store(obj, *off + i, true, z);
                     }
-                };
-                self.func.push_inst(self.cur_bb, None, op);
+                }
             }
         }
         Ok(Some(obj))

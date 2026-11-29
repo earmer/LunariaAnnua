@@ -201,7 +201,8 @@ pub enum InstOp {
     // --- Arrays, Slices, Maps, Strings & Internal Place Pointers ---
     ArrayNew {
         elem_slots: u8,
-        child_mask: u8,
+        arc_mask: u64,
+        str_mask: u64,
     },
     ArrayPush {
         arr: ValId,
@@ -369,7 +370,8 @@ pub enum InstOp {
     },
     ArcAlloc {
         size_bytes: u16,
-        child_mask: u8,
+        arc_mask: u64,
+        str_mask: u64,
     },
     LoadField {
         obj: ValId,
