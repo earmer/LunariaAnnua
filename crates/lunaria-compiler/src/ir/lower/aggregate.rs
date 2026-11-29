@@ -1,10 +1,9 @@
-//! Multi-slot / aggregate expression lowering (structs, strings, format strings,
-//! slices, optionals, and allocated ref/arena structs).
+//! Aggregate expression lowering (value structs, allocated ref/arena structs,
+//! strings, format strings, and `str.slice`).
 
-use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, FormatAlign, FormatKind, FormatSpec};
+use lunaria_syntax::{AstId, AstNode, AstRange, FormatAlign, FormatKind, FormatSpec};
 
-use super::types::lower_type;
-use super::{EnvVal, Lowerer};
+use super::{LoweredVal, Lowerer};
 use crate::ir::{DEF_PARAM, InstOp, IrType, ValId};
 use crate::types::{Type, TypeDefId};
 
@@ -39,105 +38,21 @@ fn pack_format_spec(spec: FormatSpec) -> u32 {
 }
 
 impl<'a> Lowerer<'a> {
-    pub(super) fn lower_any_vals(
+    pub(super) fn lower_fmt_string(
         &mut self,
-        expr_id: AstId,
-        ty: &Type,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        if self.type_slots(ty) > 1 || matches!(ty, Type::Struct(_)) {
-            self.lower_struct_expr(expr_id)
-        } else {
-            Ok(self.lower_expr(expr_id)?.map(|v| vec![v]))
-        }
-    }
-
-    pub(super) fn lower_struct_expr(
-        &mut self,
-        expr_id: AstId,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        self.set_span(self.module.arena.span(expr_id));
-        match *self.module.arena.get(expr_id) {
-            AstNode::NilLit => {
-                let ty = self.expr_type(expr_id);
-                if let Type::Optional(inner) = ty {
-                    let w = self.type_slots(&inner).max(1) as usize + 1;
-                    let vals = (0..w).map(|_| self.emit_const_i64(0)).collect();
-                    return Ok(Some(vals));
-                }
-                Ok(None)
-            }
-            AstNode::StrLit(sym) => {
-                let text = self.module.interner.resolve(sym).to_string();
-                Ok(self.emit_load_str(text).map(|s| s.to_vec()))
-            }
-            AstNode::FormatStr {
-                parts,
-            } => self.lower_fmt_string(parts),
-            AstNode::Binary {
-                op: BinOp::Add,
-                lhs,
-                rhs,
-            } if self.expr_type(lhs) == Type::Str => self.lower_str_concat(lhs, rhs),
-            AstNode::Call {
-                callee,
-                args,
-                ..
-            } if matches!(
-                self.module.arena.get(callee),
-                AstNode::FieldAccess { object, field }
-                    if self.module.interner.resolve(*field) == "slice"
-                        && self.expr_type(*object) == Type::Str
-            ) =>
-            {
-                let AstNode::FieldAccess {
-                    object,
-                    ..
-                } = *self.module.arena.get(callee)
-                else {
-                    unreachable!()
-                };
-                self.lower_str_slice_call(object, args)
-            }
-            AstNode::Ident(sym) => {
-                let name = self.module.interner.resolve(sym);
-                match self.env.get(name) {
-                    Some(EnvVal::Struct(vs)) => Ok(Some(vs.clone())),
-                    _ => Ok(None),
-                }
-            }
-            AstNode::FieldAccess {
-                ..
-            } => self.lower_struct_field_access(expr_id),
-            AstNode::StructLit {
-                fields,
-                ..
-            } => self.lower_struct_lit(expr_id, fields),
-            AstNode::Call {
-                callee,
-                args,
-                trailing_block: None,
-            } => self.lower_struct_call(expr_id, callee, args),
-            AstNode::ArrayLit {
-                elems,
-            } => self.lower_slice_lit(expr_id, elems),
-            AstNode::Index {
-                object,
-                index,
-            } => self.lower_struct_index(object, index),
-            _ => Ok(None),
-        }
-    }
-
-    fn lower_fmt_string(&mut self, parts: AstRange) -> Result<Option<Vec<ValId>>, String> {
+        parts: AstRange,
+    ) -> Result<Option<LoweredVal>, String> {
         let part_ids: Vec<AstId> = self.module.arena.slice(parts).to_vec();
         if part_ids.is_empty() {
-            return Ok(self.emit_load_str(String::new()).map(|s| s.to_vec()));
+            return Ok(self
+                .emit_load_str(String::new())
+                .map(|s| LoweredVal::multi(s.to_vec(), Type::Str)));
         }
         if part_ids.len() == 1
             && let AstNode::StrLit(sym) = *self.module.arena.get(part_ids[0])
         {
             let text = self.module.interner.resolve(sym).to_string();
-            return Ok(self.emit_load_str(text).map(|s| s.to_vec()));
+            return Ok(self.emit_load_str(text).map(|s| LoweredVal::multi(s.to_vec(), Type::Str)));
         }
         let Some(buf) = self.func.push_inst(self.cur_bb, Some(IrType::Ptr), InstOp::FmtNew).1
         else {
@@ -170,7 +85,7 @@ impl<'a> Lowerer<'a> {
                     let ety = self.expr_type(expr);
                     let spec_packed = pack_format_spec(spec);
                     if ety == Type::Str {
-                        let Some(sv) = self.lower_struct_expr(expr)? else {
+                        let Some(sv) = self.lower_expr(expr)? else {
                             return Ok(None);
                         };
                         self.func.push_inst(
@@ -178,14 +93,14 @@ impl<'a> Lowerer<'a> {
                             None,
                             InstOp::FmtPush {
                                 buf,
-                                val: sv[0],
-                                val_hi: Some(sv[1]),
+                                val: sv.slots[0],
+                                val_hi: Some(sv.slots[1]),
                                 kind: lunaria_vm::FMT_KIND_STR,
                                 spec_packed,
                             },
                         );
                     } else {
-                        let Some(val) = self.lower_expr(expr)? else {
+                        let Some(val) = self.lower_scalar(expr)? else {
                             return Ok(None);
                         };
                         let kind = match ety {
@@ -210,10 +125,10 @@ impl<'a> Lowerer<'a> {
                 _ => {}
             }
         }
-        let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+        let hi_val = self.func.new_val(IrType::StrHi, DEF_PARAM);
         let (iid, Some(lo_val)) = self.func.push_inst(
             self.cur_bb,
-            Some(IrType::I64),
+            Some(IrType::StrLo),
             InstOp::FmtFinish {
                 buf,
                 hi_val,
@@ -222,56 +137,40 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         self.func.val_defs[hi_val.0 as usize] = iid;
-        Ok(Some(vec![lo_val, hi_val]))
+        Ok(Some(LoweredVal::multi(vec![lo_val, hi_val], Type::Str)))
     }
 
-    fn lower_str_concat(&mut self, lhs: AstId, rhs: AstId) -> Result<Option<Vec<ValId>>, String> {
-        let (Some(lv), Some(rv)) = (self.lower_struct_expr(lhs)?, self.lower_struct_expr(rhs)?)
-        else {
+    pub(super) fn lower_str_concat(
+        &mut self,
+        lhs: AstId,
+        rhs: AstId,
+    ) -> Result<Option<LoweredVal>, String> {
+        let (Some(lv), Some(rv)) = (self.lower_expr(lhs)?, self.lower_expr(rhs)?) else {
             return Ok(None);
         };
-        let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+        let hi_val = self.func.new_val(IrType::StrHi, DEF_PARAM);
         let (iid, Some(lo_val)) = self.func.push_inst(
             self.cur_bb,
-            Some(IrType::I64),
+            Some(IrType::StrLo),
             InstOp::StrConcat {
-                lhs: [lv[0], lv[1]],
-                rhs: [rv[0], rv[1]],
+                lhs: [lv.slots[0], lv.slots[1]],
+                rhs: [rv.slots[0], rv.slots[1]],
                 hi_val,
             },
         ) else {
             return Ok(None);
         };
         self.func.val_defs[hi_val.0 as usize] = iid;
-        Ok(Some(vec![lo_val, hi_val]))
+        Ok(Some(LoweredVal::multi(vec![lo_val, hi_val], Type::Str)))
     }
 
-    fn lower_struct_field_access(&mut self, expr_id: AstId) -> Result<Option<Vec<ValId>>, String> {
-        if let Some((oname, off)) = self.resolve_local_struct_field(expr_id)
-            && let Some(EnvVal::Struct(vs)) = self.env.get(&oname)
-        {
-            let w = self.type_slots(&self.expr_type(expr_id)).max(1) as usize;
-            if (off as usize) + w <= vs.len() {
-                return Ok(Some(vs[off as usize..off as usize + w].to_vec()));
-            }
-        }
-        if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(expr_id)
-            && let Some(obj) = self.lower_expr(base_ast)?
-        {
-            let w = self.type_slots(&self.expr_type(expr_id)).max(1);
-            let out =
-                (0..w).map(|i| self.emit_mem_load(obj, off + i, is_arena, IrType::I64)).collect();
-            return Ok(Some(out));
-        }
-        Ok(None)
-    }
-
-    fn lower_struct_lit(
+    pub(super) fn lower_struct_lit(
         &mut self,
         expr_id: AstId,
         fields: AstRange,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        let id = match self.expr_type(expr_id) {
+    ) -> Result<Option<LoweredVal>, String> {
+        let ty = self.expr_type(expr_id);
+        let id = match ty {
             Type::Struct(id) | Type::ArenaStruct(id) => id,
             _ => return Ok(None),
         };
@@ -303,10 +202,10 @@ impl<'a> Lowerer<'a> {
             let Some((_, fty, off)) = field_defs.iter().find(|(n, _, _)| n == fname) else {
                 return Ok(None);
             };
-            let Some(fvals) = self.lower_any_vals(value, fty)? else {
+            let Some(fval) = self.lower_expr_as(value, fty)? else {
                 return Ok(None);
             };
-            for (i, v) in fvals.into_iter().enumerate() {
+            for (i, v) in fval.slots.into_iter().enumerate() {
                 vals[*off + i] = Some(v);
             }
         }
@@ -317,7 +216,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        Ok(Some(vals.into_iter().map(|v| v.unwrap()).collect()))
+        Ok(Some(LoweredVal::multi(vals.into_iter().map(|v| v.unwrap()).collect(), ty)))
     }
 
     pub(super) fn lower_allocated_struct(
@@ -325,14 +224,14 @@ impl<'a> Lowerer<'a> {
         id: TypeDefId,
         is_arena: bool,
         fields: AstRange,
-    ) -> Result<Option<ValId>, String> {
+    ) -> Result<Option<LoweredVal>, String> {
         let Some(s) = self.checked.get_struct(id) else {
             return Ok(None);
         };
         let mut slot_offsets = Vec::with_capacity(s.fields.len());
         let mut total_slots = 0u8;
         for f in &s.fields {
-            let w = lower_type(self.checked, &f.ty).map(|t| t.slots().max(1)).unwrap_or(1);
+            let w = self.type_slots(&f.ty).max(1);
             slot_offsets.push((f.name.clone(), total_slots, f.ty.clone(), w));
             total_slots = total_slots.saturating_add(w);
         }
@@ -377,13 +276,13 @@ impl<'a> Lowerer<'a> {
             let Some((_, off, fty, _)) = slot_offsets.iter().find(|(n, _, _, _)| n == fname) else {
                 return Ok(None);
             };
-            let Some(vals) = self.lower_any_vals(value, fty)? else {
+            let Some(fval) = self.lower_expr_as(value, fty)? else {
                 return Ok(None);
             };
             if !is_arena {
-                self.emit_str_retains(fty, &vals);
+                self.emit_str_retains(fty, &fval.slots);
             }
-            for (i, v) in vals.into_iter().enumerate() {
+            for (i, v) in fval.slots.into_iter().enumerate() {
                 let slot_off = *off + i as u8;
                 inited[slot_off as usize] = true;
                 self.emit_mem_store(obj, slot_off, is_arena, v);
@@ -404,19 +303,24 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        Ok(Some(obj))
+        let ty = if is_arena {
+            Type::ArenaStruct(id)
+        } else {
+            Type::RefStruct(id)
+        };
+        Ok(Some(LoweredVal::scalar(obj, ty)))
     }
 
     pub(super) fn lower_str_slice_call(
         &mut self,
         object: AstId,
         args: AstRange,
-    ) -> Result<Option<Vec<ValId>>, String> {
+    ) -> Result<Option<LoweredVal>, String> {
         let arg_ids: Vec<AstId> = self.module.arena.slice(args).to_vec();
         if arg_ids.len() != 2 {
             return Ok(None);
         }
-        let Some(sv) = self.lower_struct_expr(object)? else {
+        let Some(sv) = self.lower_expr(object)? else {
             return Ok(None);
         };
         let AstNode::CallArg {
@@ -433,16 +337,16 @@ impl<'a> Lowerer<'a> {
         else {
             return Ok(None);
         };
-        let (Some(start), Some(end)) = (self.lower_expr(start_ast)?, self.lower_expr(end_ast)?)
+        let (Some(start), Some(end)) = (self.lower_scalar(start_ast)?, self.lower_scalar(end_ast)?)
         else {
             return Ok(None);
         };
-        let hi_val = self.func.new_val(IrType::I64, DEF_PARAM);
+        let hi_val = self.func.new_val(IrType::StrHi, DEF_PARAM);
         let (iid, Some(lo_val)) = self.func.push_inst(
             self.cur_bb,
-            Some(IrType::I64),
+            Some(IrType::StrLo),
             InstOp::StrSlice {
-                src: [sv[0], sv[1]],
+                src: [sv.slots[0], sv.slots[1]],
                 start,
                 end,
                 hi_val,
@@ -451,6 +355,6 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         self.func.val_defs[hi_val.0 as usize] = iid;
-        Ok(Some(vec![lo_val, hi_val]))
+        Ok(Some(LoweredVal::multi(vec![lo_val, hi_val], Type::Str)))
     }
 }

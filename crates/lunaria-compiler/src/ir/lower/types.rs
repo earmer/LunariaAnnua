@@ -4,6 +4,7 @@
 //! or expression lowering.
 
 use super::Lowerer;
+use super::opt_val::OptVal;
 use crate::checker::CheckedProgram;
 use crate::ir::{InstOp, IrType, ValId};
 use crate::types::{ModuleId, Type, TypeDefId};
@@ -20,11 +21,14 @@ pub(super) fn struct_total_slots(checked: &CheckedProgram, id: TypeDefId, depth:
         let w = match &f.ty {
             Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1),
             Type::Slice(_) | Type::Str => 2,
-            Type::Optional(inner) => match inner.as_ref() {
-                Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1).saturating_add(1),
-                Type::Slice(_) | Type::Str => 3,
-                _ => 2,
-            },
+            Type::Optional(inner) => {
+                let inner_w = match inner.as_ref() {
+                    Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1),
+                    Type::Slice(_) | Type::Str => 2,
+                    _ => 1,
+                };
+                OptVal::total_slots_usize(inner_w)
+            }
             _ => 1,
         };
         total = total.saturating_add(w.max(1));
@@ -52,7 +56,7 @@ pub(super) fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> 
         Type::DynArray(_) | Type::RefStruct(_) | Type::Map(_, _) => Some(IrType::ArcHandle),
         Type::ArenaStruct(_) => Some(IrType::ArenaPtr),
         Type::Optional(inner) => {
-            let w = lower_type(checked, inner)?.slots().max(1).saturating_add(1);
+            let w = OptVal::total_slots(lower_type(checked, inner)?.slots());
             Some(IrType::Struct {
                 def: TypeDefId {
                     module: ModuleId(0),
@@ -91,7 +95,7 @@ impl<'a> Lowerer<'a> {
         match ty {
             Type::Unit => 0,
             Type::Slice(_) | Type::Str => 2,
-            Type::Optional(inner) => self.type_slots(inner).max(1).saturating_add(1),
+            Type::Optional(inner) => OptVal::total_slots(self.type_slots(inner)),
             Type::Struct(id) => self
                 .checked
                 .get_struct(*id)
@@ -117,12 +121,7 @@ impl<'a> Lowerer<'a> {
             Type::DynArray(_) | Type::Map(..) | Type::RefStruct(_) | Type::Slice(_) => Ok((1, 0)),
             Type::Str => Ok((0, 1)),
             Type::Struct(id) => self.struct_drop_masks(*id),
-            Type::Optional(inner) => {
-                let (am, sm) = self.type_drop_masks(inner)?;
-                Self::shift_drop_masks(am, sm, 1).ok_or_else(|| {
-                    "optional ARC/str payload exceeds 64-slot drop mask limit".into()
-                })
-            }
+            Type::Optional(inner) => self.opt_drop_masks(inner),
             _ => Ok((0, 0)),
         }
     }

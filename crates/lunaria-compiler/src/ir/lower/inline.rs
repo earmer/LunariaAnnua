@@ -4,38 +4,15 @@ use std::collections::HashMap;
 
 use lunaria_syntax::{AstId, AstNode, AstRange};
 
-use super::{EnvVal, Lowerer};
-use crate::ir::ValId;
-use crate::types::Type;
+use super::{LoweredVal, Lowerer};
 
 impl<'a> Lowerer<'a> {
-    pub(super) fn try_inline_leaf_call_scalar(
+    pub(super) fn try_inline_leaf_call(
         &mut self,
         call_id: AstId,
         callee: AstId,
         args: AstRange,
-    ) -> Result<Option<ValId>, String> {
-        Ok(self.try_inline_leaf_call_env(call_id, callee, args)?.and_then(|ev| ev.as_scalar()))
-    }
-
-    pub(super) fn try_inline_leaf_call_struct(
-        &mut self,
-        call_id: AstId,
-        callee: AstId,
-        args: AstRange,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        Ok(match self.try_inline_leaf_call_env(call_id, callee, args)? {
-            Some(EnvVal::Struct(vs)) => Some(vs),
-            _ => None,
-        })
-    }
-
-    fn try_inline_leaf_call_env(
-        &mut self,
-        call_id: AstId,
-        callee: AstId,
-        args: AstRange,
-    ) -> Result<Option<EnvVal>, String> {
+    ) -> Result<Option<LoweredVal>, String> {
         let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, call_id)) else {
             return Ok(None);
         };
@@ -90,11 +67,7 @@ impl<'a> Lowerer<'a> {
                 return Ok(None);
             }
         }
-        let res = if matches!(f.ret, Type::Struct(_)) {
-            self.lower_struct_expr(ret_expr)?.map(EnvVal::Struct)
-        } else {
-            self.lower_expr(ret_expr)?.map(EnvVal::Scalar)
-        };
+        let res = self.lower_expr_as(ret_expr, &f.ret)?;
         self.env = saved_env;
         Ok(res)
     }
@@ -105,8 +78,8 @@ impl<'a> Lowerer<'a> {
         receiver: Option<AstId>,
         callee: AstId,
         args: AstRange,
-    ) -> Result<Option<HashMap<String, EnvVal>>, String> {
-        let mut call_env: HashMap<String, EnvVal> = HashMap::new();
+    ) -> Result<Option<HashMap<String, LoweredVal>>, String> {
+        let mut call_env: HashMap<String, LoweredVal> = HashMap::new();
         if let Some(rid) = receiver
             && let AstNode::Param {
                 name,
@@ -118,10 +91,10 @@ impl<'a> Lowerer<'a> {
                 ..
             } = *self.module.arena.get(callee)
         {
-            let Some(ev) = self.lower_inline_arg(object, rty)? else {
+            let Some(lv) = self.lower_expr_as(object, rty)? else {
                 return Ok(None);
             };
-            call_env.insert(self.module.interner.resolve(name).to_string(), ev);
+            call_env.insert(self.module.interner.resolve(name).to_string(), lv);
         }
 
         let arg_slice = self.module.arena.slice(args);
@@ -136,19 +109,11 @@ impl<'a> Lowerer<'a> {
             else {
                 return Ok(None);
             };
-            let Some(ev) = self.lower_inline_arg(value, &param.ty)? else {
+            let Some(lv) = self.lower_expr_as(value, &param.ty)? else {
                 return Ok(None);
             };
-            call_env.insert(param.name.clone(), ev);
+            call_env.insert(param.name.clone(), lv);
         }
         Ok(Some(call_env))
-    }
-
-    fn lower_inline_arg(&mut self, expr: AstId, ty: &Type) -> Result<Option<EnvVal>, String> {
-        if matches!(ty, Type::Struct(_)) {
-            Ok(self.lower_struct_expr(expr)?.map(EnvVal::Struct))
-        } else {
-            Ok(self.lower_expr(expr)?.map(EnvVal::Scalar))
-        }
     }
 }

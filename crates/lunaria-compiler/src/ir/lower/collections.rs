@@ -2,8 +2,8 @@
 
 use lunaria_syntax::{AstId, AstNode, AstRange, BinOp};
 
-use super::Lowerer;
 use super::types::lower_type;
+use super::{LoweredVal, Lowerer};
 use crate::ir::{BlockId, DEF_PARAM, InstOp, IrType, ValId};
 use crate::types::Type;
 
@@ -47,6 +47,7 @@ impl<'a> Lowerer<'a> {
         if actual != expected
             && !(actual.is_int() && expected.is_int())
             && !(actual.is_float() && expected.is_float())
+            && !matches!(expected, Type::Optional(_))
         {
             return Err(format!("expected `{expected}`, found `{actual}` in bytecode expression"));
         }
@@ -57,13 +58,13 @@ impl<'a> Lowerer<'a> {
         &mut self,
         expr_id: AstId,
         elems: AstRange,
-    ) -> Result<Option<ValId>, String> {
-        let Type::DynArray(elem) = self.expr_type(expr_id) else {
+    ) -> Result<Option<LoweredVal>, String> {
+        let arr_ty = self.expr_type(expr_id);
+        let Type::DynArray(ref elem) = arr_ty else {
             return Ok(None);
         };
-        let Some(et) = lower_type(self.checked, &elem) else {
-            return Ok(None);
-        };
+        let elem = (**elem).clone();
+        let elem_slots = self.type_slots(&elem).max(1);
         let (arc_mask, str_mask) = self.type_drop_masks(&elem)?;
         let arr = self
             .func
@@ -71,7 +72,7 @@ impl<'a> Lowerer<'a> {
                 self.cur_bb,
                 Some(IrType::ArcHandle),
                 InstOp::ArrayNew {
-                    elem_slots: et.slots().max(1),
+                    elem_slots,
                     arc_mask,
                     str_mask,
                 },
@@ -81,33 +82,33 @@ impl<'a> Lowerer<'a> {
         for &eid in self.module.arena.slice(elems) {
             let actual = self.expr_type(eid);
             self.check_elem_type(&actual, &elem)?;
-            let Some(vals) = self.lower_any_vals(eid, &elem)? else {
+            let Some(val) = self.lower_expr_as(eid, &elem)? else {
                 return Ok(None);
             };
-            self.emit_str_retains(&elem, &vals);
+            self.emit_str_retains(&elem, &val.slots);
             self.func.push_inst(
                 self.cur_bb,
                 None,
                 InstOp::ArrayPush {
                     arr,
-                    vals,
+                    vals: val.slots,
                 },
             );
         }
-        Ok(Some(arr))
+        Ok(Some(LoweredVal::scalar(arr, arr_ty)))
     }
 
     pub(super) fn lower_slice_lit(
         &mut self,
         expr_id: AstId,
         elems: AstRange,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        let Type::Slice(elem) = self.expr_type(expr_id) else {
+    ) -> Result<Option<LoweredVal>, String> {
+        let slice_ty = self.expr_type(expr_id);
+        let Type::Slice(ref elem) = slice_ty else {
             return Ok(None);
         };
-        let Some(et) = lower_type(self.checked, &elem) else {
-            return Ok(None);
-        };
+        let elem = (**elem).clone();
+        let elem_slots = self.type_slots(&elem).max(1);
         let (arc_mask, str_mask) = self.type_drop_masks(&elem)?;
         let arr = self
             .func
@@ -115,7 +116,7 @@ impl<'a> Lowerer<'a> {
                 self.cur_bb,
                 Some(IrType::ArcHandle),
                 InstOp::ArrayNew {
-                    elem_slots: et.slots().max(1),
+                    elem_slots,
                     arc_mask,
                     str_mask,
                 },
@@ -123,16 +124,16 @@ impl<'a> Lowerer<'a> {
             .1
             .unwrap();
         for &eid in self.module.arena.slice(elems) {
-            let Some(vals) = self.lower_any_vals(eid, &elem)? else {
+            let Some(val) = self.lower_expr_as(eid, &elem)? else {
                 return Ok(None);
             };
-            self.emit_str_retains(&elem, &vals);
+            self.emit_str_retains(&elem, &val.slots);
             self.func.push_inst(
                 self.cur_bb,
                 None,
                 InstOp::ArrayPush {
                     arr,
-                    vals,
+                    vals: val.slots,
                 },
             );
         }
@@ -152,94 +153,14 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         self.func.val_defs[out_meta.0 as usize] = iid;
-        Ok(Some(vec![out_arr, out_meta]))
+        Ok(Some(LoweredVal::multi(vec![out_arr, out_meta], slice_ty)))
     }
 
     pub(super) fn lower_index(
         &mut self,
         object: AstId,
         index: AstId,
-    ) -> Result<Option<ValId>, String> {
-        if matches!(
-            *self.module.arena.get(index),
-            AstNode::FullRange
-                | AstNode::Binary {
-                    op: BinOp::Range | BinOp::RangeInclusive,
-                    ..
-                }
-        ) {
-            return Ok(None);
-        }
-        if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
-            return self.lower_map_index(object, index, &key_ty, &val_ty);
-        }
-        if let Type::Slice(elem) = self.expr_type(object) {
-            if !self.expr_type(index).is_int() {
-                return Err("array indices and slice endpoints must be integers".into());
-            }
-            let Some(sv) = self.lower_struct_expr(object)? else {
-                return Ok(None);
-            };
-            let Some(idx) = self.lower_expr(index)? else {
-                return Ok(None);
-            };
-            let Some(et) = lower_type(self.checked, &elem) else {
-                return Ok(None);
-            };
-            if et.slots() != 1 {
-                return Ok(None);
-            }
-            return Ok(self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(et),
-                    InstOp::ArrayLoad {
-                        arr: sv[0],
-                        slice_meta: Some(sv[1]),
-                        idx,
-                        offset: 0,
-                        extra_dsts: Vec::new(),
-                    },
-                )
-                .1);
-        }
-        let Type::DynArray(elem) = self.expr_type(object) else {
-            return Ok(None);
-        };
-        if !self.expr_type(index).is_int() {
-            return Err("array indices and slice endpoints must be integers".into());
-        }
-        let Some(et) = lower_type(self.checked, &elem) else {
-            return Ok(None);
-        };
-        if et.slots() != 1 {
-            return Ok(None);
-        }
-        let Some(arr) = self.lower_expr(object)? else {
-            return Ok(None);
-        };
-        let Some(idx) = self.lower_expr(index)? else {
-            return Ok(None);
-        };
-        Ok(self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(et),
-                InstOp::ArrGet1 {
-                    arr,
-                    idx,
-                },
-            )
-            .1)
-    }
-
-    pub(super) fn lower_struct_index(
-        &mut self,
-        object: AstId,
-        index: AstId,
-    ) -> Result<Option<Vec<ValId>>, String> {
+    ) -> Result<Option<LoweredVal>, String> {
         // Slice creation (`a[lo..hi]`, `a[lo..=hi]`, `a[..]`)
         let slice_flags = match *self.module.arena.get(index) {
             AstNode::FullRange => Some((4u8, None)),
@@ -259,40 +180,80 @@ impl<'a> Lowerer<'a> {
             return self.lower_slice_creation(object, base_flags, bounds);
         }
 
+        if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
+            return self.lower_map_index(object, index, &key_ty, &val_ty);
+        }
+
         let (elem, arr, slice_meta) = match self.expr_type(object) {
             Type::DynArray(elem) => {
-                let Some(a) = self.lower_expr(object)? else {
+                let Some(a) = self.lower_scalar(object)? else {
                     return Ok(None);
                 };
                 (*elem, a, None)
             }
             Type::Slice(elem) => {
-                let Some(vs) = self.lower_struct_expr(object)? else {
+                let Some(lv) = self.lower_expr(object)? else {
                     return Ok(None);
                 };
-                (*elem, vs[0], Some(vs[1]))
+                (*elem, lv.slots[0], Some(lv.slots[1]))
             }
             _ => return Ok(None),
         };
         if !self.expr_type(index).is_int() {
             return Err("array indices and slice endpoints must be integers".into());
         }
-        let slots = self.type_slots(&elem);
-        if slots <= 1 && !matches!(elem, Type::Struct(_)) {
-            return Ok(None);
-        }
-        let Some(idx) = self.lower_expr(index)? else {
+        let Some(idx) = self.lower_scalar(index)? else {
             return Ok(None);
         };
-        if slice_meta.is_some() || !matches!(elem, Type::Struct(_)) {
-            return Ok(self.emit_array_load(self.cur_bb, arr, slice_meta, idx, 0, slots));
+        let slots = self.type_slots(&elem).max(1);
+        if slots == 1 {
+            let Some(et) = lower_type(self.checked, &elem) else {
+                return Ok(None);
+            };
+            let op = if let Some(meta) = slice_meta {
+                InstOp::ArrayLoad {
+                    arr,
+                    slice_meta: Some(meta),
+                    idx,
+                    offset: 0,
+                    extra_dsts: Vec::new(),
+                }
+            } else {
+                InstOp::ArrGet1 {
+                    arr,
+                    idx,
+                }
+            };
+            return Ok(self
+                .func
+                .push_inst(self.cur_bb, Some(et), op)
+                .1
+                .map(|v| LoweredVal::scalar(v, elem)));
         }
+
+        if slice_meta.is_some() || !matches!(elem, Type::Struct(_)) {
+            return Ok(self
+                .emit_array_load(self.cur_bb, arr, slice_meta, idx, 0, slots)
+                .map(|vs| LoweredVal::multi(vs, elem)));
+        }
+
         let Type::Struct(id) = elem else {
             unreachable!()
         };
         let Some(s) = self.checked.get_struct(id) else {
             return Ok(None);
         };
+        let mut slot_tys = Vec::with_capacity(slots as usize);
+        for f in &s.fields {
+            let fw = self.type_slots(&f.ty).max(1);
+            if fw == 1 {
+                slot_tys.push(lower_type(self.checked, &f.ty).unwrap_or(IrType::I64));
+            } else {
+                for _ in 0..fw {
+                    slot_tys.push(IrType::I64);
+                }
+            }
+        }
         let ptr = self
             .func
             .push_inst(
@@ -307,8 +268,7 @@ impl<'a> Lowerer<'a> {
             .1
             .unwrap();
         let mut vals = Vec::with_capacity(slots as usize);
-        for off in 0..slots {
-            let ft = lower_type(self.checked, &s.fields[off as usize].ty).unwrap_or(IrType::I64);
+        for (off, ft) in slot_tys.into_iter().enumerate() {
             let v = self
                 .func
                 .push_inst(
@@ -316,14 +276,14 @@ impl<'a> Lowerer<'a> {
                     Some(ft),
                     InstOp::LoadOff {
                         ptr,
-                        slot_off: off,
+                        slot_off: off as u8,
                     },
                 )
                 .1
                 .unwrap();
             vals.push(v);
         }
-        Ok(Some(vals))
+        Ok(Some(LoweredVal::multi(vals, elem)))
     }
 
     fn lower_slice_creation(
@@ -331,20 +291,20 @@ impl<'a> Lowerer<'a> {
         object: AstId,
         base_flags: u8,
         bounds: Option<(AstId, AstId)>,
-    ) -> Result<Option<Vec<ValId>>, String> {
+    ) -> Result<Option<LoweredVal>, String> {
         let obj_ty = self.expr_type(object);
-        let (arr, slice_meta, is_slice) = match obj_ty {
-            Type::DynArray(_) => {
-                let Some(a) = self.lower_expr(object)? else {
+        let (arr, slice_meta, is_slice, elem_ty) = match obj_ty {
+            Type::DynArray(elem) => {
+                let Some(a) = self.lower_scalar(object)? else {
                     return Ok(None);
                 };
-                (a, None, false)
+                (a, None, false, *elem)
             }
-            Type::Slice(_) => {
-                let Some(vs) = self.lower_struct_expr(object)? else {
+            Type::Slice(elem) => {
+                let Some(lv) = self.lower_expr(object)? else {
                     return Ok(None);
                 };
-                (vs[0], Some(vs[1]), true)
+                (lv.slots[0], Some(lv.slots[1]), true, *elem)
             }
             _ => return Ok(None),
         };
@@ -352,7 +312,7 @@ impl<'a> Lowerer<'a> {
             if !self.expr_type(l_ast).is_int() || !self.expr_type(h_ast).is_int() {
                 return Err("array indices and slice endpoints must be integers".into());
             }
-            let (Some(l), Some(h)) = (self.lower_expr(l_ast)?, self.lower_expr(h_ast)?) else {
+            let (Some(l), Some(h)) = (self.lower_scalar(l_ast)?, self.lower_scalar(h_ast)?) else {
                 return Ok(None);
             };
             (Some(l), Some(h))
@@ -375,6 +335,6 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         self.func.val_defs[out_meta.0 as usize] = iid;
-        Ok(Some(vec![out_arr, out_meta]))
+        Ok(Some(LoweredVal::multi(vec![out_arr, out_meta], Type::Slice(Box::new(elem_ty)))))
     }
 }

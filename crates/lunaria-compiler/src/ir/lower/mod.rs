@@ -17,6 +17,7 @@ mod helpers;
 mod inline;
 mod loops;
 mod maps;
+mod opt_val;
 mod stmt;
 mod types;
 
@@ -29,20 +30,37 @@ use self::types::{lower_type, struct_total_slots};
 use super::{BlockId, IrFunc, LowerError, Terminator, ValId};
 use crate::checker::{CheckedProgram, FnId};
 use crate::resolver::{LoadedModule, ModuleGraph};
-use crate::types::ModuleId;
+use crate::types::{ModuleId, Type};
 
+/// Unified lowered SSA value for both 1-slot scalars and multi-slot aggregates
+/// (`str`, slices, value structs, optionals).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum EnvVal {
-    Scalar(ValId),
-    Struct(Vec<ValId>),
+pub(super) struct LoweredVal {
+    pub(super) slots: Vec<ValId>,
+    pub(super) ty: Type,
 }
 
-impl EnvVal {
-    pub(super) fn as_scalar(&self) -> Option<ValId> {
-        match self {
-            Self::Scalar(v) => Some(*v),
-            Self::Struct(_) => None,
+impl LoweredVal {
+    pub(super) fn scalar(val: ValId, ty: Type) -> Self {
+        Self {
+            slots: vec![val],
+            ty,
         }
+    }
+
+    pub(super) fn multi(slots: Vec<ValId>, ty: Type) -> Self {
+        Self {
+            slots,
+            ty,
+        }
+    }
+
+    pub(super) fn single(&self) -> Option<ValId> {
+        (self.slots.len() == 1).then(|| self.slots[0])
+    }
+
+    pub(super) fn into_single(self) -> Option<ValId> {
+        (self.slots.len() == 1).then(|| self.slots[0])
     }
 }
 
@@ -59,9 +77,10 @@ pub(super) struct Lowerer<'a> {
     pub(super) mod_id: ModuleId,
     pub(super) file_id: Option<u32>,
     pub(super) current_span: Span,
+    pub(super) fn_ret_ty: Type,
     pub(super) func: IrFunc,
     pub(super) cur_bb: BlockId,
-    pub(super) env: HashMap<String, EnvVal>,
+    pub(super) env: HashMap<String, LoweredVal>,
     pub(super) terminated: bool,
     pub(super) loops: Vec<LoopInfo>,
 }
@@ -102,7 +121,7 @@ pub fn lower_function(
     let mut func = IrFunc::new(fn_id, f.name.clone(), ret_ty);
     let entry = func.new_block();
 
-    let mut env: HashMap<String, EnvVal> = HashMap::new();
+    let mut env: HashMap<String, LoweredVal> = HashMap::new();
     if let Some(rid) = receiver
         && let AstNode::Param {
             name,
@@ -129,6 +148,7 @@ pub fn lower_function(
         mod_id: f.module,
         file_id,
         current_span: f.span,
+        fn_ret_ty: f.ret.clone(),
         func,
         cur_bb: entry,
         env,
@@ -149,11 +169,18 @@ pub fn lower_function(
     }
 
     if !lowerer.terminated {
-        let zero = lowerer.emit_const_i64(0);
+        let ret_ty = lowerer.fn_ret_ty.clone();
+        let vals = if ret_ty == Type::Unit {
+            vec![lowerer.emit_const_i64(0)]
+        } else {
+            lowerer
+                .emit_default_vals(&ret_ty)
+                .map_err(|msg| LowerError::at(lowerer.mod_id, lowerer.current_span, msg))?
+        };
         lowerer.func.set_term(
             lowerer.cur_bb,
             Terminator::Return {
-                vals: vec![zero],
+                vals,
             },
         );
     }

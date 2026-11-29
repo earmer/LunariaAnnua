@@ -84,8 +84,11 @@ pub enum IrType {
     F64,
     /// Internal compiler-only place/data pointer (never exposed to user syntax).
     Ptr,
-    /// ARC-managed heap handle (`[..]T`, `ref struct`, `map`, `str`).
+    /// ARC-managed heap handle (`[..]T`, `ref struct`, `map`).
     ArcHandle,
+    /// Low/high slots of a 2-slot `str` value (`[ptr_or_inline, tag_len]`).
+    StrLo,
+    StrHi,
     /// FrameArena POD pointer (`arena struct`).
     ArenaPtr,
     /// Multi-slot value struct (before SROA).
@@ -388,6 +391,8 @@ pub enum InstOp {
         callee: FnId,
         args: Vec<ValId>,
         extra_rets: Vec<ValId>,
+        ret_arc_mask: u64,
+        ret_str_mask: u64,
     },
     CallHost {
         name: String,

@@ -604,3 +604,183 @@ end
 "#;
     assert_eq!(run_source(src), 255);
 }
+
+#[test]
+fn optional_returns_params_if_capture_and_coalesce() {
+    let src = r#"
+ref struct Boxed
+    val: i64
+end
+
+ref struct Counter
+    hits: i64
+end
+
+fn maybe_i64(flag: bool) -> ?i64
+    if flag then
+        return 42
+    end
+    return nil
+end
+
+fn maybe_str(flag: bool) -> ?str
+    if flag then
+        return "hello_optional_world"
+    end
+    return nil
+end
+
+fn maybe_box(flag: bool) -> ?Boxed
+    if flag then
+        return Boxed { val = 77 }
+    end
+    return nil
+end
+
+fn unpack_i64_param(x: ?i64) -> i64
+    if x |v| then
+        return v
+    end
+    return -1
+end
+
+fn unpack_str_param(s: ?str) -> i64
+    if s |v| then
+        return v.len()
+    end
+    return -1
+end
+
+fn unpack_box_param(b: ?Boxed) -> i64
+    if b |v| then
+        return v.val
+    end
+    return -1
+end
+
+fn fallback_i64(c: Counter, v: i64) -> i64
+    c.hits += 1
+    return v
+end
+
+fn fallback_str(c: Counter, s: str) -> str
+    c.hits += 1
+    return s
+end
+
+fn fallback_box(c: Counter, v: i64) -> Boxed
+    c.hits += 1
+    return Boxed { val = v }
+end
+
+pub fn main() -> i64
+    var score = 0
+    if maybe_i64(true) |v| then
+        if v == 42 then score += 1 end
+    end
+    if maybe_i64(false) |v| then
+        score += 1000
+    else
+        score += 2
+    end
+    if maybe_str(true) |s| then
+        if s == "hello_optional_world" then score += 4 end
+    end
+    if maybe_str(false) |s| then
+        score += 1000
+    else
+        score += 8
+    end
+    if maybe_box(true) |b| then
+        if b.val == 77 then score += 16 end
+    end
+    if maybe_box(false) |b| then
+        score += 1000
+    else
+        score += 32
+    end
+
+    if unpack_i64_param(9) == 9 and unpack_i64_param(nil) == -1 then score += 64 end
+    if unpack_str_param("abc") == 3 and unpack_str_param(nil) == -1 then score += 128 end
+    if unpack_box_param(Boxed { val = 55 }) == 55 and unpack_box_param(nil) == -1 then score += 256 end
+
+    let c = Counter { hits = 0 }
+    let a = maybe_i64(true) ?? fallback_i64(c, 99)
+    let b = maybe_i64(false) ?? fallback_i64(c, 99)
+    let s1 = maybe_str(true) ?? fallback_str(c, "fallback")
+    let s2 = maybe_str(false) ?? fallback_str(c, "fallback")
+    let bx1 = maybe_box(true) ?? fallback_box(c, 88)
+    let bx2 = maybe_box(false) ?? fallback_box(c, 88)
+    if a == 42 and b == 99 and s1 == "hello_optional_world" and s2 == "fallback" and bx1.val == 77 and bx2.val == 88 and c.hits == 3 then
+        score += 512
+    end
+    return score
+end
+"#;
+    assert_eq!(run_source(src), 1023);
+}
+
+#[test]
+fn multi_slot_vars_in_loops_with_break_and_continue() {
+    let src = r#"
+struct Pair
+    a: i64
+    b: i64
+end
+
+pub fn main() -> i64
+    var i = 0
+    var acc = ""
+    var p = Pair { a = 0, b = 0 }
+    while i < 10 do
+        i += 1
+        if i == 2 then
+            acc = acc + "x"
+            p = Pair { a = p.a + 1, b = p.b }
+            continue
+        end
+        if i == 5 then
+            acc = acc + "!"
+            p = Pair { a = p.a, b = p.b + 10 }
+            break
+        end
+        acc = acc + "a"
+        p = Pair { a = p.a + i, b = p.b + 1 }
+    end
+    if acc != "axaa!" then return 1 end
+    if p.a != 9 then return 2 end
+    if p.b != 13 then return 3 end
+    return 42
+end
+"#;
+    assert_eq!(run_source(src), 42);
+}
+
+#[test]
+fn str_slice_passed_directly_to_leaf_and_non_leaf_functions() {
+    let src = r#"
+fn leaf_len(s: str) -> i64
+    return s.len()
+end
+
+fn non_leaf_check(s: str) -> i64
+    var sum = 0
+    var i = 0
+    while i < s.len() do
+        if s.slice(i, i + 1) == "a" then
+            sum += 1
+        end
+        i += 1
+    end
+    return sum
+end
+
+pub fn main() -> i64
+    let s = "abacad"
+    let a = leaf_len(s.slice(1, 5))
+    let b = non_leaf_check(s.slice(0, 5))
+    return a * 10 + b
+end
+"#;
+    assert_eq!(run_source(src), 43);
+}

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::cfg::DomTree;
-use crate::ir::{BlockId, Inst, InstId, InstOp, IrFunc, Terminator, ValId, regalloc};
+use crate::ir::{BlockId, Inst, InstId, InstOp, IrFunc, IrType, Terminator, ValId, regalloc};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum RelOp {
@@ -24,6 +24,7 @@ struct OwnedSet {
     vals: Vec<(ValId, BlockId)>,
     strs: Vec<([ValId; 2], BlockId)>,
     borrowed_params: HashSet<ValId>,
+    borrowed_str_params: HashSet<[ValId; 2]>,
 }
 
 /// Inserts minimal `Retain`/`Release` instructions under the Borrow-by-Default ABI:
@@ -35,28 +36,110 @@ struct OwnedSet {
 ///   and does not move that value out (P0-2).
 pub fn pass_arc_elision(func: &mut IrFunc) {
     let dom = DomTree::compute(func);
-    let owned = collect_owned_and_insert_store_retains(func);
-    if owned.vals.is_empty() && owned.strs.is_empty() && owned.borrowed_params.is_empty() {
+    let mut owned = collect_owned_and_insert_store_retains(func);
+    if owned.vals.is_empty()
+        && owned.strs.is_empty()
+        && owned.borrowed_params.is_empty()
+        && owned.borrowed_str_params.is_empty()
+    {
         return;
     }
 
+    propagate_owned_merge_params(func, &dom, &mut owned);
     let alias_parent = build_alias_map(func);
     let live_in = compute_backward_liveness(func, &dom, &alias_parent);
     insert_frontier_releases(func, &dom, &owned, &alias_parent, &live_in);
+}
+
+fn propagate_owned_merge_params(func: &IrFunc, dom: &DomTree, owned: &mut OwnedSet) {
+    let mut owned_vals: HashSet<ValId> = owned.vals.iter().map(|&(v, _)| v).collect();
+    let mut owned_strs: HashSet<[ValId; 2]> = owned.strs.iter().map(|&(s, _)| s).collect();
+
+    for &bb in &dom.rpo {
+        let block = &func.blocks[bb.0 as usize];
+        if block.params.is_empty() || block.preds.is_empty() {
+            continue;
+        }
+        // Only propagate across acyclic merge points (not loop headers).
+        if block.preds.iter().any(|&p| dom.dominates(bb, p)) {
+            continue;
+        }
+        let mut incoming: Vec<&[ValId]> = Vec::with_capacity(block.preds.len());
+        for &p in &block.preds {
+            match &func.blocks[p.0 as usize].term {
+                Terminator::Jump {
+                    target,
+                    args,
+                } if *target == bb => incoming.push(args.as_slice()),
+                Terminator::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                }
+                | Terminator::BranchCmp {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    if *then_bb == bb {
+                        incoming.push(then_args.as_slice());
+                    }
+                    if *else_bb == bb {
+                        incoming.push(else_args.as_slice());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if incoming.is_empty() {
+            continue;
+        }
+        let nparams = block.params.len();
+        for i in 0..nparams {
+            let p = block.params[i];
+            if func.val_types[p.0 as usize].is_arc()
+                && incoming.iter().all(|args| args.get(i).is_some_and(|v| owned_vals.contains(v)))
+                && owned_vals.insert(p)
+            {
+                owned.vals.push((p, bb));
+            }
+            if i + 1 < nparams {
+                let pair = [p, block.params[i + 1]];
+                if incoming.iter().all(|args| {
+                    args.get(i)
+                        .zip(args.get(i + 1))
+                        .is_some_and(|(&lo, &hi)| owned_strs.contains(&[lo, hi]))
+                }) && owned_strs.insert(pair)
+                {
+                    owned.strs.push((pair, bb));
+                }
+            }
+        }
+    }
 }
 
 fn collect_owned_and_insert_store_retains(func: &mut IrFunc) -> OwnedSet {
     let mut vals: Vec<(ValId, BlockId)> = Vec::new();
     let mut strs: Vec<([ValId; 2], BlockId)> = Vec::new();
     let mut borrowed_params: HashSet<ValId> = HashSet::new();
+    let mut borrowed_str_params: HashSet<[ValId; 2]> = HashSet::new();
 
-    for &(v, ty, owned) in &func.params {
+    for (i, &(v, ty, owned)) in func.params.iter().enumerate() {
         if ty.is_arc() {
             if owned {
                 vals.push((v, BlockId(0)));
             } else {
                 borrowed_params.insert(v);
             }
+        } else if ty == IrType::StrLo
+            && !owned
+            && let Some(&(hi, IrType::StrHi, false)) = func.params.get(i + 1)
+        {
+            borrowed_str_params.insert([v, hi]);
         }
     }
 
@@ -72,15 +155,35 @@ fn collect_owned_and_insert_store_retains(func: &mut IrFunc) -> OwnedSet {
                 if func.val_types[res.0 as usize].is_arc()
                     && matches!(
                         inst.op,
-                        InstOp::ArrayNew { .. }
-                            | InstOp::MapNew { .. }
-                            | InstOp::ArcAlloc { .. }
-                            | InstOp::Call { .. }
+                        InstOp::ArrayNew { .. } | InstOp::MapNew { .. } | InstOp::ArcAlloc { .. }
                     )
                 {
                     vals.push((res, bb));
                 }
                 match &inst.op {
+                    InstOp::Call {
+                        extra_rets,
+                        ret_arc_mask,
+                        ret_str_mask,
+                        ..
+                    } => {
+                        let total = 1 + extra_rets.len();
+                        let slot_val = |i: usize| {
+                            if i == 0 {
+                                res
+                            } else {
+                                extra_rets[i - 1]
+                            }
+                        };
+                        for i in 0..total.min(64) {
+                            if (ret_arc_mask & (1u64 << i)) != 0 {
+                                vals.push((slot_val(i), bb));
+                            }
+                            if i + 1 < total && (ret_str_mask & (1u64 << i)) != 0 {
+                                strs.push(([slot_val(i), slot_val(i + 1)], bb));
+                            }
+                        }
+                    }
                     InstOp::LoadStr {
                         text,
                         len_val,
@@ -119,6 +222,7 @@ fn collect_owned_and_insert_store_retains(func: &mut IrFunc) -> OwnedSet {
         vals,
         strs,
         borrowed_params,
+        borrowed_str_params,
     }
 }
 
@@ -215,7 +319,11 @@ fn build_alias_map(func: &IrFunc) -> HashMap<ValId, ValId> {
                 | InstOp::MapGet {
                     map: src,
                     ..
-                } if func.val_types[dst.0 as usize].is_arc() => {
+                } if matches!(
+                    func.val_types[dst.0 as usize],
+                    IrType::ArcHandle | IrType::StrLo | IrType::StrHi
+                ) =>
+                {
                     alias_parent.insert(dst, src);
                 }
                 _ => {}
@@ -260,6 +368,41 @@ fn compute_backward_liveness(
             });
             if let Some(r) = inst.result {
                 defs[b].insert(r);
+            }
+            match &inst.op {
+                InstOp::Call {
+                    extra_rets,
+                    ..
+                } => {
+                    for &er in extra_rets {
+                        defs[b].insert(er);
+                    }
+                }
+                InstOp::CallHost {
+                    extra_ret: Some(er),
+                    ..
+                } => {
+                    defs[b].insert(*er);
+                }
+                InstOp::LoadStr {
+                    len_val: v,
+                    ..
+                }
+                | InstOp::StrConcat {
+                    hi_val: v,
+                    ..
+                }
+                | InstOp::StrSlice {
+                    hi_val: v,
+                    ..
+                }
+                | InstOp::FmtFinish {
+                    hi_val: v,
+                    ..
+                } => {
+                    defs[b].insert(*v);
+                }
+                _ => {}
             }
         }
         func.blocks[b].term.for_each_use(|v| {
@@ -365,6 +508,16 @@ fn insert_frontier_releases(
                 for &rv in &returned {
                     if owned.borrowed_params.contains(&rv) {
                         func.push_inst(bb, None, InstOp::Retain(rv));
+                    }
+                }
+                for pair in vals.windows(2) {
+                    let [lo, hi] = [pair[0], pair[1]];
+                    if func.val_types[lo.0 as usize] == IrType::StrLo
+                        && func.val_types[hi.0 as usize] == IrType::StrHi
+                        && (owned.borrowed_str_params.contains(&[lo, hi])
+                            || alias_parent.contains_key(&lo))
+                    {
+                        func.push_inst(bb, None, InstOp::StrRetain([lo, hi]));
                     }
                 }
                 for op in collect_edge_releases(bb, None, &vals) {

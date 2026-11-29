@@ -2,8 +2,9 @@
 
 use lunaria_syntax::{AstId, AstNode, AstRange};
 
-use super::Lowerer;
+use super::opt_val::OptVal;
 use super::types::lower_type;
+use super::{LoweredVal, Lowerer};
 use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrType, Terminator, ValId};
 use crate::types::Type;
 
@@ -141,12 +142,15 @@ impl<'a> Lowerer<'a> {
         &mut self,
         expr_id: AstId,
         entries: AstRange,
-    ) -> Result<Option<ValId>, String> {
-        let Type::Map(key_ty, val_ty) = self.expr_type(expr_id) else {
+    ) -> Result<Option<LoweredVal>, String> {
+        let map_ty = self.expr_type(expr_id);
+        let Type::Map(ref key_ty, ref val_ty) = map_ty else {
             return Ok(None);
         };
+        let key_ty = (**key_ty).clone();
+        let val_ty = (**val_ty).clone();
         let fast_int_map =
-            key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool);
+            key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || val_ty == Type::Bool);
         let map = self.emit_new_map(&key_ty, &val_ty)?;
         for &eid in self.module.arena.slice(entries) {
             let AstNode::MapEntry {
@@ -157,10 +161,10 @@ impl<'a> Lowerer<'a> {
                 return Ok(None);
             };
             if fast_int_map {
-                let Some(k) = self.lower_expr(key)? else {
+                let Some(k) = self.lower_scalar(key)? else {
                     return Ok(None);
                 };
-                let Some(v) = self.lower_expr(value)? else {
+                let Some(v) = self.lower_scalar(value)? else {
                     return Ok(None);
                 };
                 self.func.push_inst(
@@ -173,16 +177,16 @@ impl<'a> Lowerer<'a> {
                     },
                 );
             } else {
-                let Some(kvals) = self.lower_any_vals(key, &key_ty)? else {
+                let Some(kval) = self.lower_expr_as(key, &key_ty)? else {
                     return Ok(None);
                 };
-                let Some(vvals) = self.lower_any_vals(value, &val_ty)? else {
+                let Some(vval) = self.lower_expr_as(value, &val_ty)? else {
                     return Ok(None);
                 };
-                self.emit_general_map_insert(map, &key_ty, kvals, &val_ty, vvals);
+                self.emit_general_map_insert(map, &key_ty, kval.slots, &val_ty, vval.slots);
             }
         }
-        Ok(Some(map))
+        Ok(Some(LoweredVal::scalar(map, map_ty)))
     }
 
     pub(super) fn lower_map_index(
@@ -191,12 +195,12 @@ impl<'a> Lowerer<'a> {
         index: AstId,
         key_ty: &Type,
         val_ty: &Type,
-    ) -> Result<Option<ValId>, String> {
-        let Some(map) = self.lower_expr(object)? else {
+    ) -> Result<Option<LoweredVal>, String> {
+        let Some(map) = self.lower_scalar(object)? else {
             return Ok(None);
         };
         if key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool) {
-            let Some(key) = self.lower_expr(index)? else {
+            let Some(key) = self.lower_scalar(index)? else {
                 return Ok(None);
             };
             let Some(vt) = lower_type(self.checked, val_ty) else {
@@ -213,9 +217,9 @@ impl<'a> Lowerer<'a> {
                 },
             );
             self.func.val_defs[found_val.0 as usize] = iid;
-            return Ok(res);
+            return Ok(res.map(|v| LoweredVal::scalar(v, val_ty.clone())));
         }
-        let Some(kvals) = self.lower_any_vals(index, key_ty)? else {
+        let Some(kval) = self.lower_expr_as(index, key_ty)? else {
             return Ok(None);
         };
         let key_w = self.type_slots(key_ty);
@@ -226,27 +230,34 @@ impl<'a> Lowerer<'a> {
                 Some(IrType::I64),
                 InstOp::MapFind {
                     map,
-                    key_vals: kvals,
+                    key_vals: kval.slots,
                     is_str: *key_ty == Type::Str,
                 },
             )
             .1
             .unwrap();
-        let vt = lower_type(self.checked, val_ty).unwrap_or(IrType::I64);
+        let val_w = self.type_slots(val_ty).max(1);
+        if val_w == 1 {
+            let vt = lower_type(self.checked, val_ty).unwrap_or(IrType::I64);
+            return Ok(self
+                .func
+                .push_inst(
+                    self.cur_bb,
+                    Some(vt),
+                    InstOp::ArrayLoad {
+                        arr: map,
+                        slice_meta: None,
+                        idx,
+                        offset: key_w,
+                        extra_dsts: Vec::new(),
+                    },
+                )
+                .1
+                .map(|v| LoweredVal::scalar(v, val_ty.clone())));
+        }
         Ok(self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(vt),
-                InstOp::ArrayLoad {
-                    arr: map,
-                    slice_meta: None,
-                    idx,
-                    offset: key_w,
-                    extra_dsts: Vec::new(),
-                },
-            )
-            .1)
+            .emit_array_load(self.cur_bb, map, None, idx, key_w, val_w)
+            .map(|vs| LoweredVal::multi(vs, val_ty.clone())))
     }
 
     pub(super) fn lower_assign_map_index(
@@ -257,14 +268,14 @@ impl<'a> Lowerer<'a> {
         key_ty: &Type,
         val_ty: &Type,
     ) -> Result<bool, String> {
-        let Some(map) = self.lower_expr(object)? else {
+        let Some(map) = self.lower_scalar(object)? else {
             return Ok(false);
         };
         if key_ty.is_int() && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool) {
-            let Some(key) = self.lower_expr(index)? else {
+            let Some(key) = self.lower_scalar(index)? else {
                 return Ok(false);
             };
-            let Some(val) = self.lower_expr(value)? else {
+            let Some(val) = self.lower_scalar(value)? else {
                 return Ok(false);
             };
             self.func.push_inst(
@@ -278,13 +289,13 @@ impl<'a> Lowerer<'a> {
             );
             return Ok(true);
         }
-        let Some(kvals) = self.lower_any_vals(index, key_ty)? else {
+        let Some(kval) = self.lower_expr_as(index, key_ty)? else {
             return Ok(false);
         };
-        let Some(vvals) = self.lower_any_vals(value, val_ty)? else {
+        let Some(vval) = self.lower_expr_as(value, val_ty)? else {
             return Ok(false);
         };
-        self.emit_general_map_insert(map, key_ty, kvals, val_ty, vvals);
+        self.emit_general_map_insert(map, key_ty, kval.slots, val_ty, vval.slots);
         Ok(true)
     }
 
@@ -294,15 +305,16 @@ impl<'a> Lowerer<'a> {
         key_ast: AstId,
         key_ty: &Type,
         val_ty: &Type,
-    ) -> Result<Option<Vec<ValId>>, String> {
-        let Some(map) = self.lower_expr(object)? else {
+    ) -> Result<Option<LoweredVal>, String> {
+        let Some(map) = self.lower_scalar(object)? else {
             return Ok(None);
         };
-        let Some(kvals) = self.lower_any_vals(key_ast, key_ty)? else {
+        let Some(kval) = self.lower_expr_as(key_ast, key_ty)? else {
             return Ok(None);
         };
         let key_w = self.type_slots(key_ty);
-        let val_w = self.type_slots(val_ty).max(1) as usize;
+        let val_w = self.type_slots(val_ty).max(1);
+        let opt_w = OptVal::total_slots(val_w) as usize;
         let idx = self
             .func
             .push_inst(
@@ -310,7 +322,7 @@ impl<'a> Lowerer<'a> {
                 Some(IrType::I64),
                 InstOp::MapFind {
                     map,
-                    key_vals: kvals,
+                    key_vals: kval.slots,
                     is_str: *key_ty == Type::Str,
                 },
             )
@@ -343,12 +355,7 @@ impl<'a> Lowerer<'a> {
                 else_args: Vec::new(),
             },
         );
-        let mut miss_args = Vec::with_capacity(1 + val_w);
-        for _ in 0..1 + val_w {
-            miss_args.push(
-                self.func.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap(),
-            );
-        }
+        let miss_args = self.opt_none_in(miss_bb, val_ty).into_slots();
         self.func.set_term(
             miss_bb,
             Terminator::Jump {
@@ -356,14 +363,10 @@ impl<'a> Lowerer<'a> {
                 args: miss_args,
             },
         );
-        let one = self.func.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
-        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w as u8)
-        else {
+        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
             return Ok(None);
         };
-        let mut hit_args = Vec::with_capacity(1 + val_w);
-        hit_args.push(one);
-        hit_args.extend(val_slots);
+        let hit_args = self.opt_some_in(hit_bb, val_slots, val_ty).into_slots();
         self.func.set_term(
             hit_bb,
             Terminator::Jump {
@@ -371,11 +374,11 @@ impl<'a> Lowerer<'a> {
                 args: hit_args,
             },
         );
-        let mut out = Vec::with_capacity(1 + val_w);
-        for _ in 0..1 + val_w {
+        let mut out = Vec::with_capacity(opt_w);
+        for _ in 0..opt_w {
             out.push(self.func.add_block_param(merge_bb, IrType::I64));
         }
         self.cur_bb = merge_bb;
-        Ok(Some(out))
+        Ok(Some(LoweredVal::multi(out, Type::Optional(Box::new(val_ty.clone())))))
     }
 }

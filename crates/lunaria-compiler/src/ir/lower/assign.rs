@@ -3,7 +3,7 @@
 use lunaria_syntax::{AssignOp, AstId, AstNode};
 
 use super::types::lower_type;
-use super::{EnvVal, Lowerer};
+use super::{LoweredVal, Lowerer};
 use crate::ir::{InstOp, IrType};
 use crate::types::Type;
 
@@ -40,29 +40,25 @@ impl<'a> Lowerer<'a> {
         value: AstId,
     ) -> Result<bool, String> {
         let name = self.module.interner.resolve(sym).to_string();
-        if op == AssignOp::Assign && matches!(self.env.get(&name), Some(EnvVal::Struct(_))) {
-            let Some(vs) = self.lower_struct_expr(value)? else {
+        let ty = self.expr_type(target);
+        if op == AssignOp::Assign {
+            let Some(rhs) = self.lower_expr_as(value, &ty)? else {
                 return Ok(false);
             };
-            self.env.insert(name, EnvVal::Struct(vs));
+            self.env.insert(name, rhs);
             return Ok(true);
         }
-        let Some(rhs) = self.lower_expr(value)? else {
+        let Some(lhs) = self.env.get(&name).and_then(LoweredVal::single) else {
             return Ok(false);
         };
-        let new_val = if op == AssignOp::Assign {
-            rhs
-        } else {
-            let Some(lhs) = self.env.get(&name).and_then(EnvVal::as_scalar) else {
-                return Ok(false);
-            };
-            let ty = self.expr_type(target);
-            let Some(ir_ty) = lower_type(self.checked, &ty) else {
-                return Ok(false);
-            };
-            self.emit_assign_binop(op, lhs, rhs, &ty, ir_ty)
+        let Some(rhs) = self.lower_scalar(value)? else {
+            return Ok(false);
         };
-        self.env.insert(name, EnvVal::Scalar(new_val));
+        let Some(ir_ty) = lower_type(self.checked, &ty) else {
+            return Ok(false);
+        };
+        let new_val = self.emit_assign_binop(op, lhs, rhs, &ty, ir_ty);
+        self.env.insert(name, LoweredVal::scalar(new_val, ty));
         Ok(true)
     }
 
@@ -88,26 +84,36 @@ impl<'a> Lowerer<'a> {
         let Some((oname, off)) = self.resolve_local_struct_field(target) else {
             return Ok(false);
         };
-        let Some(rhs_raw) = self.lower_expr(value)? else {
+        let Some(mut lv) = self.env.get(&oname).cloned() else {
             return Ok(false);
         };
-        let Some(EnvVal::Struct(mut vs)) = self.env.get(&oname).cloned() else {
-            return Ok(false);
-        };
-        if (off as usize) >= vs.len() {
-            return Ok(false);
-        }
-        let rhs = if op == AssignOp::Assign {
-            rhs_raw
-        } else {
-            let ty = self.expr_type(target);
-            let Some(ir_ty) = lower_type(self.checked, &ty) else {
+        let ty = self.expr_type(target);
+        if op == AssignOp::Assign {
+            let Some(rhs) = self.lower_expr_as(value, &ty)? else {
                 return Ok(false);
             };
-            self.emit_assign_binop(op, vs[off as usize], rhs_raw, &ty, ir_ty)
+            let start = off as usize;
+            if start + rhs.slots.len() > lv.slots.len() {
+                return Ok(false);
+            }
+            for (i, v) in rhs.slots.into_iter().enumerate() {
+                lv.slots[start + i] = v;
+            }
+            self.env.insert(oname, lv);
+            return Ok(true);
+        }
+        if (off as usize) >= lv.slots.len() {
+            return Ok(false);
+        }
+        let Some(rhs_raw) = self.lower_scalar(value)? else {
+            return Ok(false);
         };
-        vs[off as usize] = rhs;
-        self.env.insert(oname, EnvVal::Struct(vs));
+        let Some(ir_ty) = lower_type(self.checked, &ty) else {
+            return Ok(false);
+        };
+        let rhs = self.emit_assign_binop(op, lv.slots[off as usize], rhs_raw, &ty, ir_ty);
+        lv.slots[off as usize] = rhs;
+        self.env.insert(oname, lv);
         Ok(true)
     }
 
@@ -120,34 +126,30 @@ impl<'a> Lowerer<'a> {
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let Some(obj) = self.lower_expr(base_ast)? else {
+        let Some(obj) = self.lower_scalar(base_ast)? else {
             return Ok(false);
         };
         let ty = self.expr_type(target);
-        if op == AssignOp::Assign && self.type_slots(&ty) > 1 {
-            let Some(vals) = self.lower_any_vals(value, &ty)? else {
+        if op == AssignOp::Assign {
+            let Some(rhs) = self.lower_expr_as(value, &ty)? else {
                 return Ok(false);
             };
             if !is_arena {
-                self.emit_str_retains(&ty, &vals);
+                self.emit_str_retains(&ty, &rhs.slots);
             }
-            for (i, v) in vals.into_iter().enumerate() {
+            for (i, v) in rhs.slots.into_iter().enumerate() {
                 self.emit_mem_store(obj, off + i as u8, is_arena, v);
             }
             return Ok(true);
         }
-        let Some(rhs_raw) = self.lower_expr(value)? else {
+        let Some(rhs_raw) = self.lower_scalar(value)? else {
             return Ok(false);
         };
-        let rhs = if op == AssignOp::Assign {
-            rhs_raw
-        } else {
-            let Some(ir_ty) = lower_type(self.checked, &ty) else {
-                return Ok(false);
-            };
-            let lhs = self.emit_mem_load(obj, off, is_arena, ir_ty);
-            self.emit_assign_binop(op, lhs, rhs_raw, &ty, ir_ty)
+        let Some(ir_ty) = lower_type(self.checked, &ty) else {
+            return Ok(false);
         };
+        let lhs = self.emit_mem_load(obj, off, is_arena, ir_ty);
+        let rhs = self.emit_assign_binop(op, lhs, rhs_raw, &ty, ir_ty);
         self.emit_mem_store(obj, off, is_arena, rhs);
         Ok(true)
     }
@@ -168,10 +170,10 @@ impl<'a> Lowerer<'a> {
         let Some((off, slots)) = self.field_offset(&elem_ty, fname) else {
             return Ok(false);
         };
-        let Some(idx) = self.lower_expr(idx_ast)? else {
+        let Some(idx) = self.lower_scalar(idx_ast)? else {
             return Ok(false);
         };
-        let Some(rhs_raw) = self.lower_expr(value)? else {
+        let Some(rhs_raw) = self.lower_scalar(value)? else {
             return Ok(false);
         };
         let fty = self.expr_type(target);
@@ -180,7 +182,7 @@ impl<'a> Lowerer<'a> {
         };
         match self.expr_type(arr_ast) {
             Type::DynArray(_) => {
-                let Some(arr) = self.lower_expr(arr_ast)? else {
+                let Some(arr) = self.lower_scalar(arr_ast)? else {
                     return Ok(false);
                 };
                 let ptr = self
@@ -225,7 +227,7 @@ impl<'a> Lowerer<'a> {
                 Ok(true)
             }
             Type::Slice(_) => {
-                let Some(sv) = self.lower_struct_expr(arr_ast)? else {
+                let Some(sv) = self.lower_expr(arr_ast)? else {
                     return Ok(false);
                 };
                 let rhs = if op == AssignOp::Assign {
@@ -237,8 +239,8 @@ impl<'a> Lowerer<'a> {
                             self.cur_bb,
                             Some(ir_ty),
                             InstOp::ArrayLoad {
-                                arr: sv[0],
-                                slice_meta: Some(sv[1]),
+                                arr: sv.slots[0],
+                                slice_meta: Some(sv.slots[1]),
                                 idx,
                                 offset: off,
                                 extra_dsts: Vec::new(),
@@ -252,8 +254,8 @@ impl<'a> Lowerer<'a> {
                     self.cur_bb,
                     None,
                     InstOp::ArrayStore {
-                        arr: sv[0],
-                        slice_meta: Some(sv[1]),
+                        arr: sv.slots[0],
+                        slice_meta: Some(sv.slots[1]),
                         idx,
                         offset: off,
                         vals: vec![rhs],
@@ -280,19 +282,17 @@ impl<'a> Lowerer<'a> {
         let Type::DynArray(elem) = self.expr_type(object) else {
             return Ok(false);
         };
-        let Some(et) = lower_type(self.checked, &elem) else {
+        let Some(arr) = self.lower_scalar(object)? else {
             return Ok(false);
         };
-        let Some(arr) = self.lower_expr(object)? else {
+        let Some(idx) = self.lower_scalar(index)? else {
             return Ok(false);
         };
-        let Some(idx) = self.lower_expr(index)? else {
-            return Ok(false);
-        };
-        if et.slots() == 1 {
+        let slots = self.type_slots(&elem).max(1);
+        if slots == 1 {
             let actual = self.expr_type(value);
             self.check_elem_type(&actual, &elem)?;
-            let Some(rhs) = self.lower_expr(value)? else {
+            let Some(rhs) = self.lower_scalar(value)? else {
                 return Ok(false);
             };
             self.func.push_inst(
@@ -306,8 +306,7 @@ impl<'a> Lowerer<'a> {
             );
             return Ok(true);
         }
-        let slots = et.slots();
-        self.lower_assign_dyn_array_struct(arr, idx, slots, value)
+        self.lower_assign_dyn_array_struct(arr, idx, slots, &elem, value)
     }
 
     fn lower_assign_dyn_array_struct(
@@ -315,6 +314,7 @@ impl<'a> Lowerer<'a> {
         arr: crate::ir::ValId,
         idx: crate::ir::ValId,
         slots: u8,
+        elem: &Type,
         value: AstId,
     ) -> Result<bool, String> {
         // Direct element-to-element struct copy (`a[i] = a[parent]`) -> ElemAddr + CopySlots.
@@ -323,10 +323,10 @@ impl<'a> Lowerer<'a> {
             index: src_idx_ast,
         } = *self.module.arena.get(value)
         {
-            let Some(src_arr) = self.lower_expr(src_obj_ast)? else {
+            let Some(src_arr) = self.lower_scalar(src_obj_ast)? else {
                 return Ok(false);
             };
-            let Some(src_idx) = self.lower_expr(src_idx_ast)? else {
+            let Some(src_idx) = self.lower_scalar(src_idx_ast)? else {
                 return Ok(false);
             };
             let dst_ptr = self
@@ -366,8 +366,8 @@ impl<'a> Lowerer<'a> {
             );
             return Ok(true);
         }
-        // Store scalarized struct (`a[i] = item`) -> ElemAddr + StoreOffs.
-        let Some(vs) = self.lower_struct_expr(value)? else {
+        // Store multi-slot value (`a[i] = item`) -> ElemAddr + StoreOffs.
+        let Some(rhs) = self.lower_expr_as(value, elem)? else {
             return Ok(false);
         };
         let ptr = self
@@ -383,7 +383,7 @@ impl<'a> Lowerer<'a> {
             )
             .1
             .unwrap();
-        for (off, v) in vs.into_iter().enumerate() {
+        for (off, v) in rhs.slots.into_iter().enumerate() {
             self.func.push_inst(
                 self.cur_bb,
                 None,
@@ -407,35 +407,24 @@ impl<'a> Lowerer<'a> {
         if !self.expr_type(index).is_int() {
             return Err("array indices and slice endpoints must be integers".into());
         }
-        let Some(sv) = self.lower_struct_expr(object)? else {
+        let Some(sv) = self.lower_expr(object)? else {
             return Ok(false);
         };
-        let Some(idx) = self.lower_expr(index)? else {
+        let Some(idx) = self.lower_scalar(index)? else {
             return Ok(false);
         };
-        let Some(et) = lower_type(self.checked, elem) else {
+        let Some(rhs) = self.lower_expr_as(value, elem)? else {
             return Ok(false);
-        };
-        let vals = if et.slots() > 1 {
-            let Some(vs) = self.lower_struct_expr(value)? else {
-                return Ok(false);
-            };
-            vs
-        } else {
-            let Some(v) = self.lower_expr(value)? else {
-                return Ok(false);
-            };
-            vec![v]
         };
         self.func.push_inst(
             self.cur_bb,
             None,
             InstOp::ArrayStore {
-                arr: sv[0],
-                slice_meta: Some(sv[1]),
+                arr: sv.slots[0],
+                slice_meta: Some(sv.slots[1]),
                 idx,
                 offset: 0,
-                vals,
+                vals: rhs.slots,
             },
         );
         Ok(true)
@@ -449,19 +438,19 @@ impl<'a> Lowerer<'a> {
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let Some(rhs_raw) = self.lower_expr(value)? else {
+        let Some(rhs_raw) = self.lower_scalar(value)? else {
             return Ok(false);
         };
         let ty = self.expr_type(target);
         let Some(ir_ty) = lower_type(self.checked, &ty) else {
             return Ok(false);
         };
-        let Some(idx) = self.lower_expr(index)? else {
+        let Some(idx) = self.lower_scalar(index)? else {
             return Ok(false);
         };
         match self.expr_type(object) {
             Type::DynArray(_) => {
-                let Some(arr) = self.lower_expr(object)? else {
+                let Some(arr) = self.lower_scalar(object)? else {
                     return Ok(false);
                 };
                 let lhs = self
@@ -489,7 +478,7 @@ impl<'a> Lowerer<'a> {
                 Ok(true)
             }
             Type::Slice(_) => {
-                let Some(sv) = self.lower_struct_expr(object)? else {
+                let Some(sv) = self.lower_expr(object)? else {
                     return Ok(false);
                 };
                 let lhs = self
@@ -498,8 +487,8 @@ impl<'a> Lowerer<'a> {
                         self.cur_bb,
                         Some(ir_ty),
                         InstOp::ArrayLoad {
-                            arr: sv[0],
-                            slice_meta: Some(sv[1]),
+                            arr: sv.slots[0],
+                            slice_meta: Some(sv.slots[1]),
                             idx,
                             offset: 0,
                             extra_dsts: Vec::new(),
@@ -512,8 +501,8 @@ impl<'a> Lowerer<'a> {
                     self.cur_bb,
                     None,
                     InstOp::ArrayStore {
-                        arr: sv[0],
-                        slice_meta: Some(sv[1]),
+                        arr: sv.slots[0],
+                        slice_meta: Some(sv.slots[1]),
                         idx,
                         offset: 0,
                         vals: vec![rhs],

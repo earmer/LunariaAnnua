@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use lunaria_syntax::{AstId, AstNode, AstRange, Symbol};
 
-use super::types::lower_type;
-use super::{EnvVal, Lowerer};
+use super::opt_val::OptVal;
+use super::{LoweredVal, Lowerer};
 use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
 use crate::types::Type;
 
@@ -91,51 +91,28 @@ impl<'a> Lowerer<'a> {
     ) -> Result<bool, String> {
         let vname = self.module.interner.resolve(name).to_string();
         let ty = self.expr_type(stmt_id);
-        let Some(ir_ty) = lower_type(self.checked, &ty) else {
-            return Ok(false);
-        };
-        if ir_ty.slots() > 1 || matches!(ty, Type::Struct(_)) {
-            let vs = if let Some(iid) = init {
-                if let Some(vs) = self.lower_struct_expr(iid)? {
-                    vs
-                } else if let Type::Optional(_) = &ty
-                    && let Some(v) = self.lower_expr(iid)?
-                {
-                    let one = self.emit_const_i64(1);
-                    vec![one, v]
-                } else {
-                    return Ok(false);
-                }
-            } else {
-                self.emit_default_vals(&ty)?
-            };
-            self.env.insert(vname, EnvVal::Struct(vs));
-            return Ok(true);
-        }
         let val = if let Some(iid) = init
             && !(matches!(self.module.arena.get(iid), AstNode::NilLit)
                 && self.has_eager_default(&ty))
         {
-            let Some(v) = self.lower_expr(iid)? else {
+            let Some(lv) = self.lower_expr_as(iid, &ty)? else {
                 return Ok(false);
             };
-            v
+            lv
         } else {
-            self.emit_default_vals(&ty)?[0]
+            LoweredVal::multi(self.emit_default_vals(&ty)?, ty)
         };
-        self.env.insert(vname, EnvVal::Scalar(val));
+        self.env.insert(vname, val);
         Ok(true)
     }
 
     fn lower_return(&mut self, value: Option<AstId>) -> Result<bool, String> {
+        let ret_ty = self.fn_ret_ty.clone();
         let vals = if let Some(vid) = value {
-            if let Some(vs) = self.lower_struct_expr(vid)? {
-                vs
-            } else if let Some(v) = self.lower_expr(vid)? {
-                vec![v]
-            } else {
+            let Some(lv) = self.lower_expr_as(vid, &ret_ty)? else {
                 return Ok(false);
-            }
+            };
+            lv.slots
         } else {
             vec![self.emit_const_i64(0)]
         };
@@ -158,21 +135,16 @@ impl<'a> Lowerer<'a> {
     ) -> Result<bool, String> {
         let pre_env = self.env.clone();
         let (cond_val, cap_binding) = if let Some(cap_sym) = capture {
-            let Type::Optional(inner) = self.expr_type(cond) else {
-                return Err("if capture requires an optional value".into());
-            };
-            let Some(vs) = self.lower_struct_expr(cond)? else {
+            let Some(opt_lv) = self.lower_expr(cond)? else {
                 return Ok(false);
             };
-            let cap_name = self.module.interner.resolve(cap_sym).to_string();
-            let cap_val = if self.type_slots(&inner) <= 1 && vs.len() == 2 {
-                EnvVal::Scalar(vs[1])
-            } else {
-                EnvVal::Struct(vs[1..].to_vec())
+            let Some((tag, payload_lv)) = OptVal::unpack(opt_lv) else {
+                return Err("if capture requires an optional value".into());
             };
-            (vs[0], Some((cap_name, cap_val)))
+            let cap_name = self.module.interner.resolve(cap_sym).to_string();
+            (tag, Some((cap_name, payload_lv)))
         } else {
-            let Some(cv) = self.lower_expr(cond)? else {
+            let Some(cv) = self.lower_scalar(cond)? else {
                 return Ok(false);
             };
             (cv, None)
@@ -231,14 +203,14 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn merge_if_branches(
         &mut self,
-        pre_env: HashMap<String, EnvVal>,
+        pre_env: HashMap<String, LoweredVal>,
         merge_bb: BlockId,
         then_end: BlockId,
         then_term: bool,
-        then_env: HashMap<String, EnvVal>,
+        then_env: HashMap<String, LoweredVal>,
         else_end: BlockId,
         else_term: bool,
-        else_env: HashMap<String, EnvVal>,
+        else_env: HashMap<String, LoweredVal>,
     ) -> Result<bool, String> {
         let mut mutated_keys: Vec<String> =
             pre_env.keys().filter(|k| then_env.get(*k) != else_env.get(*k)).cloned().collect();
@@ -249,26 +221,19 @@ impl<'a> Lowerer<'a> {
         let mut merged_env = pre_env;
 
         for k in mutated_keys {
-            match (&then_env[&k], &else_env[&k]) {
-                (EnvVal::Scalar(tv), EnvVal::Scalar(ev)) => {
-                    let ty = self.func.val_types[tv.0 as usize];
-                    let p = self.func.add_block_param(merge_bb, ty);
-                    then_args.push(*tv);
-                    else_args.push(*ev);
-                    merged_env.insert(k, EnvVal::Scalar(p));
-                }
-                (EnvVal::Struct(tvs), EnvVal::Struct(evs)) if tvs.len() == evs.len() => {
-                    let mut ps = Vec::with_capacity(tvs.len());
-                    for (&tv, &ev) in tvs.iter().zip(evs.iter()) {
-                        let ty = self.func.val_types[tv.0 as usize];
-                        ps.push(self.func.add_block_param(merge_bb, ty));
-                        then_args.push(tv);
-                        else_args.push(ev);
-                    }
-                    merged_env.insert(k, EnvVal::Struct(ps));
-                }
-                _ => return Ok(false),
+            let tlv = &then_env[&k];
+            let elv = &else_env[&k];
+            if tlv.slots.len() != elv.slots.len() {
+                return Ok(false);
             }
+            let mut ps = Vec::with_capacity(tlv.slots.len());
+            for (&tv, &ev) in tlv.slots.iter().zip(elv.slots.iter()) {
+                let ty = self.func.val_types[tv.0 as usize];
+                ps.push(self.func.add_block_param(merge_bb, ty));
+                then_args.push(tv);
+                else_args.push(ev);
+            }
+            merged_env.insert(k, LoweredVal::multi(ps, tlv.ty.clone()));
         }
 
         if !then_term {
@@ -301,12 +266,12 @@ impl<'a> Lowerer<'a> {
         if !scr_ty.is_int() && !matches!(scr_ty, Type::Enum(_)) {
             return Err(format!("unsupported match scrutinee `{scr_ty}`"));
         }
-        let Some(scr_val) = self.lower_expr(scrutinee)? else {
+        let Some(scr_val) = self.lower_scalar(scrutinee)? else {
             return Ok(false);
         };
         let pre_env = self.env.clone();
         let merge_bb = self.func.new_block();
-        let mut arm_ends: Vec<(BlockId, HashMap<String, EnvVal>)> = Vec::new();
+        let mut arm_ends: Vec<(BlockId, HashMap<String, LoweredVal>)> = Vec::new();
         let mut cur_test_bb = self.cur_bb;
 
         for &aid in self.module.arena.slice(arms) {
@@ -399,9 +364,9 @@ impl<'a> Lowerer<'a> {
 
     fn merge_match_arms(
         &mut self,
-        pre_env: HashMap<String, EnvVal>,
+        pre_env: HashMap<String, LoweredVal>,
         merge_bb: BlockId,
-        arm_ends: Vec<(BlockId, HashMap<String, EnvVal>)>,
+        arm_ends: Vec<(BlockId, HashMap<String, LoweredVal>)>,
     ) -> Result<bool, String> {
         let mut mutated_keys: Vec<String> = pre_env
             .keys()
@@ -413,33 +378,20 @@ impl<'a> Lowerer<'a> {
         let mut merged_env = pre_env;
         let mut end_args: Vec<Vec<ValId>> = vec![Vec::new(); arm_ends.len()];
         for k in mutated_keys {
-            match &arm_ends[0].1[&k] {
-                EnvVal::Scalar(v0) => {
-                    let ty = self.func.val_types[v0.0 as usize];
-                    let p = self.func.add_block_param(merge_bb, ty);
-                    for (i, (_, e)) in arm_ends.iter().enumerate() {
-                        let Some(v) = e[&k].as_scalar() else {
-                            return Ok(false);
-                        };
-                        end_args[i].push(v);
-                    }
-                    merged_env.insert(k, EnvVal::Scalar(p));
-                }
-                EnvVal::Struct(vs0) => {
-                    let mut ps = Vec::with_capacity(vs0.len());
-                    for &v0 in vs0 {
-                        let ty = self.func.val_types[v0.0 as usize];
-                        ps.push(self.func.add_block_param(merge_bb, ty));
-                    }
-                    for (i, (_, e)) in arm_ends.iter().enumerate() {
-                        let EnvVal::Struct(ref vs) = e[&k] else {
-                            return Ok(false);
-                        };
-                        end_args[i].extend_from_slice(vs);
-                    }
-                    merged_env.insert(k, EnvVal::Struct(ps));
-                }
+            let lv0 = &arm_ends[0].1[&k];
+            let mut ps = Vec::with_capacity(lv0.slots.len());
+            for &v0 in &lv0.slots {
+                let ty = self.func.val_types[v0.0 as usize];
+                ps.push(self.func.add_block_param(merge_bb, ty));
             }
+            for (i, (_, e)) in arm_ends.iter().enumerate() {
+                let lv = &e[&k];
+                if lv.slots.len() != lv0.slots.len() {
+                    return Ok(false);
+                }
+                end_args[i].extend_from_slice(&lv.slots);
+            }
+            merged_env.insert(k, LoweredVal::multi(ps, lv0.ty.clone()));
         }
         for ((bb, _), args) in arm_ends.into_iter().zip(end_args) {
             self.func.set_term(

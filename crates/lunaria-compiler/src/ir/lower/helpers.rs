@@ -4,42 +4,51 @@ use std::collections::{HashMap, HashSet};
 
 use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, line_col_from_offset};
 
+use super::opt_val::OptVal;
 use super::types::lower_type;
-use super::{EnvVal, Lowerer};
+use super::{LoweredVal, Lowerer};
 use crate::checker::{CheckedProgram, FnId};
 use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, ValId};
 use crate::resolver::ModuleGraph;
 use crate::types::Type;
 
-pub(super) fn bind_param(func: &mut IrFunc, checked: &CheckedProgram, ty: &Type) -> Option<EnvVal> {
+fn bind_param_slots(
+    func: &mut IrFunc,
+    checked: &CheckedProgram,
+    ty: &Type,
+    out: &mut Vec<ValId>,
+) -> Option<()> {
     match ty {
         Type::Slice(_) => {
-            let arr = func.new_val(IrType::I64, DEF_PARAM);
-            let meta = func.new_val(IrType::I64, DEF_PARAM);
-            func.params.push((arr, IrType::I64, false));
-            func.params.push((meta, IrType::I64, false));
-            Some(EnvVal::Struct(vec![arr, meta]))
+            let lo = func.new_val(IrType::I64, DEF_PARAM);
+            let hi = func.new_val(IrType::I64, DEF_PARAM);
+            func.params.push((lo, IrType::I64, false));
+            func.params.push((hi, IrType::I64, false));
+            out.push(lo);
+            out.push(hi);
+            Some(())
         }
         Type::Str => {
-            let ptr = func.new_val(IrType::I64, DEF_PARAM);
-            let len = func.new_val(IrType::I64, DEF_PARAM);
-            func.params.push((ptr, IrType::I64, false));
-            func.params.push((len, IrType::I64, false));
-            Some(EnvVal::Struct(vec![ptr, len]))
+            let lo = func.new_val(IrType::StrLo, DEF_PARAM);
+            let hi = func.new_val(IrType::StrHi, DEF_PARAM);
+            func.params.push((lo, IrType::StrLo, false));
+            func.params.push((hi, IrType::StrHi, false));
+            out.push(lo);
+            out.push(hi);
+            Some(())
+        }
+        Type::Optional(inner) => {
+            let tag = func.new_val(IrType::I64, DEF_PARAM);
+            func.params.push((tag, IrType::I64, false));
+            out.push(tag);
+            bind_param_slots(func, checked, inner, out)
         }
         Type::Struct(id) => {
             let s = checked.get_struct(*id)?;
-            let mut vals = Vec::with_capacity(s.fields.len());
             for f in &s.fields {
-                let ft = lower_type(checked, &f.ty)?;
-                if ft.slots() != 1 {
-                    return None;
-                }
-                let v = func.new_val(ft, DEF_PARAM);
-                func.params.push((v, ft, false));
-                vals.push(v);
+                bind_param_slots(func, checked, &f.ty, out)?;
             }
-            Some(EnvVal::Struct(vals))
+            Some(())
         }
         _ => {
             let ir_ty = lower_type(checked, ty)?;
@@ -48,9 +57,20 @@ pub(super) fn bind_param(func: &mut IrFunc, checked: &CheckedProgram, ty: &Type)
             }
             let v = func.new_val(ir_ty, DEF_PARAM);
             func.params.push((v, ir_ty, false));
-            Some(EnvVal::Scalar(v))
+            out.push(v);
+            Some(())
         }
     }
+}
+
+pub(super) fn bind_param(
+    func: &mut IrFunc,
+    checked: &CheckedProgram,
+    ty: &Type,
+) -> Option<LoweredVal> {
+    let mut slots = Vec::new();
+    bind_param_slots(func, checked, ty, &mut slots)?;
+    Some(LoweredVal::multi(slots, ty.clone()))
 }
 
 pub(super) fn host_import_name(
@@ -160,13 +180,10 @@ pub(super) fn to_cmp_op(
     }
 }
 
-pub(super) fn flatten_env_vars(env: &HashMap<String, EnvVal>, vars: &[String]) -> Vec<ValId> {
+pub(super) fn flatten_env_vars(env: &HashMap<String, LoweredVal>, vars: &[String]) -> Vec<ValId> {
     let mut out = Vec::new();
     for k in vars {
-        match &env[k] {
-            EnvVal::Scalar(v) => out.push(*v),
-            EnvVal::Struct(vs) => out.extend_from_slice(vs),
-        }
+        out.extend_from_slice(&env[k].slots);
     }
     out
 }
@@ -190,10 +207,10 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn emit_load_str(&mut self, text: String) -> Option<[ValId; 2]> {
-        let len_val = self.func.new_val(IrType::I64, DEF_PARAM);
+        let len_val = self.func.new_val(IrType::StrHi, DEF_PARAM);
         let (iid, Some(ptr)) = self.func.push_inst(
             self.cur_bb,
-            Some(IrType::I64),
+            Some(IrType::StrLo),
             InstOp::LoadStr {
                 text,
                 len_val,
@@ -272,8 +289,8 @@ impl<'a> Lowerer<'a> {
             Type::Str if vals.len() >= 2 => {
                 self.func.push_inst(self.cur_bb, None, InstOp::StrRetain([vals[0], vals[1]]));
             }
-            Type::Optional(inner) if vals.len() > 1 => {
-                self.emit_str_retains(inner, &vals[1..]);
+            Type::Optional(inner) if vals.len() > usize::from(OptVal::PAYLOAD_OFFSET) => {
+                self.emit_str_retains(inner, &vals[usize::from(OptVal::PAYLOAD_OFFSET)..]);
             }
             Type::Struct(id) => {
                 if let Some(s) = self.checked.get_struct(*id) {
@@ -372,7 +389,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Resolves a chain of `FieldAccess` on a local `EnvVal::Struct` into `(root_var_name, total_slot_off)`.
+    /// Resolves a chain of `FieldAccess` on a local value struct into `(root_var_name, total_slot_off)`.
     pub(super) fn resolve_local_struct_field(&self, expr_id: AstId) -> Option<(String, u8)> {
         let AstNode::FieldAccess {
             object,
@@ -390,11 +407,7 @@ impl<'a> Lowerer<'a> {
         match *self.module.arena.get(object) {
             AstNode::Ident(sym) => {
                 let name = self.module.interner.resolve(sym).to_string();
-                if matches!(self.env.get(&name), Some(EnvVal::Struct(_))) {
-                    Some((name, off))
-                } else {
-                    None
-                }
+                self.env.contains_key(&name).then_some((name, off))
             }
             AstNode::FieldAccess {
                 ..

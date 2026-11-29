@@ -656,6 +656,7 @@ pub fn emit_function(
                     callee,
                     args,
                     extra_rets,
+                    ..
                 } => {
                     let arg_base = ra.max_stack_size;
                     let needed = arg_base
