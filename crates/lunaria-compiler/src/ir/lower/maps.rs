@@ -314,7 +314,7 @@ impl<'a> Lowerer<'a> {
         };
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
-        let opt_w = OptVal::total_slots(val_w) as usize;
+        let opt_w = OptVal::total_slots(usize::from(val_w));
         let idx = self
             .func
             .push_inst(

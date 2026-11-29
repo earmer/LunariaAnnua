@@ -153,6 +153,28 @@ impl AstArena {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    /// Root binding name of an assignment target (`x`, `x.f`, `x[i].f`, ...).
+    ///
+    /// Shared by the checker's `const` reassignment rule and the lowerer's loop-carried
+    /// variable collection so the two cannot disagree on chains.
+    pub fn root_ident(&self, id: AstId) -> Option<Symbol> {
+        let mut cur = id;
+        loop {
+            match *self.get(cur) {
+                AstNode::Ident(sym) => return Some(sym),
+                AstNode::FieldAccess {
+                    object,
+                    ..
+                }
+                | AstNode::Index {
+                    object,
+                    ..
+                } => cur = object,
+                _ => return None,
+            }
+        }
+    }
 }
 
 /// Flat AST node representation for the full `.luna` language.
@@ -391,4 +413,288 @@ pub enum AstNode {
     },
     FullRange,
     Error,
+}
+
+impl AstNode {
+    /// Visits every direct child node in declaration order.
+    ///
+    /// This is the structural walk shared by the resolver, checker, and lowerer.
+    /// `Closure` and declaration nodes do contribute their syntactic children; callers
+    /// that reason about scopes (for example loop-carried phi collection) must stop at
+    /// those boundaries themselves.
+    pub fn for_each_child(&self, arena: &AstArena, f: &mut dyn FnMut(AstId)) {
+        fn range(arena: &AstArena, ids: AstRange, f: &mut dyn FnMut(AstId)) {
+            for &id in arena.slice(ids) {
+                f(id);
+            }
+        }
+        fn opt(id: Option<AstId>, f: &mut dyn FnMut(AstId)) {
+            if let Some(id) = id {
+                f(id);
+            }
+        }
+        match self {
+            // Leaves: literals, names, capabilities, markers.
+            Self::Capability {
+                ..
+            }
+            | Self::Continue
+            | Self::IntLit(_)
+            | Self::FloatLit(_)
+            | Self::StrLit(_)
+            | Self::BoolLit(_)
+            | Self::NilLit
+            | Self::Ident(_)
+            | Self::EnumShorthand {
+                ..
+            }
+            | Self::FullRange
+            | Self::Error => {}
+            // One child list.
+            Self::Module {
+                items,
+            }
+            | Self::Import {
+                path: items,
+                ..
+            }
+            | Self::Block {
+                stmts: items,
+            }
+            | Self::EnumDecl {
+                variants: items,
+                ..
+            }
+            | Self::EnumVariant {
+                payload: items,
+                ..
+            }
+            | Self::InterfaceDecl {
+                methods: items,
+                ..
+            }
+            | Self::TypeNamed {
+                path: items,
+            }
+            | Self::FormatStr {
+                parts: items,
+            }
+            | Self::MapLit {
+                entries: items,
+            }
+            | Self::ArrayLit {
+                elems: items,
+            } => range(arena, *items, f),
+            // One child expression.
+            Self::TypeSlice {
+                elem: child,
+            }
+            | Self::TypeDynArray {
+                elem: child,
+            }
+            | Self::TypeOptional {
+                inner: child,
+            }
+            | Self::TypeResult {
+                inner: child,
+            }
+            | Self::TypeWeak {
+                inner: child,
+            }
+            | Self::ExprStmt {
+                expr: child,
+            }
+            | Self::Try {
+                expr: child,
+            }
+            | Self::FormatPart {
+                expr: child,
+                ..
+            }
+            | Self::Unary {
+                operand: child,
+                ..
+            }
+            | Self::FieldAccess {
+                object: child,
+                ..
+            }
+            | Self::CallArg {
+                value: child,
+                ..
+            }
+            | Self::StructLitField {
+                value: child,
+                ..
+            } => f(*child),
+            // Two child expressions, left to right.
+            Self::Binary {
+                lhs,
+                rhs,
+                ..
+            }
+            | Self::Index {
+                object: lhs,
+                index: rhs,
+            }
+            | Self::MapEntry {
+                key: lhs,
+                value: rhs,
+            }
+            | Self::Assign {
+                target: lhs,
+                value: rhs,
+                ..
+            }
+            | Self::While {
+                cond: lhs,
+                body: rhs,
+            }
+            | Self::For {
+                iter: lhs,
+                body: rhs,
+                ..
+            }
+            | Self::Cast {
+                expr: lhs,
+                ty: rhs,
+            }
+            | Self::Catch {
+                expr: lhs,
+                handler: rhs,
+                ..
+            }
+            | Self::TrailingBlock {
+                expr: lhs,
+                block: rhs,
+            }
+            | Self::TypeMap {
+                key: lhs,
+                value: rhs,
+            } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            // One optional child.
+            Self::Return {
+                value,
+            }
+            | Self::Break {
+                value,
+            } => opt(*value, f),
+            // Optional type plus optional initializer/default.
+            Self::VarDecl {
+                ty,
+                init,
+                ..
+            }
+            | Self::ConstDecl {
+                ty,
+                init,
+                ..
+            }
+            | Self::Param {
+                ty,
+                default: init,
+                ..
+            } => {
+                opt(*ty, f);
+                opt(*init, f);
+            }
+            Self::FieldDecl {
+                ty,
+                default,
+                ..
+            } => {
+                f(*ty);
+                opt(*default, f);
+            }
+            // Optional child list plus optional type.
+            Self::TypeFn {
+                params,
+                ret,
+            }
+            | Self::InterfaceMethod {
+                params,
+                ret_type: ret,
+                ..
+            } => {
+                range(arena, *params, f);
+                opt(*ret, f);
+            }
+            Self::StructDecl {
+                caps,
+                fields,
+                ..
+            } => {
+                range(arena, *caps, f);
+                range(arena, *fields, f);
+            }
+            Self::FnDecl {
+                receiver,
+                caps,
+                params,
+                ret_type,
+                body,
+                ..
+            } => {
+                opt(*receiver, f);
+                range(arena, *caps, f);
+                range(arena, *params, f);
+                opt(*ret_type, f);
+                f(*body);
+            }
+            Self::Call {
+                callee,
+                args,
+                trailing_block,
+            } => {
+                f(*callee);
+                range(arena, *args, f);
+                opt(*trailing_block, f);
+            }
+            Self::StructLit {
+                ty,
+                fields,
+            } => {
+                opt(*ty, f);
+                range(arena, *fields, f);
+            }
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                f(*cond);
+                f(*then_branch);
+                opt(*else_branch, f);
+            }
+            Self::Match {
+                scrutinee,
+                arms,
+            } => {
+                f(*scrutinee);
+                range(arena, *arms, f);
+            }
+            Self::MatchArm {
+                pattern,
+                guard,
+                body,
+            } => {
+                f(*pattern);
+                opt(*guard, f);
+                f(*body);
+            }
+            Self::Closure {
+                params,
+                ret_type,
+                body,
+            } => {
+                range(arena, *params, f);
+                opt(*ret_type, f);
+                f(*body);
+            }
+        }
+    }
 }

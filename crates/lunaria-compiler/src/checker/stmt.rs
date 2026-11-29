@@ -100,30 +100,15 @@ impl<'a> TypeChecker<'a> {
                 value,
                 ..
             } => {
-                let mut root = target;
-                loop {
-                    match *m.arena.get(root) {
-                        AstNode::Ident(sym) => {
-                            let name = self.sym(mod_id, sym);
-                            if self.is_const_var(mod_id, &name) {
-                                self.err(
-                                    mod_id,
-                                    "E3005",
-                                    format!("cannot reassign `const` `{name}`"),
-                                    span,
-                                );
-                            }
-                            break;
-                        }
-                        AstNode::FieldAccess {
-                            object,
-                            ..
-                        }
-                        | AstNode::Index {
-                            object,
-                            ..
-                        } => root = object,
-                        _ => break,
+                if let Some(sym) = m.arena.root_ident(target) {
+                    let name = self.sym(mod_id, sym);
+                    if self.is_const_var(mod_id, &name) {
+                        self.err(
+                            mod_id,
+                            "E3005",
+                            format!("cannot reassign `const` `{name}`"),
+                            span,
+                        );
                     }
                 }
                 let tty = self.check_expr(target, None);

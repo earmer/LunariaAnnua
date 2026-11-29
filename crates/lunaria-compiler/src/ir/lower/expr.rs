@@ -35,7 +35,7 @@ impl<'a> Lowerer<'a> {
     /// Convenience helper for sites that require a single 1-slot `ValId` (conditions,
     /// indices, scalar operands, ARC handles).
     pub(super) fn lower_scalar(&mut self, expr_id: AstId) -> Result<Option<ValId>, String> {
-        Ok(self.lower_expr(expr_id)?.and_then(LoweredVal::into_single))
+        Ok(self.lower_expr(expr_id)?.and_then(|val| val.single()))
     }
 
     /// Unified single-track expression lowerer for all 1-slot and multi-slot expressions.
@@ -108,8 +108,8 @@ impl<'a> Lowerer<'a> {
             }
             AstNode::FieldAccess {
                 object,
-                field,
-            } => self.lower_field_access(expr_id, object, field),
+                ..
+            } => self.lower_field_access(expr_id, object),
             AstNode::Unary {
                 op,
                 operand,
@@ -175,12 +175,7 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         let vname = self.module.interner.resolve(name);
-        let Some(tag) = self
-            .checked
-            .get_enum(eid)
-            .and_then(|e| e.variants.iter().find(|v| v.name == vname))
-            .map(|v| v.tag)
-        else {
+        let Some(tag) = self.checked.enum_variant_tag(eid, vname) else {
             return Ok(None);
         };
         Ok(Some(LoweredVal::scalar(self.emit_const_i64(i64::from(tag)), ty)))
@@ -218,7 +213,6 @@ impl<'a> Lowerer<'a> {
         &mut self,
         expr_id: AstId,
         object: AstId,
-        _field: Symbol,
     ) -> Result<Option<LoweredVal>, String> {
         let Some(kind) = self.checked.field_access_kind(self.mod_id, expr_id).cloned() else {
             return Ok(None);
@@ -359,13 +353,6 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(None)
             }
-            FieldAccessKind::ModuleFn(_)
-            | FieldAccessKind::ModuleType(_)
-            | FieldAccessKind::Method(_)
-            | FieldAccessKind::OptionalField {
-                ..
-            }
-            | FieldAccessKind::ErrorMessage => Ok(None),
         }
     }
 
@@ -404,12 +391,8 @@ impl<'a> Lowerer<'a> {
                 let Some(opt_lv) = self.lower_expr(opt_expr)? else {
                     return Ok(None);
                 };
-                let cmp = if op == BinOp::Eq {
-                    self.opt_is_none(opt_lv)
-                } else {
-                    self.opt_is_some(opt_lv)
-                };
-                return Ok(cmp.map(|v| LoweredVal::scalar(v, Type::Bool)));
+                let value = self.opt_test_nil(opt_lv, op == BinOp::Eq)?;
+                return Ok(Some(LoweredVal::scalar(value, Type::Bool)));
             }
         }
         if matches!(op, BinOp::Eq | BinOp::Ne) && self.expr_type(lhs) == Type::Str {
@@ -513,9 +496,7 @@ impl<'a> Lowerer<'a> {
         let Some(opt_lv) = self.lower_expr(lhs)? else {
             return Ok(None);
         };
-        let Some((tag, payload)) = OptVal::unpack(opt_lv) else {
-            return Ok(None);
-        };
+        let (tag, payload) = OptVal::unpack(opt_lv)?;
         let inner_ty = payload.ty.clone();
         let rhs_bb = self.func.new_block();
         let merge_bb = self.func.new_block();

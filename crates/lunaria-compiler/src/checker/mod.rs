@@ -112,30 +112,23 @@ pub struct ConstInfo {
 }
 
 /// Explicit resolution of an `AstNode::FieldAccess` recorded by the type checker.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Only the cases the lowerer actually dispatches on are recorded; everything else is
+/// fully checked (with its own diagnostic) and lowers to "unsupported construct".
+#[derive(Clone, Debug)]
 pub enum FieldAccessKind {
     StructField {
         struct_ty: Type,
         field: String,
     },
     EnumVariant {
-        enum_id: TypeDefId,
-        variant_idx: usize,
         tag: u32,
     },
-    ModuleFn(FnId),
-    ModuleType(Type),
     ModuleConst {
         module: ModuleId,
         name: String,
     },
     BuiltinLen,
-    OptionalField {
-        struct_ty: Type,
-        field: String,
-    },
-    ErrorMessage,
-    Method(FnId),
 }
 
 /// Type-checked program metadata produced by [`check_program`].
@@ -169,6 +162,14 @@ impl CheckedProgram {
     /// Looks up an enum definition by `TypeDefId`.
     pub fn get_enum(&self, id: TypeDefId) -> Option<&EnumInfo> {
         self.enum_map.get(&id).map(|&i| &self.enums[i])
+    }
+
+    /// Tag of `variant` in enum `id`.
+    ///
+    /// Single variant-name resolution shared by `FieldAccessKind::EnumVariant` recording
+    /// and `EnumShorthand` lowering.
+    pub fn enum_variant_tag(&self, id: TypeDefId, variant: &str) -> Option<u32> {
+        self.get_enum(id)?.variants.iter().find(|v| v.name == variant).map(|v| v.tag)
     }
 
     /// Returns the inferred type of an AST node if recorded.

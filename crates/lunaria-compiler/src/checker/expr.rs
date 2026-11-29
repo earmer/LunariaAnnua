@@ -219,9 +219,6 @@ impl<'a> TypeChecker<'a> {
                             let is_pub = self.program.functions[fid.0].is_pub;
                             let fn_ty = self.fn_signature_type(fid);
                             self.check_fn_visibility(mod_id, target_mod, is_pub, &field_name, span);
-                            self.program
-                                .field_accesses
-                                .insert((mod_id, expr_id), super::FieldAccessKind::ModuleFn(fid));
                             fn_ty
                         } else if let Some(ty) = self
                             .program
@@ -230,10 +227,6 @@ impl<'a> TypeChecker<'a> {
                             .cloned()
                         {
                             self.check_type_visibility(mod_id, &ty, span);
-                            self.program.field_accesses.insert(
-                                (mod_id, expr_id),
-                                super::FieldAccessKind::ModuleType(ty.clone()),
-                            );
                             ty
                         } else if let Some(cinfo) = self
                             .program
@@ -276,18 +269,10 @@ impl<'a> TypeChecker<'a> {
                         Type::I64
                     }
                     Type::Enum(eid) => {
-                        if let Some((variant_idx, tag)) = self.program.get_enum(eid).and_then(|e| {
-                            e.variants
-                                .iter()
-                                .enumerate()
-                                .find(|(_, v)| v.name == field_name)
-                                .map(|(i, v)| (i, v.tag))
-                        }) {
+                        if let Some(tag) = self.program.enum_variant_tag(eid, &field_name) {
                             self.program.field_accesses.insert(
                                 (mod_id, expr_id),
                                 super::FieldAccessKind::EnumVariant {
-                                    enum_id: eid,
-                                    variant_idx,
                                     tag,
                                 },
                             );
@@ -304,13 +289,6 @@ impl<'a> TypeChecker<'a> {
                     }
                     Type::Optional(inner) => {
                         if let Some(ft) = self.lookup_struct_field_type(&inner, &field_name) {
-                            self.program.field_accesses.insert(
-                                (mod_id, expr_id),
-                                super::FieldAccessKind::OptionalField {
-                                    struct_ty: (*inner).clone(),
-                                    field: field_name,
-                                },
-                            );
                             Type::Optional(Box::new(ft))
                         } else {
                             self.err(
@@ -323,9 +301,6 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     Type::BuiltinNamed(ref n) if n == "Error" && field_name == "message" => {
-                        self.program
-                            .field_accesses
-                            .insert((mod_id, expr_id), super::FieldAccessKind::ErrorMessage);
                         Type::Str
                     }
                     Type::Unknown => Type::Unknown,
@@ -343,9 +318,6 @@ impl<'a> TypeChecker<'a> {
                         } else if let Some(&fid) =
                             self.program.methods.get(&(other.clone(), field_name.clone()))
                         {
-                            self.program
-                                .field_accesses
-                                .insert((mod_id, expr_id), super::FieldAccessKind::Method(fid));
                             self.fn_signature_type(fid)
                         } else {
                             self.err(

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use lunaria_syntax::{AstNode, Span};
 
 use self::helpers::bind_param;
-use self::types::{lower_type, struct_total_slots};
+use self::types::{lower_type, slots_of};
 use super::{BlockId, IrFunc, LowerError, Terminator, ValId};
 use crate::checker::{CheckedProgram, FnId};
 use crate::resolver::{LoadedModule, ModuleGraph};
@@ -56,10 +56,6 @@ impl LoweredVal {
     }
 
     pub(super) fn single(&self) -> Option<ValId> {
-        (self.slots.len() == 1).then(|| self.slots[0])
-    }
-
-    pub(super) fn into_single(self) -> Option<ValId> {
         (self.slots.len() == 1).then(|| self.slots[0])
     }
 }
@@ -94,7 +90,7 @@ pub fn lower_function(
     file_id: Option<u32>,
 ) -> Result<Option<IrFunc>, LowerError> {
     for s in &checked.structs {
-        let total = struct_total_slots(checked, s.id, 0);
+        let total = slots_of(checked, &Type::Struct(s.id)).unwrap_or(usize::MAX);
         if total > 255 {
             return Err(LowerError::at(
                 s.id.module,

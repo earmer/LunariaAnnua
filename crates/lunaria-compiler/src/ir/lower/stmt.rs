@@ -138,9 +138,7 @@ impl<'a> Lowerer<'a> {
             let Some(opt_lv) = self.lower_expr(cond)? else {
                 return Ok(false);
             };
-            let Some((tag, payload_lv)) = OptVal::unpack(opt_lv) else {
-                return Err("if capture requires an optional value".into());
-            };
+            let (tag, payload_lv) = OptVal::unpack(opt_lv)?;
             let cap_name = self.module.interner.resolve(cap_sym).to_string();
             (tag, Some((cap_name, payload_lv)))
         } else {

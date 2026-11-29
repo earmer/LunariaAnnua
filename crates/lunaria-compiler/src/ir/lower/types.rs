@@ -9,31 +9,30 @@ use crate::checker::CheckedProgram;
 use crate::ir::{InstOp, IrType, ValId};
 use crate::types::{ModuleId, Type, TypeDefId};
 
-pub(super) fn struct_total_slots(checked: &CheckedProgram, id: TypeDefId, depth: usize) -> usize {
-    if depth > 64 {
-        return usize::MAX;
-    }
-    let Some(s) = checked.get_struct(id) else {
-        return 1;
-    };
-    let mut total: usize = 0;
-    for f in &s.fields {
-        let w = match &f.ty {
-            Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1),
-            Type::Slice(_) | Type::Str => 2,
-            Type::Optional(inner) => {
-                let inner_w = match inner.as_ref() {
-                    Type::Struct(fid) => struct_total_slots(checked, *fid, depth + 1),
-                    Type::Slice(_) | Type::Str => 2,
-                    _ => 1,
-                };
-                OptVal::total_slots_usize(inner_w)
+/// Canonical slot width of a lowered value.
+///
+/// The single source of truth for every layout decision: `lower_type`, `Lowerer::type_slots`,
+/// parameter binding, and the 255-slot struct limit all read this.
+pub(super) fn slots_of(checked: &CheckedProgram, ty: &Type) -> Option<usize> {
+    fn width(checked: &CheckedProgram, ty: &Type, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        Some(match ty {
+            Type::Unit => 0,
+            Type::Str | Type::Slice(_) => 2,
+            Type::Optional(inner) => OptVal::total_slots(width(checked, inner, depth + 1)?),
+            Type::Struct(id) => {
+                let s = checked.get_struct(*id)?;
+                let total = s.fields.iter().try_fold(0usize, |acc, f| {
+                    Some(acc.saturating_add(width(checked, &f.ty, depth + 1)?.max(1)))
+                })?;
+                total.max(1)
             }
             _ => 1,
-        };
-        total = total.saturating_add(w.max(1));
+        })
     }
-    total
+    width(checked, ty, 0)
 }
 
 pub(super) fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> {
@@ -55,16 +54,13 @@ pub(super) fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> 
         Type::F32 | Type::F64 => Some(IrType::F64),
         Type::DynArray(_) | Type::RefStruct(_) | Type::Map(_, _) => Some(IrType::ArcHandle),
         Type::ArenaStruct(_) => Some(IrType::ArenaPtr),
-        Type::Optional(inner) => {
-            let w = OptVal::total_slots(lower_type(checked, inner)?.slots());
-            Some(IrType::Struct {
-                def: TypeDefId {
-                    module: ModuleId(0),
-                    index: usize::MAX - 1,
-                },
-                slots: w,
-            })
-        }
+        Type::Optional(_) => Some(IrType::Struct {
+            def: TypeDefId {
+                module: ModuleId(0),
+                index: usize::MAX - 1,
+            },
+            slots: u8::try_from(slots_of(checked, ty)?).ok()?,
+        }),
         Type::Slice(_) | Type::Str => Some(IrType::Struct {
             def: TypeDefId {
                 module: ModuleId(0),
@@ -73,12 +69,8 @@ pub(super) fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> 
             slots: 2,
         }),
         Type::Struct(id) => {
-            let s = checked.get_struct(*id)?;
-            let mut total: usize = 0;
-            for f in &s.fields {
-                total += usize::from(lower_type(checked, &f.ty)?.slots().max(1));
-            }
-            if total == 0 || total > 255 {
+            let total = slots_of(checked, ty)?;
+            if total > 255 {
                 return None;
             }
             Some(IrType::Struct {
@@ -92,22 +84,7 @@ pub(super) fn lower_type(checked: &CheckedProgram, ty: &Type) -> Option<IrType> 
 
 impl<'a> Lowerer<'a> {
     pub(super) fn type_slots(&self, ty: &Type) -> u8 {
-        match ty {
-            Type::Unit => 0,
-            Type::Slice(_) | Type::Str => 2,
-            Type::Optional(inner) => OptVal::total_slots(self.type_slots(inner)),
-            Type::Struct(id) => self
-                .checked
-                .get_struct(*id)
-                .map(|s| {
-                    s.fields
-                        .iter()
-                        .fold(0u8, |acc, f| acc.saturating_add(self.type_slots(&f.ty).max(1)))
-                        .max(1)
-                })
-                .unwrap_or(1),
-            _ => 1,
-        }
+        slots_of(self.checked, ty).unwrap_or(1).min(usize::from(u8::MAX)) as u8
     }
 
     pub(super) fn shift_drop_masks(arc: u64, str_: u64, shift: u32) -> Option<(u64, u64)> {
@@ -212,5 +189,82 @@ impl<'a> Lowerer<'a> {
                 Ok((0..w).map(|_| self.emit_const_i64(0)).collect())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::{FieldInfo, StructInfo};
+    use crate::types::StructKind;
+    use lunaria_syntax::Span;
+
+    fn struct_program() -> (CheckedProgram, TypeDefId) {
+        let id = TypeDefId {
+            module: ModuleId(0),
+            index: 0,
+        };
+        let mut checked = CheckedProgram::default();
+        checked.structs.push(StructInfo {
+            id,
+            name: "S".to_string(),
+            kind: StructKind::Value,
+            is_pub: true,
+            fields: vec![
+                FieldInfo {
+                    name: "a".to_string(),
+                    is_pub: true,
+                    ty: Type::I64,
+                    span: Span::default(),
+                },
+                FieldInfo {
+                    name: "b".to_string(),
+                    is_pub: true,
+                    ty: Type::Optional(Box::new(Type::Unit)),
+                    span: Span::default(),
+                },
+            ],
+            span: Span::default(),
+        });
+        checked.struct_map.insert(id, 0);
+        (checked, id)
+    }
+
+    #[test]
+    fn slots_of_agrees_with_lower_type_for_optionals() {
+        let checked = CheckedProgram::default();
+        let cases = [
+            (Type::Optional(Box::new(Type::I64)), 2usize),
+            (Type::Optional(Box::new(Type::Optional(Box::new(Type::I64)))), 3),
+            (Type::Optional(Box::new(Type::Str)), 3),
+            (Type::Optional(Box::new(Type::Unit)), 2),
+            (Type::Optional(Box::new(Type::Optional(Box::new(Type::Unit)))), 3),
+            (Type::Str, 2),
+            (Type::I64, 1),
+        ];
+        for (ty, want) in cases {
+            assert_eq!(slots_of(&checked, &ty), Some(want), "slots_of({ty:?})");
+            assert_eq!(
+                usize::from(lower_type(&checked, &ty).expect("lower_type").slots()),
+                want,
+                "lower_type({ty:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn slots_of_matches_struct_field_sum() {
+        let (checked, id) = struct_program();
+        let ty = Type::Struct(id);
+        let field_sum: usize = checked
+            .get_struct(id)
+            .expect("struct")
+            .fields
+            .iter()
+            .map(|f| slots_of(&checked, &f.ty).expect("field width").max(1))
+            .sum();
+        assert_eq!(slots_of(&checked, &ty), Some(field_sum));
+        assert_eq!(field_sum, 3);
+        assert_eq!(usize::from(lower_type(&checked, &ty).expect("lower_type").slots()), field_sum);
     }
 }

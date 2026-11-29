@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, line_col_from_offset};
 
 use super::opt_val::OptVal;
-use super::types::lower_type;
+use super::types::{lower_type, slots_of};
 use super::{LoweredVal, Lowerer};
 use crate::checker::{CheckedProgram, FnId};
 use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, ValId};
@@ -41,7 +41,16 @@ fn bind_param_slots(
             let tag = func.new_val(IrType::I64, DEF_PARAM);
             func.params.push((tag, IrType::I64, false));
             out.push(tag);
-            bind_param_slots(func, checked, inner, out)
+            // `OptVal` reserves at least one payload slot, so a zero-width inner type
+            // still needs a padding slot for the ABI to match the value layout.
+            if slots_of(checked, inner)? == 0 {
+                let pad = func.new_val(IrType::I64, DEF_PARAM);
+                func.params.push((pad, IrType::I64, false));
+                out.push(pad);
+                Some(())
+            } else {
+                bind_param_slots(func, checked, inner, out)
+            }
         }
         Type::Struct(id) => {
             let s = checked.get_struct(*id)?;
@@ -335,289 +344,33 @@ impl<'a> Lowerer<'a> {
 
     /// Collects names of outer variables assigned inside `ast_id`.
     ///
-    /// Exhaustively matches every `AstNode` variant (no `_ => {}` wildcard) so newly added
-    /// control-flow or statement constructs cannot silently skip loop-carried phi collection.
+    /// Walks the shared AST child structure and stops at scope boundaries (closures and
+    /// nested declarations): assignments there are not loop-carried in this frame.
     pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut HashSet<String>) {
-        match *self.module.arena.get(ast_id) {
-            AstNode::Block {
-                stmts,
-            } => {
-                for &s in self.module.arena.slice(stmts) {
-                    self.collect_assigned_vars(s, out);
-                }
-            }
-            AstNode::Assign {
-                target,
-                value,
-                ..
-            } => {
-                let mut cur = target;
-                loop {
-                    match *self.module.arena.get(cur) {
-                        AstNode::Ident(sym) => {
-                            out.insert(self.module.interner.resolve(sym).to_string());
-                            break;
-                        }
-                        AstNode::FieldAccess {
-                            object,
-                            ..
-                        } => cur = object,
-                        _ => break,
-                    }
-                }
-                self.collect_assigned_vars(value, out);
-            }
-            AstNode::VarDecl {
-                init,
-                ..
-            }
-            | AstNode::ConstDecl {
-                init,
-                ..
-            } => {
-                if let Some(id) = init {
-                    self.collect_assigned_vars(id, out);
-                }
-            }
-            AstNode::Return {
-                value,
-            }
-            | AstNode::Break {
-                value,
-            } => {
-                if let Some(id) = value {
-                    self.collect_assigned_vars(id, out);
-                }
-            }
-            AstNode::ExprStmt {
-                expr,
-            }
-            | AstNode::Try {
-                expr,
-            }
-            | AstNode::Cast {
-                expr,
-                ..
-            }
-            | AstNode::FormatPart {
-                expr,
-                ..
-            } => self.collect_assigned_vars(expr, out),
-            AstNode::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.collect_assigned_vars(cond, out);
-                self.collect_assigned_vars(then_branch, out);
-                if let Some(eb) = else_branch {
-                    self.collect_assigned_vars(eb, out);
-                }
-            }
-            AstNode::Match {
-                scrutinee,
-                arms,
-            } => {
-                self.collect_assigned_vars(scrutinee, out);
-                for &arm in self.module.arena.slice(arms) {
-                    self.collect_assigned_vars(arm, out);
-                }
-            }
-            AstNode::MatchArm {
-                guard,
-                body,
-                ..
-            } => {
-                if let Some(g) = guard {
-                    self.collect_assigned_vars(g, out);
-                }
-                self.collect_assigned_vars(body, out);
-            }
-            AstNode::While {
-                cond,
-                body,
-            } => {
-                self.collect_assigned_vars(cond, out);
-                self.collect_assigned_vars(body, out);
-            }
-            AstNode::For {
-                iter,
-                body,
-                ..
-            } => {
-                self.collect_assigned_vars(iter, out);
-                self.collect_assigned_vars(body, out);
-            }
-            AstNode::Catch {
-                expr,
-                handler,
-                ..
-            } => {
-                self.collect_assigned_vars(expr, out);
-                self.collect_assigned_vars(handler, out);
-            }
-            AstNode::TrailingBlock {
-                expr,
-                block,
-            } => {
-                self.collect_assigned_vars(expr, out);
-                self.collect_assigned_vars(block, out);
-            }
-            AstNode::Call {
-                callee,
-                args,
-                trailing_block,
-            } => {
-                self.collect_assigned_vars(callee, out);
-                for &a in self.module.arena.slice(args) {
-                    self.collect_assigned_vars(a, out);
-                }
-                if let Some(tb) = trailing_block {
-                    self.collect_assigned_vars(tb, out);
-                }
-            }
-            AstNode::CallArg {
-                value,
-                ..
-            }
-            | AstNode::StructLitField {
-                value,
-                ..
-            } => self.collect_assigned_vars(value, out),
-            AstNode::Unary {
-                operand,
-                ..
-            } => self.collect_assigned_vars(operand, out),
-            AstNode::Binary {
-                lhs,
-                rhs,
-                ..
-            } => {
-                self.collect_assigned_vars(lhs, out);
-                self.collect_assigned_vars(rhs, out);
-            }
-            AstNode::FieldAccess {
-                object,
-                ..
-            } => self.collect_assigned_vars(object, out),
-            AstNode::Index {
-                object,
-                index,
-            } => {
-                self.collect_assigned_vars(object, out);
-                self.collect_assigned_vars(index, out);
-            }
-            AstNode::StructLit {
-                fields,
-                ..
-            } => {
-                for &f in self.module.arena.slice(fields) {
-                    self.collect_assigned_vars(f, out);
-                }
-            }
-            AstNode::MapLit {
-                entries,
-            } => {
-                for &e in self.module.arena.slice(entries) {
-                    self.collect_assigned_vars(e, out);
-                }
-            }
-            AstNode::MapEntry {
-                key,
-                value,
-            } => {
-                self.collect_assigned_vars(key, out);
-                self.collect_assigned_vars(value, out);
-            }
-            AstNode::ArrayLit {
-                elems,
-            } => {
-                for &e in self.module.arena.slice(elems) {
-                    self.collect_assigned_vars(e, out);
-                }
-            }
-            AstNode::FormatStr {
-                parts,
-            } => {
-                for &p in self.module.arena.slice(parts) {
-                    self.collect_assigned_vars(p, out);
-                }
-            }
-            // Declarations, closures (separate scope), types, literals, and leaves:
-            AstNode::Module {
-                ..
-            }
-            | AstNode::Import {
-                ..
-            }
-            | AstNode::Capability {
+        let arena = &self.module.arena;
+        match *arena.get(ast_id) {
+            AstNode::Closure {
                 ..
             }
             | AstNode::FnDecl {
                 ..
             }
-            | AstNode::Param {
+            | AstNode::Module {
                 ..
-            }
-            | AstNode::StructDecl {
+            } => return,
+            AstNode::Assign {
+                target,
                 ..
+            } => {
+                if let Some(sym) = arena.root_ident(target) {
+                    out.insert(self.module.interner.resolve(sym).to_string());
+                }
             }
-            | AstNode::FieldDecl {
-                ..
-            }
-            | AstNode::EnumDecl {
-                ..
-            }
-            | AstNode::EnumVariant {
-                ..
-            }
-            | AstNode::InterfaceDecl {
-                ..
-            }
-            | AstNode::InterfaceMethod {
-                ..
-            }
-            | AstNode::TypeNamed {
-                ..
-            }
-            | AstNode::TypeSlice {
-                ..
-            }
-            | AstNode::TypeDynArray {
-                ..
-            }
-            | AstNode::TypeMap {
-                ..
-            }
-            | AstNode::TypeOptional {
-                ..
-            }
-            | AstNode::TypeResult {
-                ..
-            }
-            | AstNode::TypeWeak {
-                ..
-            }
-            | AstNode::TypeFn {
-                ..
-            }
-            | AstNode::Closure {
-                ..
-            }
-            | AstNode::Continue
-            | AstNode::IntLit(_)
-            | AstNode::FloatLit(_)
-            | AstNode::StrLit(_)
-            | AstNode::BoolLit(_)
-            | AstNode::NilLit
-            | AstNode::Ident(_)
-            | AstNode::EnumShorthand {
-                ..
-            }
-            | AstNode::FullRange
-            | AstNode::Error => {}
+            _ => {}
         }
+        arena
+            .get(ast_id)
+            .for_each_child(arena, &mut |child| self.collect_assigned_vars(child, out));
     }
 
     /// Resolves a chain of `FieldAccess` on a local value struct into `(root_var_name, total_slot_off)`.
@@ -735,5 +488,27 @@ impl<'a> Lowerer<'a> {
             _ => return Ok(None),
         };
         Ok(Some(res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_param_binding_matches_slots_of() {
+        let checked = CheckedProgram::default();
+        let cases = [
+            Type::Optional(Box::new(Type::Unit)),
+            Type::Optional(Box::new(Type::I64)),
+            Type::Optional(Box::new(Type::Optional(Box::new(Type::I64)))),
+        ];
+        for ty in cases {
+            let mut func = IrFunc::new(FnId(0), "f".to_string(), IrType::I64);
+            let mut out = Vec::new();
+            bind_param_slots(&mut func, &checked, &ty, &mut out).expect("bind");
+            assert_eq!(Some(out.len()), slots_of(&checked, &ty), "params for {ty:?}");
+            assert_eq!(func.params.len(), out.len());
+        }
     }
 }

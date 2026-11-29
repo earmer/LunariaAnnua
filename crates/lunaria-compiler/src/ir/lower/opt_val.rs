@@ -18,13 +18,11 @@ impl OptVal {
     pub(super) const PAYLOAD_OFFSET: u8 = 1;
 
     /// Total number of register/memory slots occupied by `?T` given `T`'s slot width.
-    pub(super) fn total_slots(payload_slots: u8) -> u8 {
-        payload_slots.max(1).saturating_add(Self::PAYLOAD_OFFSET)
-    }
-
-    /// Total number of slots as `usize` (for struct slot-limit accounting).
-    pub(super) fn total_slots_usize(payload_slots: usize) -> usize {
-        payload_slots.max(1).saturating_add(usize::from(Self::PAYLOAD_OFFSET))
+    ///
+    /// The single implementation of the tag-plus-payload rule; every layout site
+    /// (`slots_of`, parameter binding, struct limits) goes through it.
+    pub(super) fn total_slots(payload_slots: usize) -> usize {
+        payload_slots.max(1) + usize::from(Self::PAYLOAD_OFFSET)
     }
 
     /// Flattens `[tag, payload...]` into a raw slot vector.
@@ -42,12 +40,17 @@ impl OptVal {
     }
 
     /// Unpacks a `LoweredVal` of type `Type::Optional(inner)` into `(tag, payload_val)`.
-    pub(super) fn unpack(val: LoweredVal) -> Option<(ValId, LoweredVal)> {
+    ///
+    /// A failure here is a lowering bug, not a user error, so it surfaces as an internal
+    /// `Err` instead of degrading into `Ok(None)` / "unsupported construct".
+    pub(super) fn unpack(val: LoweredVal) -> Result<(ValId, LoweredVal), String> {
         let Type::Optional(inner) = val.ty else {
-            return None;
+            return Err(format!("optional operation on non-optional type `{}`", val.ty));
         };
-        let (&tag, payload) = val.slots.split_first()?;
-        Some((tag, LoweredVal::multi(payload.to_vec(), *inner)))
+        let Some((&tag, payload)) = val.slots.split_first() else {
+            return Err("optional value has no tag slot".to_string());
+        };
+        Ok((tag, LoweredVal::multi(payload.to_vec(), *inner)))
     }
 }
 
@@ -92,38 +95,31 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Emits `tag != 0` (`true` iff `opt` holds a value).
-    pub(super) fn opt_is_some(&mut self, opt: LoweredVal) -> Option<ValId> {
+    /// Emits `tag == 0` (when `expect_none`) or `tag != 0` (otherwise) for `?T`.
+    pub(super) fn opt_test_nil(
+        &mut self,
+        opt: LoweredVal,
+        expect_none: bool,
+    ) -> Result<ValId, String> {
         let (tag, _) = OptVal::unpack(opt)?;
         let zero = self.emit_const_i64(0);
+        let op = if expect_none {
+            CmpOp::Eq
+        } else {
+            CmpOp::Ne
+        };
         self.func
             .push_inst(
                 self.cur_bb,
                 Some(IrType::Bool),
                 InstOp::Cmp {
-                    op: CmpOp::Ne,
+                    op,
                     lhs: tag,
                     rhs: zero,
                 },
             )
             .1
-    }
-
-    /// Emits `tag == 0` (`true` iff `opt` is `nil`).
-    pub(super) fn opt_is_none(&mut self, opt: LoweredVal) -> Option<ValId> {
-        let (tag, _) = OptVal::unpack(opt)?;
-        let zero = self.emit_const_i64(0);
-        self.func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: CmpOp::Eq,
-                    lhs: tag,
-                    rhs: zero,
-                },
-            )
-            .1
+            .ok_or_else(|| "optional nil test produced no value".to_string())
     }
 
     /// Computes `(arc_mask, str_mask)` for `?inner_ty` by shifting `inner_ty`'s masks by
