@@ -25,10 +25,24 @@ use super::IrFunc;
 
 /// Runs all optimization passes in order on `func`.
 pub fn optimize(func: &mut IrFunc) {
+    optimize_with_flags(func, true);
+}
+
+/// Runs the IR pipeline on `func`.
+///
+/// `recompute_preds` and `pass_arc_elision` are mandatory and always run: ARC
+/// elision establishes the borrow-by-default ownership ABI that emission relies on.
+/// SROA, array-header LICM, BCE, and BranchCmp fusion are optional and skipped
+/// when `optimize == false` (used by differential probes and debugging).
+pub fn optimize_with_flags(func: &mut IrFunc, optimize: bool) {
     func.recompute_preds();
-    pass_sroa(func);
-    pass_array_licm(func);
-    pass_bce(func);
-    pass_fuse_branch_cmp(func);
+    if optimize {
+        pass_sroa(func);
+        pass_array_licm(func);
+        pass_bce(func);
+        // Fusion must precede ARC elision: `BranchCmp` reads its operands at the
+        // terminator, so ARC liveness has to see those reads when placing releases.
+        pass_fuse_branch_cmp(func);
+    }
     pass_arc_elision(func);
 }

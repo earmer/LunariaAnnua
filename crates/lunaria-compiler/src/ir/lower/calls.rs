@@ -117,7 +117,9 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        if let Some(lv) = self.try_inline_leaf_call(expr_id, callee, args)? {
+        if self.optimize
+            && let Some(lv) = self.try_inline_leaf_call(expr_id, callee, args)?
+        {
             return Ok(Some(lv));
         }
 

@@ -297,6 +297,7 @@ pub fn build_file(opts: &BuildOptions) -> Result<BuildReport, CliError> {
         &opts.input,
         CompileOptions {
             strip_debug: opts.strip,
+            ..CompileOptions::default()
         },
     )
     .map_err(CliError::Compile)?;

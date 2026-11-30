@@ -1,9 +1,36 @@
 //! Semantic preservation tests for IR optimizations (BCE, LICM, SROA edge cases).
+//!
+//! Every case is compiled and executed twice — once with all optional passes enabled
+//! and once with them disabled — to verify the `CompileOptions::optimize` gate does not
+//! change observable results. Mandatory passes (ARC elision, regalloc, emission) run in
+//! both modes.
 
-mod common;
+use lunaria_compiler::{CompileOptions, compile_source_with_options};
+use lunaria_vm::{LBC_MAGIC, Module, Vm, VmStatus};
 
-use common::{execute_source, run_source};
-use lunaria_vm::VmStatus;
+fn run_with_options(src: &str, optimize: bool) -> (VmStatus, u64) {
+    let options = CompileOptions {
+        optimize,
+        ..CompileOptions::default()
+    };
+    let out = compile_source_with_options("test", src, options).unwrap_or_else(|e| {
+        panic!("compilation failed (optimize={optimize}): {}", e.to_json().unwrap_or_default());
+    });
+    assert_eq!(&out.bytecode[0..4], &LBC_MAGIC.to_be_bytes());
+    let decoded = Module::decode(&out.bytecode).expect("valid .lbc decode");
+    let mut vm = Vm::new(&decoded);
+    let status = vm.run(0);
+    assert_eq!(vm.arc_live_count(), 0, "ARC leak detected (optimize={optimize}):\n{src}");
+    (status, vm.reg(0).expect("r0 present"))
+}
+
+fn assert_opt_equivalence(src: &str, status: VmStatus, result: u64) {
+    let optimized = run_with_options(src, true);
+    let unoptimized = run_with_options(src, false);
+    assert_eq!(optimized, (status, result), "optimized run differed");
+    assert_eq!(unoptimized, (status, result), "unoptimized run differed");
+    assert_eq!(optimized, unoptimized, "optimization changed observable result");
+}
 
 #[test]
 fn bce_does_not_trap_on_empty_loop_with_bitmask() {
@@ -22,14 +49,15 @@ pub fn main() -> i64
     return sum_n(empty, 0)
 end
 "#;
-    assert_eq!(run_source(src), 0);
+    assert_opt_equivalence(src, VmStatus::Ok, 0);
 }
 
 #[test]
 fn bce_still_traps_on_negative_array_index() {
-    execute_source(
+    assert_opt_equivalence(
         "pub fn main() -> i64\n let a = [10, 20, 30]\n let idx = -1\n return a[idx]\nend\n",
         VmStatus::TrapOob,
+        0,
     );
 }
 
@@ -51,7 +79,7 @@ pub fn main() -> i64
     return sum + a.len()
 end
 "#;
-    assert_eq!(run_source(src), 91);
+    assert_opt_equivalence(src, VmStatus::Ok, 91);
 }
 
 #[test]
@@ -71,5 +99,18 @@ pub fn main() -> i64
     return p.x * 100 + p.y
 end
 "#;
-    assert_eq!(run_source(src), 1127);
+    assert_opt_equivalence(src, VmStatus::Ok, 1127);
+}
+
+#[test]
+fn leaf_inlining_gate_preserves_result() {
+    let src = r#"
+fn sum(a: i64, b: i64) -> i64
+    return a + b
+end
+pub fn main() -> i64
+    return sum(17, 25)
+end
+"#;
+    assert_opt_equivalence(src, VmStatus::Ok, 42);
 }

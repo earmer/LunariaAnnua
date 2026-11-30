@@ -1,5 +1,8 @@
 # Lunaria Annua (`Lunaria`) 编程语言与虚拟机架构白皮书（v1.2 技术栈定案版）
 
+> **Notice:** This document is a historical architecture/design document and is **non-normative** for core execution semantics.
+> The frozen, normative definition of the executable `[CORE]` subset is [`CORE_SEMANTICS.md`](CORE_SEMANTICS.md); where the two differ, `CORE_SEMANTICS.md` wins.
+
 **文档版本：** 1.2.0-FinalStack
 **语言全称：** `Lunaria Annua`（通用简称：**`Lunaria`**）
 **工程标识：** 源码后缀 `.luna` | 字节码后缀 `.lbc` (`Magic: 0x4C554E41 "LUNA"`) | 编译器 `lunac`
