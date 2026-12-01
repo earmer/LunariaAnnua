@@ -457,7 +457,7 @@ impl<'a> Lowerer<'a> {
         let is_float = |t: &Type| matches!(t, Type::F64 | Type::F32);
 
         let res = match (src, dst) {
-            (s, d) if s == d => val,
+            (s, d) if s == d && !matches!(d, Type::U8 | Type::I32 | Type::F32) => val,
             (s, Type::F64) if is_signed_int(s) => emit(self, val, IrType::F64, 0),
             (s, Type::F64) if is_unsigned_int(s) => emit(self, val, IrType::F64, 1),
             (s, Type::F32) if is_signed_int(s) => {
@@ -468,7 +468,7 @@ impl<'a> Lowerer<'a> {
                 let f = emit(self, val, IrType::F64, 1);
                 emit(self, f, IrType::F64, 6)
             }
-            (Type::F64, Type::F32) => emit(self, val, IrType::F64, 6),
+            (s, Type::F32) if is_float(s) => emit(self, val, IrType::F64, 6),
             (Type::F32, Type::F64) => val,
             (s, Type::I64) if is_float(s) => emit(self, val, IrType::I64, 2),
             (s, Type::U64) if is_float(s) => emit(self, val, IrType::U64, 3),

@@ -930,7 +930,6 @@ end
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: NaN as bool evaluates to true in VM instead of false per [num.cast] 9"]
 fn divergence_nan_cast_to_bool() {
     assert_three_way(
         "pub fn main() -> bool\n let z = 0.0\n let nan = z / z\n return nan as bool\nend\n",
@@ -938,7 +937,6 @@ fn divergence_nan_cast_to_bool() {
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: (a + b) as u8 skips 8-bit truncation when operand has static type u8 per [types] 6 & [num.cast] 7"]
 fn divergence_u8_same_type_narrowing_cast_after_arith() {
     assert_three_way(
         "pub fn main() -> u64\n let a: u8 = 200\n let b: u8 = 100\n return ((a + b) as u8) as u64\nend\n",
@@ -946,7 +944,6 @@ fn divergence_u8_same_type_narrowing_cast_after_arith() {
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: (x + y) as i32 skips 32-bit sign-extension when operand has static type i32 per [types] 6 & [num.cast] 6"]
 fn divergence_i32_same_type_narrowing_cast_after_arith() {
     assert_three_way(
         "pub fn main() -> i64\n let x: i32 = 2000000000\n let y: i32 = 2000000000\n return ((x + y) as i32) as i64\nend\n",
@@ -954,7 +951,6 @@ fn divergence_i32_same_type_narrowing_cast_after_arith() {
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: (a + b) as f32 skips binary32 rounding when operand has static type f32 per [types] 7 & [num.cast] 5"]
 fn divergence_f32_same_type_rounding_cast_after_arith() {
     assert_three_way(
         "pub fn main() -> i64\n let a: f32 = 1.0\n let b: f32 = 1.0e-8\n let c: f32 = (a + b) as f32\n if (c as f64) == 1.0 then return 1 end\n return 0\nend\n",
