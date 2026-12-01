@@ -1181,3 +1181,54 @@ end
 "#,
     );
 }
+
+#[test]
+fn match_constant_negative_enum_qualified_patterns() {
+    assert_three_way(
+        r#"
+enum Color
+    Red
+    Green
+    Blue
+end
+const MAGIC: i64 = 77
+const NEG_MAGIC: i64 = -9
+const FAVORITE: Color = Color.Blue
+
+fn classify_int(x: i64) -> i64
+    match x
+        case -2 => return 20
+        case -1 => return 10
+        case MAGIC => return 30
+        case NEG_MAGIC => return 40
+        case 0 => return 5
+        case _ => return 99
+    end
+    return 0
+end
+
+fn classify_color(c: Color) -> i64
+    match c
+        case Color.Red => return 1
+        case .Green => return 2
+        case FAVORITE => return 4
+        case _ => return 0
+    end
+    return 0
+end
+
+pub fn main() -> i64
+    var acc: i64 = 0
+    acc += classify_int(-2)
+    acc += classify_int(-1)
+    acc += classify_int(77)
+    acc += classify_int(-9)
+    acc += classify_int(123)
+    acc += classify_color(Color.Red) * 1000
+    acc += classify_color(.Green) * 1000
+    acc += classify_color(Color.Blue) * 1000
+    return acc
+end
+"#,
+    );
+}

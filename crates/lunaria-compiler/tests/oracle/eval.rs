@@ -600,17 +600,44 @@ impl<'a> Interpreter<'a> {
         scrut_ty: Option<&Type>,
         pattern: AstId,
     ) -> Result<bool, EvalError> {
+        let eq_pattern_val = |lhs: &Val, rhs: &Val| match (lhs, rhs) {
+            (Val::I64(a), Val::I64(b)) => a == b,
+            (Val::U64(a), Val::U64(b)) => a == b,
+            (Val::Bool(a), Val::Bool(b)) => a == b,
+            (Val::Enum(a), Val::Enum(b)) => a == b,
+            (Val::I64(a), Val::U64(b)) => (*a as u64) == *b,
+            (Val::U64(a), Val::I64(b)) => *a == (*b as u64),
+            _ => false,
+        };
         match self.arena.get(pattern) {
-            AstNode::Ident(sym) if self.sym(*sym) == "_" => Ok(true),
+            AstNode::Ident(sym) => {
+                let name = self.sym(*sym);
+                if name == "_" {
+                    return Ok(true);
+                }
+                if let Some(cval) = self.globals.get(name) {
+                    return Ok(eq_pattern_val(scrut, cval));
+                }
+                Err(EvalError::Unsupported(format!("match pattern `{name}` outside [CORE]")))
+            }
             AstNode::IntLit(n) => Ok(matches!(scrut, Val::I64(s) if *s == *n)
                 || matches!(scrut, Val::U64(s) if *s == (*n as u64))),
             AstNode::Unary {
                 op: UnaryOp::Neg,
                 operand,
-            } => match self.arena.get(*operand) {
-                AstNode::IntLit(n) => Ok(matches!(scrut, Val::I64(s) if *s == n.wrapping_neg())),
-                _ => Err(EvalError::Unsupported("unsupported match pattern".into())),
-            },
+            } => {
+                let neg_val = match self.arena.get(*operand) {
+                    AstNode::IntLit(n) => n.wrapping_neg(),
+                    AstNode::Ident(sym) => match self.globals.get(self.sym(*sym)) {
+                        Some(Val::I64(n)) => n.wrapping_neg(),
+                        _ => {
+                            return Err(EvalError::Unsupported("unsupported match pattern".into()));
+                        }
+                    },
+                    _ => return Err(EvalError::Unsupported("unsupported match pattern".into())),
+                };
+                Ok(matches!(scrut, Val::I64(s) if *s == neg_val))
+            }
             AstNode::EnumShorthand {
                 name,
             } => {
@@ -623,6 +650,41 @@ impl<'a> Interpreter<'a> {
                     .enum_variant_tag(*enum_id, vname)
                     .ok_or_else(|| EvalError::Unsupported(format!("unknown variant .{vname}")))?;
                 Ok(matches!(scrut, Val::Enum(s) if *s == tag as i64))
+            }
+            AstNode::FieldAccess {
+                object,
+                field,
+            } => {
+                match self.checked.field_access_kind(self.module_id, pattern) {
+                    Some(FieldAccessKind::EnumVariant {
+                        tag,
+                    }) => return Ok(matches!(scrut, Val::Enum(s) if *s == (*tag as i64))),
+                    Some(FieldAccessKind::ModuleConst {
+                        name,
+                        ..
+                    }) => {
+                        if let Some(cval) = self.globals.get(name) {
+                            return Ok(eq_pattern_val(scrut, cval));
+                        }
+                    }
+                    _ => {}
+                }
+                if let AstNode::Ident(enum_sym) = *self.arena.get(*object)
+                    && let Some(Type::Enum(enum_id)) = scrut_ty
+                {
+                    let ename = self.sym(enum_sym);
+                    let vname = self.sym(*field);
+                    if let Some(einfo) = self.checked.get_enum(*enum_id)
+                        && einfo.name == ename
+                    {
+                        let tag =
+                            self.checked.enum_variant_tag(*enum_id, vname).ok_or_else(|| {
+                                EvalError::Unsupported(format!("unknown variant {ename}.{vname}"))
+                            })?;
+                        return Ok(matches!(scrut, Val::Enum(s) if *s == tag as i64));
+                    }
+                }
+                Err(EvalError::Unsupported("match pattern field access outside [CORE]".into()))
             }
             other => {
                 Err(EvalError::Unsupported(format!("match pattern outside [CORE]: {other:?}")))

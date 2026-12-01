@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lunaria_syntax::{AstId, AstNode, AstRange, Symbol};
+use lunaria_syntax::{AstId, AstNode, AstRange, Symbol, UnaryOp};
 
 use super::opt_val::OptVal;
 use super::{LoweredVal, Lowerer};
+use crate::checker::FieldAccessKind;
 use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
-use crate::types::Type;
+use crate::types::{ModuleId, Type};
 
 impl<'a> Lowerer<'a> {
     pub(super) fn lower_stmt(&mut self, stmt_id: AstId) -> Result<bool, String> {
@@ -340,22 +341,99 @@ impl<'a> Lowerer<'a> {
         pattern: AstId,
         scr_ty: &Type,
     ) -> Result<Option<i64>, String> {
-        match *self.module.arena.get(pattern) {
+        self.resolve_const_pattern_in_mod(self.mod_id, pattern, scr_ty, 0)
+    }
+
+    fn resolve_const_pattern_in_mod(
+        &self,
+        mod_id: ModuleId,
+        pattern: AstId,
+        scr_ty: &Type,
+        depth: usize,
+    ) -> Result<Option<i64>, String> {
+        if depth > 16 {
+            return Err("unsupported match pattern recursion".into());
+        }
+        let m = self.graph.get(mod_id);
+        match *m.arena.get(pattern) {
             AstNode::IntLit(v) => Ok(Some(v)),
+            AstNode::BoolLit(b) => Ok(Some(i64::from(b))),
+            AstNode::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => {
+                let inner =
+                    self.resolve_const_pattern_in_mod(mod_id, operand, scr_ty, depth + 1)?;
+                Ok(inner.map(i64::wrapping_neg))
+            }
             AstNode::EnumShorthand {
                 name,
             } => {
                 let Type::Enum(eid) = *scr_ty else {
                     return Err("unsupported match pattern".into());
                 };
-                let vname = self.module.interner.resolve(name);
+                let vname = m.interner.resolve(name);
                 Ok(self
                     .checked
                     .get_enum(eid)
                     .and_then(|e| e.variants.iter().find(|v| v.name == vname))
                     .map(|v| i64::from(v.tag)))
             }
-            AstNode::Ident(sym) if self.module.interner.resolve(sym) == "_" => Ok(None),
+            AstNode::FieldAccess {
+                object,
+                field,
+            } => {
+                match self.checked.field_access_kind(mod_id, pattern) {
+                    Some(FieldAccessKind::EnumVariant {
+                        tag,
+                    }) => return Ok(Some(i64::from(*tag))),
+                    Some(FieldAccessKind::ModuleConst {
+                        module: target_mod,
+                        name,
+                    }) => {
+                        let Some(cinfo) =
+                            self.checked.module_consts.get(&(*target_mod, name.clone()))
+                        else {
+                            return Err(format!("unknown constant `{name}` in match pattern"));
+                        };
+                        return self.resolve_const_pattern_in_mod(
+                            *target_mod,
+                            cinfo.init,
+                            &cinfo.ty,
+                            depth + 1,
+                        );
+                    }
+                    _ => {}
+                }
+                if let AstNode::Ident(obj_sym) = *m.arena.get(object)
+                    && let Type::Enum(eid) = *scr_ty
+                {
+                    let ename = m.interner.resolve(obj_sym);
+                    let vname = m.interner.resolve(field);
+                    if let Some(einfo) = self.checked.get_enum(eid)
+                        && einfo.name == ename
+                        && let Some(v) = einfo.variants.iter().find(|v| v.name == vname)
+                    {
+                        return Ok(Some(i64::from(v.tag)));
+                    }
+                }
+                Err("unsupported match pattern".into())
+            }
+            AstNode::Ident(sym) => {
+                let name = m.interner.resolve(sym);
+                if depth == 0 && name == "_" {
+                    return Ok(None);
+                }
+                if let Some(cinfo) = self.checked.module_consts.get(&(mod_id, name.to_string())) {
+                    return self.resolve_const_pattern_in_mod(
+                        mod_id,
+                        cinfo.init,
+                        &cinfo.ty,
+                        depth + 1,
+                    );
+                }
+                Err(format!("unsupported match pattern `{name}`"))
+            }
             ref p => Err(format!("unsupported match pattern {p:?}")),
         }
     }
