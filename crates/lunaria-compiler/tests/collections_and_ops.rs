@@ -207,8 +207,11 @@ end
 "#;
     assert_eq!(run_source(cast_src), 43);
 
-    let _ = run_source(
-        "pub fn main() -> i64\n let z = 0.0\n let nan = z / z\n return nan as i64\nend\n",
+    assert_eq!(
+        run_source(
+            "pub fn main() -> i64\n let z = 0.0\n let nan = z / z\n return nan as i64\nend\n",
+        ),
+        0
     );
 }
 

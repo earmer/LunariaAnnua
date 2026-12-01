@@ -148,8 +148,8 @@ fn stdlib_host_math_io_and_hot_reload_execution() {
     assert_eq!(String::from_utf8(buf.lock().unwrap().clone()).unwrap(), "42\n");
 
     let mut rt = HotReloadRuntime::with_stdlib(RealCompiler);
-    rt.register_host_fn("custom.ping", |call| call.ret_i64(7));
-    let src = "@host\nfn custom_ping() -> i64\n    return 0\nend\npub fn main() -> i64\n    return 9\nend\n";
+    rt.register_host_fn("custom_ping", |call| call.ret_i64(7));
+    let src = "@host\nfn custom_ping() -> i64\n    return 0\nend\npub fn main() -> i64\n    return custom_ping() + 2\nend\n";
     rt.compile_module("m", src, Capabilities::default()).expect("compile");
     let res = rt.execute("m", 0).expect("execute");
     assert_eq!((res.status, res.r0), (VmStatus::Ok, Some(9)));

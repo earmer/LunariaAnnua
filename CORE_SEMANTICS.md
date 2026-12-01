@@ -21,7 +21,7 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
 ## [types]
 
 1. The type set of `[CORE]` is: `unit`, `bool`, `i64`, `u64`, `u32`, `f64`, `u8`, `i32`,
-   `f32`, `str`, value `struct`, `ref struct`, `arena struct`, unit `enum`, `?T`, `[]T`,
+   `f32`, `str`, value `struct`, `ref struct`, `@arena struct`, unit `enum`, `?T`, `[]T`,
    `[..]T`, and `[K]V`.
 2. `unit` (spelled `unit` or `void`) has no runtime value; it is used only as a return type.
 3. `bool` has exactly `true` and `false`.
@@ -39,14 +39,14 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
 10. `?T` is an optional: tag `0` is `nil`, tag `1` means a payload of `T` is present.
 11. Omitted initializers and uninitialized variables take these exact defaults:
     1. `bool`, `i64`, `u64`, `u32`, `i32`, `u8`, `f64`, `f32`, `enum`, `?T`, and any
-       reference type other than the three below: every slot is zero; for `bool` that is
+       reference type other than the six below: every slot is zero; for `bool` that is
        `false`, for `f64`/`f32` that is `+0.0`, for `?T` that is `nil`.
     2. `str`: the empty string.
     3. `[]T`: the empty view `{data = nil, len = 0}`.
     4. `[..]T`: a fresh empty array.
     5. `[K]V`: a fresh empty map.
     6. value `struct`: the defaults of its fields, in declaration order.
-    7. `ref struct` and `arena struct`: a nil handle.
+    7. `ref struct` and `@arena struct`: a nil handle.
 
 ## [prec]
 
@@ -228,7 +228,9 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
 4. `m.get(k)` returns `?V`: tag `1` with the value on a hit, `nil` on a miss. `m.len`
    returns the number of entries as `i64`.
 
-> Note: [KNOWN-DIVERGENCE] Maps with primitive unsigned keys use an open-addressed hash
-> table in the native fast path, while general keys use a linear scan. The logical lookup
-> results above are identical, but physical entry order is implementation-defined; an
-> oracle must not depend on map iteration order.
+> Note: [KNOWN-DIVERGENCE] Maps with signed and unsigned integer keys (`key_ty.is_int()`)
+> use an open-addressed hash table in the native fast path, while general keys use a linear
+> scan. Hits return identical results, while `m[k]` on a miss currently returns zero on the
+> integer-key hash path (`key_ty.is_int()`) and traps with `TrapOob` on the general-key
+> linear path; physical entry order is also implementation-defined, so an oracle must not
+> depend on map iteration order.
