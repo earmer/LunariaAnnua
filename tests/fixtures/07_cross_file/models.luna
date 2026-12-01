@@ -1,0 +1,30 @@
+-- 07_cross_file/models.luna
+-- Domain models importing `math_utils` for geometric calculations.
+
+import math_utils
+
+pub struct Point2D
+    pub x: f32
+    pub y: f32
+end
+
+pub ref struct Particle
+    id: u64
+    pos: Point2D
+    energy: f32
+end
+
+pub fn make_particle(id: u64, x: f32, y: f32) -> Particle
+    return Particle{
+        id = id,
+        pos = Point2D{ x = x, y = y },
+        energy = 1.0,
+    }
+end
+
+pub fn move_toward(p: Particle, target: Point2D, t: f32) -> Point2D
+    return Point2D{
+        x = math_utils.lerp_f32(p.pos.x, target.x, t),
+        y = math_utils.lerp_f32(p.pos.y, target.y, t),
+    }
+end

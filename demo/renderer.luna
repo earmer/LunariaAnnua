@@ -1,0 +1,140 @@
+-- demo/renderer.luna
+-- CommonMark 0.31.2 HTML5 renderer.
+
+import str_util
+import ast
+import inline_parser
+
+pub fn render_inlines(nodes: [..]ast.Inline) -> str
+    var out = ""
+    for node in nodes do
+        match node.kind
+            case .Text =>
+                out = out + str_util.escape_html(node.text)
+            case .SoftBreak =>
+                out = out + "\n"
+            case .HardBreak =>
+                out = out + "<br />\n"
+            case .CodeSpan =>
+                let esc = str_util.escape_html(node.text)
+                out = out + f"<code>{esc}</code>"
+            case .RawHtml =>
+                out = out + node.text
+            case .Emph =>
+                let inner = render_inlines(node.children)
+                out = out + f"<em>{inner}</em>"
+            case .Strong =>
+                let inner = render_inlines(node.children)
+                out = out + f"<strong>{inner}</strong>"
+            case .Link =>
+                let href = str_util.escape_html(node.url)
+                let inner = render_inlines(node.children)
+                if node.title != "" then
+                    let t = str_util.escape_html(node.title)
+                    out = out + f"<a href=\"{href}\" title=\"{t}\">{inner}</a>"
+                else
+                    out = out + f"<a href=\"{href}\">{inner}</a>"
+                end
+            case .Image =>
+                let src = str_util.escape_html(node.url)
+                let alt = str_util.escape_html(node.text)
+                if node.title != "" then
+                    let t = str_util.escape_html(node.title)
+                    out = out + f"<img src=\"{src}\" alt=\"{alt}\" title=\"{t}\" />"
+                else
+                    out = out + f"<img src=\"{src}\" alt=\"{alt}\" />"
+                end
+        end
+    end
+    return out
+end
+
+fn render_block(b: ast.Block, link_defs: [str]ast.LinkDef, tight_para: bool) -> str
+    match b.kind
+        case .ThematicBreak =>
+            return "<hr />\n"
+        case .Heading =>
+            let inlines = inline_parser.parse_inlines(b.literal, link_defs)
+            let inner = render_inlines(inlines)
+            return f"<h{b.level}>{inner}</h{b.level}>\n"
+        case .CodeBlock =>
+            let code = str_util.escape_html(b.literal)
+            if b.info != "" then
+                let lang = str_util.escape_html(b.info)
+                return f"<pre><code class=\"language-{lang}\">{code}</code></pre>\n"
+            else
+                return f"<pre><code>{code}</code></pre>\n"
+            end
+        case .HtmlBlock =>
+            return b.literal
+        case .Paragraph =>
+            let inlines = inline_parser.parse_inlines(b.literal, link_defs)
+            let inner = render_inlines(inlines)
+            if tight_para then
+                return inner
+            end
+            return f"<p>{inner}</p>\n"
+        case .BlockQuote =>
+            let inner = render_blocks(b.children, link_defs, false)
+            return f"<blockquote>\n{inner}</blockquote>\n"
+        case .List =>
+            var out = "<ul>\n"
+            if b.ordered then
+                if b.start != 1 then
+                    out = f"<ol start=\"{b.start}\">\n"
+                else
+                    out = "<ol>\n"
+                end
+            end
+            for item in b.children do
+                out = out + render_list_item(item, link_defs, b.tight)
+            end
+            if b.ordered then
+                out = out + "</ol>\n"
+            else
+                out = out + "</ul>\n"
+            end
+            return out
+        case .Document =>
+            return render_blocks(b.children, link_defs, false)
+        case .ListItem =>
+            return render_list_item(b, link_defs, tight_para)
+    end
+    return ""
+end
+
+fn render_list_item(item: ast.Block, link_defs: [str]ast.LinkDef, tight: bool) -> str
+    let cn = item.children.len()
+    if cn == 0 then
+        return "<li></li>\n"
+    end
+    var out = "<li>"
+    if not (tight and item.children[0].kind == ast.BlockKind.Paragraph) then
+        out = out + "\n"
+    end
+    var k: i64 = 0
+    while k < cn do
+        let child = item.children[k]
+        let is_tight_p = tight and child.kind == ast.BlockKind.Paragraph
+        let rendered = render_block(child, link_defs, is_tight_p)
+        out = out + rendered
+        if is_tight_p and k + 1 < cn then
+            out = out + "\n"
+        end
+        k = k + 1
+    end
+    out = out + "</li>\n"
+    return out
+end
+
+pub fn render_blocks(blocks: [..]ast.Block, link_defs: [str]ast.LinkDef, tight: bool) -> str
+    var out = ""
+    for b in blocks do
+        out = out + render_block(b, link_defs, tight)
+    end
+    return out
+end
+
+pub fn render_document(doc: ast.Block, link_defs: [str]ast.LinkDef) -> str
+    return render_blocks(doc.children, link_defs, false)
+end

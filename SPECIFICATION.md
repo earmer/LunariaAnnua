@@ -1,5 +1,8 @@
 # Lunaria Annua (`Lunaria`) 编程语言与虚拟机架构白皮书（v1.2 技术栈定案版）
 
+> **Notice:** This document is a historical architecture/design document and is **non-normative** for core execution semantics.
+> The frozen, normative definition of the executable `[CORE]` subset is [`CORE_SEMANTICS.md`](CORE_SEMANTICS.md); where the two differ, `CORE_SEMANTICS.md` wins.
+
 **文档版本：** 1.2.0-FinalStack
 **语言全称：** `Lunaria Annua`（通用简称：**`Lunaria`**）
 **工程标识：** 源码后缀 `.luna` | 字节码后缀 `.lbc` (`Magic: 0x4C554E41 "LUNA"`) | 编译器 `lunac`
@@ -205,10 +208,65 @@ pub struct HandleKey(pub NonZeroU64);
 
 ## 第四章：语法规范、Odin 级单趟解析器与 Luau 级槽位分配
 
-### 4.1 语法核心特性（保持 v1.0 黄金设计）
-*   **块与字面量正交：** 函数与控制流以 `do / then ... end` 闭合；`{}` 唯一用于构造 `struct` 与 `[K]V` 字典。
-*   **无尖括号容器：** `[]T`（16B 安全切片视图）、`[..]T`（ARC 动态数组）、`[K]V`（ARC 字典）、`?T`（编译期非空可选类型）、`!T`（错误联合 `try / catch`）。
-*   **声明式树构建（A+B 融合）：** 组件专有参数放 `Comp(a = 1)`，通用布局/渲染/事件修饰符走链式 `inline` 方法 `.size(w, h).pad(16).shader(s, u)`，子节点直接跟在无闭包的尾随 `do ... end` 上下文块中（编译为 `CTX_PUSH` / `CTX_POP`）。
+### 4.1 语法设计四铁律（Syntax Design Rules）与标准示例
+
+Lunaria 的 `.luna` 源码语法严格遵循四条正交铁律，消除括号地狱并保证单趟无歧义解析：
+
+1. **铁律 1（`end` 闭合一切块与声明，严禁 `{}`）：**
+   * 所有类型定义（`struct`、`ref struct`、`enum`、`interface`）、函数（`fn name(...) -> Ret ... end`）、方法（`fn (recv: Type) name(...) -> Ret ... end`）、控制流（`if ... then ... else ... end`、`while ... do ... end`、`for x in xs do ... end`）、模式匹配（`match expr` 配合 `case .Variant => ...` / `case .Variant(x) => ...` 并以 `end` 闭合）以及错误处理块（`expr catch |err| do ... end`）一律严格使用 `end` 闭合，绝不使用 `{}`。
+   * 单行注释统一使用 `--`。
+   * 分支链一律使用 `elseif`：同一行的 `else if` 直接报 E1068（`use `elseif` instead of `else if` (or place `if` on a new line for a nested `if`)`）；若 `else` 之后换行再接 `if`，则解析为 `else` 分支内的嵌套 `if` 语句，内外层各自需要独立的 `end`。
+2. **铁律 2（`{}` 仅用于纯数据构造）：**
+   * 仅用于结构体字面量（如 `HaloUniforms{ time = panel.elapsed, center = Vec2{ x = 100.0, y = 200.0 } }`）与 `[K]V` 哈希表字面量。
+3. **铁律 3（`[]` 仅用于连续数组/切片构造与容器类型声明）：**
+   * 无尖括号容器类型：`[]T`（16B 安全切片视图）、`[..]T`（ARC 动态数组）、`[K]V`（ARC 字典）；配合 `?T`（编译期非空可选类型）与 `!T`（错误联合 `try / catch`）。
+   * 数组/切片字面量构造：`let quick_tags: []str = ["cyber", "neon", "rain"]`。
+4. **铁律 4（`()` 仅用于函数/组件调用与参数传递，尾随子树严格使用 `do ... end`）：**
+   * 声明式树构建（A+B 融合）：组件专有参数放 `Comp(a = 1)`，支持前导点枚举简写（`.CloudPopup`、`.Cover`、`.Idle`），通用布局/渲染/事件修饰符走链式 `inline` 方法（如 `.size(w, h).pad(16).shader(panel.halo_shader, uniforms)`），子节点直接跟在无闭包的尾随 `do ... end` 上下文块中（编译为 `CTX_PUSH` / `CTX_POP`）。
+
+标准 `.luna` 语法示例：
+
+```luna
+-- 规则 1：类型定义以 end 闭合，注释使用 --
+struct HaloUniforms
+    time: f32
+    center: Vec2
+end
+
+enum LoadState
+    Idle
+    Loading(f32)
+    Ready(RID)
+end
+
+-- 规则 1/2/3/4 综合示例：方法定义、纯数据构造、数组字面量、match/catch 与声明式 do ... end 子树
+fn (panel: SandboxPanel) view(dt: f32) -> !ui.SlotNode
+    let quick_tags: []str = ["cyber", "neon", "rain"]
+    let uniforms = HaloUniforms{
+        time = panel.elapsed + dt,
+        center = Vec2{ x = 100.0, y = 200.0 },
+    }
+
+    let badge = panel.load_badge() catch |err| do
+        return ui.Text(err.message)
+    end
+
+    return ui.Portal(mode = .CloudPopup).shader(panel.halo_shader, uniforms) do
+        match panel.state
+            case .Idle => ui.Text("Idle")
+            case .Loading(p) => ui.Spinner(progress = p)
+            case .Ready(tex) => ui.Image(tex, fit = .Cover)
+        end
+
+        ui.Row(gap = 8.0) do
+            for tag in quick_tags do
+                ui.Chip(tag)
+            end
+            badge
+        end
+    end
+end
+```
 
 ### 4.2 毫秒级单趟前端实现：移植 Odin 解析器与文件级 AST Arena
 
@@ -265,12 +323,27 @@ pub struct RegAllocator {
 *   **`E` 格式：** `[ E: i24 有符号跳转偏移 (8..31) ][ Op: u8 (0..7) ]`
     *   *工程优化：* 所有无条件跳转 `JMP` 统一使用 24 位有符号偏移（支持 $\pm 838$ 万条指令跨度），彻底省去 Luau 中 16 位跳转溢出时需要将指令提升为 `JUMPX` 并整体搬移字节码的复杂回填逻辑！
 
-### 5.2 沙箱 Fuel 熔断机制的极简热路径
+### 5.2 资源配额、`.lbc` 完整性校验与信任模型
 
-综合 `Luau` 的中断检查位点与 `Wasm3` 的寄存器传参，Lunaria 的防死循环 `Fuel` 采用**“按循环迭代计数，而非按指令条数计数”**的极简策略：
-*   **唯一扣减点（`JMP_BACK`）：** 只有向后跳转指令（每个 `while / for` 循环体每迭代一轮恰好经过一次）执行 `fuel -= 1; if (fuel <= 0) return STATUS_TRAP_FUEL;`。
-*   **递归检查点（`CALL`）：** 函数调用指令仅做一次无扣减判断 `if (fuel <= 0) return STATUS_TRAP_FUEL;`（或扣减 1 点以防止无循环的无限递归）。
-*   **收益：** 顺序执行的基本块（Basic Block）内部**0 燃料扣减指令**，热路径开销降为单一一条 `subs w21, w21, #1; b.le trap`！
+综合 `Luau` 的中断检查位点与 `Wasm3` 的寄存器传参，Lunaria 采用确定性资源配额与 `.lbc` 完整性校验：
+*   **实测加权 `u64` 燃料熔断（`initial_fuel` / `max_fuel`）：** `fuel` 全链路采用 `u64`；`lunac run` 默认 `u64::MAX`（除非显式传入 `--fuel <n>`），宿主嵌入默认 `VmConfig::default().initial_fuel = 1_000_000`。顺序基本块内 **0 燃料扣减指令**：循环回边（`OP_JMP_BACK`、`OP_LOOP_IF_*`）按解码出的循环体指令数一次性扣减（每条简单 ALU 折合 1 fuel），调用与重操作按 Release 实测 `ns/op` 归一化权重扣减（耗尽返回 `STATUS_TRAP_FUEL`）：
+
+| 操作类别 | Release 实测中位数 (ns/op) | 归一化 Fuel 权重 |
+| :--- | ---: | ---: |
+| 简单 ALU / 寄存器 / 分支 | 1.23 ns | `1`（在循环回边按循环体指令数聚合扣减） |
+| `OP_CALL` (+ `OP_RET`) | 4.30 ns | `4` |
+| `OP_MAP_GET` | 4.93 ns | `4` |
+| `OP_CALL_HOST` | 7.13 ns | `6` |
+| `OP_ARC_ALLOC` | 20.82 ns | `17` |
+| `OP_MAP_NEW` | 21.09 ns | `17` |
+| `OP_MAP_INSERT` | 24.12 ns | `20` |
+| `OP_STR_SLICE` | 26.25 ns | `21` |
+| `OP_STR_CONCAT` | 66.01 ns | `54` |
+| `OP_FMT_FINISH` | 80.48 ns | `65` |
+*   **内存上限（`VmConfig`）：** `VmConfig` 强制实施 `max_heap_bytes`（ARC 堆上限，默认 64 MiB）、`arena_max_bytes`（FrameArena 上限，默认 64 MiB）、`regs_cap` 与 `MAX_CALL_DEPTH`；超限时返回 `STATUS_TRAP_OOM` 或 `STATUS_TRAP_OOB`。
+*   **`.lbc` v2 二进制格式、可选 `DebugInfo` 与 CRC32 校验：** `.lbc`（`LBC_VERSION = 2`）头部包含 `LBC_MAGIC`（`"LUNA"`）、版本号与标志位（`LBC_FLAG_HAS_HOST_IMPORTS` 指示 `host_imports` 符号表，`LBC_FLAG_HAS_DEBUG_INFO` 指示可选的 `DebugInfo` 段）。`DebugInfo` 仅存储相对文件路径、模块限定函数名以及 ULEB128 + zigzag RLE/delta 压缩的 PC-to-line 行号表；使用 `lunac build --strip` 时该段完全省略（0 额外字节）。文件末尾统一附加 4 字节 **IEEE 802.3 CRC32** 校验和，由 `Module::decode` 在加载前强制校验。
+*   **零热路径开销的运行期调用栈回溯与 CLI 诊断：** 仅在冷路径 Trap 退出时同步调用帧与故障 PC（热路径 0 额外指令），通过 `Vm::stack_trace()` 返回 `StackTrace`（`Vec<StackFrame>`），`HotReloadRuntime` 在 `status != VmStatus::Ok` 时填充 `ExecutionResult.stack_trace`。`lunac build`/`lunac run` 默认输出带源码片段与 `^~~~` 标记的人类可读诊断与栈追踪（含 `DebugInfo` 时显示 `at mod.fn (file:line)`，strip 后显示 `at fn#N (+0xXXXX)`），并保留 `--json` 输出紧凑 JSON（含结构化 `frames`）。
+*   **当前信任模型边界：** 当前版本**未实现**运行时 `Capability::Sandbox` 隔离层，也**未实现**独立的字节码验证器（Bytecode Verifier）；`.lbc` 字节码默认假定由受信任的 `lunaria-compiler` 管线生成。编译期静态守卫支持 `@no_alloc`、`@readonly_append`、`@transactional` 与 FrameArena POD 隔离律。
 
 ---
 
@@ -280,7 +353,14 @@ pub struct RegAllocator {
 
 要让 Lunaria 的值类型数组 `[..]MyStruct` 或切片 `[]MyStruct` 能在 Rust 宿主中直接通过 `bytemuck::cast_slice` 零拷贝强转为宿主切片或 GPU 缓冲区，必须满足 `bytemuck::NoUninit + AnyBitPattern` 的三条硬约束：
 1.  **消除隐式未初始化 Padding：**
-    若脚本定义 `struct Item { flag: u8, val: f32 }`，C ABI 会在 `flag` 与 `val` 之间留下 3 字节未初始化空洞（违反 `NoUninit`，在 Rust 中强转为 `&[u8]` 属于 UB）。
+    若脚本定义：
+    ```luna
+    struct Item
+        flag: u8
+        val: f32
+    end
+    ```
+    C ABI 会在 `flag` 与 `val` 之间留下 3 字节未初始化空洞（违反 `NoUninit`，在 Rust 中强转为 `&[u8]` 属于 UB）。
     *   **编译器修正：** `lunac` 在计算 `Struct Layout Schema` 时，自动识别所有对齐空洞，并在生成的 C/Rust 绑定头文件及字节码初始化指令中，**强制将所有空洞填补为显式归零的 `_padN: [u8; K]` 字段**（同时在 VM 栈/堆分配结构体时默认按 64 位整字清零）。
 2.  **编译期布局双重断言：**
     编译器导出给 Rust 宿主的绑定代码自动附带静态断言：`const _: () = assert!(core::mem::size_of::<Item>() == SCHEMA_ITEM_SIZE && core::mem::align_of::<Item>() == SCHEMA_ITEM_ALIGN);`。
@@ -327,56 +407,60 @@ pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: us
 
 ---
 
-## 第七章：电池级标准库架构（The Batteries-Included `stdlib`）
+## 第七章：模块系统、宿主绑定与标准库架构
 
-保持语言内核 100% 通用，通过五大官方标准库直接支撑高性能视觉沙盘应用：
+### 7.1 已实现的模块系统、字符串与单 `.lbc` 链接
 
-1.  **`std.math` & `std.bytes`：**
-    *   内建 `Vec2/3/4`, `Rect`, `Mat4` 以及 5 纳秒步进的 **`Spring2D` 二阶弹簧阻尼求解器**（100% `@no_alloc`）。
-    *   基于 `bytemuck` 校验的 `bytes.cast_struct(T, slice)` 零拷贝二进制解析。
-2.  **`std.ui`（声明式树、多维细节层次与 Z 轴浮层）：**
-    *   基于 `CTX_PUSH / CTX_POP` 与 `Frame Arena` 的零闭包声明式组件树（`Row`, `Column`, `BentoGrid` 磁吸留白网格、`GravityCluster` 无界引力聚落）。
-    *   `ui.match_lod` 语义缩放路由（微缩光晕锚点 $\leftrightarrow$ 火种胶囊 $\leftrightarrow$ 引力聚落 $\leftrightarrow$ 三栏便当盒工作台）。
-    *   `ui.Portal` Z 轴叠加层（原位景深虚化云朵 `.CloudPopup` 与视口边缘吸附抽屉 `.EdgeDrawer` 一键甩动流转）。
-3.  **`std.gfx`（Skia 指令流、异步 `RID` 与动态 SkSL）：**
-    *   `RenderCommandBuffer` 帧级批量录制（将每帧 5000 次绘图调用合并为 1 次宿主 `flush`）。
-    *   基于 `SlotMap` `RID` 的非阻塞资源加载（脚本同步拿 `RID`，宿主后台线程池从 `std.vfs` 虚拟文件系统解码 GPU 纹理，首帧自动绘占位光晕，解码完自动触发重绘）。
-    *   去外壳化音视频纹理映射与 SkSL 动态着色器（`xxHash64` 源码去重缓存 + `UniformPacking` 零拷贝直通）。
-4.  **`std.data`（混合数据库、掷骰子算子与 MVCC 分枝时间线）：**
-    *   利用 `Struct Layout Schema` 将 SQLite / 图拓扑（网-树-线投影）/ 向量检索结果零拷贝填入 `[..]T`。
-    *   `db.roll_cold_cluster(seed, decay_days)` 半衰期冷门素材确定性随机碰撞算子（支持局部重烘焙）。
-    *   `data.Delta<T>` 与 `data.Timeline` 分枝历史状态增量管理（驱动 `Map -> Map'` 演进与延时摄影历史回放）。
-5.  **`std.runtime`（四大生命周期权限守卫与端侧 0.5ms AI 热编译闭环）：**
-    *   编译期调用图静态权限检查：`@no_alloc`（锁死 `on_drag` 零延迟）、`@readonly_append`（锁死 `on_idle` 隐性 AI 只读不乱改排版）、`@transactional`（`on_commit` 状态增量）、`@sandbox`（`on_call` 独立配额）。
-    *   `runtime.compile_module(code_str, caps)`：端侧 0.5ms 动态编译 AI 生成的组件源码，失败时输出紧凑 JSON 诊断供 Agent 自愈重试。
+*   **多文件相对 `import` 与可见性：** `lunaria-compiler` 的模块解析器（`compile_file`）支持从导入文件所在目录解析相对 `.luna` 模块（如 `import helper`、`import sub.mod`），强制执行跨模块 `pub` 可见性（`pub fn`、`pub struct`、`pub const`），支持 `expr as T` 显式标量类型转换，以及缺失文件与循环导入诊断。
+*   **内建 `std.*` 命名空间：** 支持 `import std.math`、`import std.io` 与 `import std.fs`（原假 `std.ui`/`std.fs` 占位桩已移除），编译期直接绑定至宿主符号。
+*   **单 `.lbc` 链接：** `lunac build` 与 `lunac run` 将所有可达的用户模块通过单一 SSA IR 管线统一降级并链接为单个 `.lbc` `Module`（函数名按模块命名空间修饰以防冲突）。
+*   **字符串（`str`）ARC 与编译期 `f"..."` 格式化：**
+    *   2 槽位 `LunaStr`（$\le 14$ 字节内联 SSO；$>14$ 字节堆字符串通过 SSO 安全的 `StrRetain`/`StrRelease` 指令进行 ARC 回收）。
+    *   核心字符串操作：`s.len()` / `s.len`（字节长度 `i64`）、`a + b` 拼接、`s.slice(start, end)` UTF-8 边界安全切片。
+    *   编译期 `f"..."` 格式化字符串（普通 `"..."` 保持纯字面量）：支持 `{{`/`}}` 转义、任意内联 `{expr}` 及编译期类型校验的 `{expr:spec}`（宽度、填充/对齐 `<`/`>`/`^`、补零 `0`、浮点精度 `.N`、整数进制 `x`/`X`/`b`/`o`、替代形式 `#`），降级为单缓冲构建指令序列（`FmtNew`/`FmtPush`/`FmtFinish`），零运行期格式串解析开销。
+
+### 7.2 已实现的 `.luna` 标准库与 `@host fn` 宿主嵌入 API
+
+*   **`std.math`（无类型后缀；`abs`/`min`/`max`/`clamp` 编译期静态分发 `i64`/`f64`）：**
+    *   `pub struct Vec2 { x: f32, y: f32 }`
+    *   `abs(x: i64 | f64)`、`min(a, b)`、`max(a, b)`、`clamp(x, lo, hi)`
+    *   `sqrt(x: f64) -> f64`、`sin`、`cos`、`tan`、`floor`、`ceil`、`pow(x: f64, y: f64) -> f64`
+*   **`std.io`（编译期静态类型分发至内部 `std.io.__print_*` / `std.io.__println_*` 宿主符号）：**
+    *   `pub fn print(v: <任意标量> | str)`
+    *   `pub fn println()` / `pub fn println(v: <任意标量> | str)`
+*   **`std.fs`（基于宿主注入的 `VfsBackend` —— `MemoryVfs` / `LocalFsVfs`，通过 `lunaria_stdlib::register_fs` 注册）：**
+    *   `pub fn read_text(path: str) -> str`
+    *   `pub fn write_text(path: str, data: str) -> bool`
+    *   `pub fn exists(path: str) -> bool`
+*   **自定义宿主函数（`@host fn`）：**
+    *   在 `.luna` 中声明 `@host fn name(params...) -> Ret`，编译器在声明处校验参数与返回值类型（支持标量、`bool`、`void` 与 2 槽位 `str`），直接降级为 `OP_CALL_HOST` 并写入 `.lbc` 的 `host_imports` 表。
+*   **Rust 宿主嵌入接口：**
+    *   `lunaria_vm::HostRegistry`（`register` / `register_raw`）与类型安全的 `HostCall`（`arg_i64`、`arg_f64`、`arg_str`、`ret_i64`、`ret_f64`、`ret_bool`、`ret_str`），通过 `Vm::bind_hosts(&registry)` 绑定。
+    *   `lunaria_stdlib::register_stdlib(&mut registry)` 注册 `std.math` 与 `std.io`；`lunaria_stdlib::register_fs(&mut registry, vfs)` 注册 `std.fs`。
+    *   `lunaria_stdlib::runtime::HotReloadRuntime::with_stdlib(compiler)`（及 `lunaria_cli::new_hot_reload_runtime()`）提供预装标准库与 `register_host_fn` 的热编译运行闭环。
+
+### 7.3 规划中模块（Planned Roadmap）
+
+`crates/lunaria-stdlib` 当前聚焦于实际接入的 `vfs.rs`（`VfsBackend`、`MemoryVfs`、`LocalFsVfs`、`VfsError`）、`host.rs`、`math.rs` 与 `runtime.rs`（早期的未调用纯 Rust 占位模块 `bytes.rs`/`ui.rs`/`data.rs`/`gfx.rs` 已清理）。以下高层 `.luna` 脚本侧 API 属于**后续路线图规划**：
+
+1.  **`std.math` 扩展 & `std.bytes`（规划中）：** `Vec3/4`、`Rect`、`Mat4`、`Spring2D` 二阶弹簧阻尼求解器，以及基于 `bytemuck` 校验的 `bytes.cast_struct(T, slice)`。
+2.  **`std.ui`（规划中）：** 基于 `CTX_PUSH / CTX_POP` 与 `Frame Arena` 的完整声明式组件树、`ui.match_lod` 语义缩放路由与 `ui.Portal` Z 轴叠加层。
+3.  **`std.gfx`（规划中）：** Skia `RenderCommandBuffer` 帧级批量录制、基于 `SlotMap` `RID` 的非阻塞纹理加载与 SkSL 动态着色器直通。
+4.  **`std.data`（规划中）：** SQLite / 图拓扑 / 向量检索零拷贝填充、`db.roll_cold_cluster` 与 `data.Delta<T>` / `data.Timeline` MVCC 分枝历史。
+5.  **`std.runtime`（部分已实现）：** `HotReloadRuntime::compile_module`（输出紧凑 JSON 诊断）及 `@no_alloc` / `@readonly_append` / `@transactional` 静态守卫已实现；完整端侧 AI 插件隔离与 `@sandbox` 仍为规划项。
 
 ---
 
-## 第八章：真实代码量评估、模块依赖拓扑与实施路线图
+## 第八章：当前工作区架构与 Crate 拓扑
 
-### 8.1 校准后的真实工程量评估（5,500 ~ 8,500 LOC）
+当前仓库包含 **7 个 Workspace Crate**（原白皮书草案中设想的独立 `lunaria-arc` 与旧 `codegen/` 路径已合并/移除，统一收口到 `lunaria-compiler` 的单一 SSA IR 管线中）：
 
-按模块间严格的底层依赖顺序（自底向上，每一步均可独立单元测试）：
-
-| 实施顺序与 Crate 名称 | 核心复用算法与先例锚点 | 真实预估代码量 (LOC) |
-| :--- | :--- | :--- |
-| **Step 1: `lunaria-handles`** | `slotmap` 奇偶版本号 `KeyData` (`RID`/`weak ?T`) + `bumpalo` 向下对齐 `FrameArena` | **350 ~ 500 行** (零外部依赖，第 1 天即可完结) |
-| **Step 2: `lunaria-vm`** | `Luau` 32位 `ABC/AD/E` 解码 + `Wasm3` `musttail` C99 分发内核（`cc` crate 编译）+ 跨调用 `base_offset` 重锚定 + 回边 `Fuel` | **500 ~ 750 行 Rust + 约 300 行 C99** |
-| **Step 3: `lunaria-syntax` & `lunaria-compiler` (Front-end)** | `Odin` `parse_binary_expr(lhs, prec)` 单趟解析 + 文件级 AST Arena + 类型检查 (`?T/!T/@no_alloc`) + `Luau` `RegScope` 槽位分配 | **2,500 ~ 3,800 行** |
-| **Step 4: `lunaria-ffi` & `lunaria-stdlib`** | `bytemuck` 显式 Padding 校验 + `Makepad` 40行 Uniform 打包 + 扁平 `LunariaUiStyle` + `wasmtime-go` 单向 `unsafe.Slice` 视图 | **900 ~ 1,300 行** |
-| **Step 5: `lunaria-arc` (Compiler Pass)** | `Nim` `injectdestructors.nim`：线性 CFG 构建 + 60行 `isLastReadImpl` + `nfFirstWrite` + `isCursor` 借用 + 逆序作用域析构 | **1,200 ~ 1,800 行** |
-| **总计（核心引擎闭环）** | — | **5,450 ~ 8,150 行 Rust + 约 300 行 C99（98% Rust / 2% C99）** |
-
----
-
-### 8.2 第一步交付物：`crates/lunaria-handles`
-
-**Step 1 (`lunaria-handles`)** 是整个工程的地基：它不依赖任何尚未编写的编译器或字节码模块，同时作为后续 VM 内存池、`RID` 美术资源句柄、`weak ?T` 弱引用以及 Go 宿主共享内存的共同底座。
-
-首个交付物范围：
-
-*   `HandleKey`：奇偶版本号编码 `(version | 1) << 32 | index`，`0u64` 表示 `nil`。
-*   `SlotMap<T>`：`insert` / `remove` / `get` / `upgrade`，含 ABA 拒绝测试。
-*   `FrameArena`：Chunk 尾部向下对齐分配、`reset`、`checkpoint`，含 reset 后指针复用测试。
-
-验收标准：零外部依赖、`cargo test` 全绿、模块总行数不超过 500 行。
+| Crate 名称 | 职责与核心实现 |
+| :--- | :--- |
+| **`lunaria-handles`** | 零外部依赖：`HandleKey` / `SlotMap<T>`（奇偶版本号 `RID` / `weak ?T`）+ 向下对齐 `FrameArena` |
+| **`lunaria-vm`** | 32 位定长寄存器 VM、C99 `musttail` 分发内核（`cc` 编译）、非原子 `ArcHeap`、`.lbc` 编解码（含 `host_imports` 与 CRC32）、`HostRegistry` / `HostCall` |
+| **`lunaria-syntax`** | 零分配词法分析器、Odin 风格单趟解析器、扁平 AST Arena 与紧凑 JSON 诊断 |
+| **`lunaria-compiler`** | 多文件 `resolver`、类型与能力检查器（`checker/`）、单一 SSA IR 管线（`ir/{mod,module,lower,opt,regalloc,emit}.rs`）与统一 ARC 消除/释放 |
+| **`lunaria-ffi`** | `bytemuck::Pod` `StructLayoutSchema`、GPU `UniformPacking`（`TightC`/`Metal`/`Std140`）、64B POD `LunariaUiStyle` + `taffy` 布局桥接、`extern "C"` 导出 |
+| **`lunaria-stdlib`** | `host.rs`（`std.math` / `std.io` / `std.fs` 宿主绑定）、`vfs.rs`（`VfsBackend` / `MemoryVfs` / `LocalFsVfs` / `VfsError`）、`math.rs` 与 `runtime.rs`（`HotReloadRuntime`） |
+| **`lunaria-cli`** | `lunac` 命令行工具（`lunac build`、`lunac run`）与 `LunariaCompiler` 热编译适配 |

@@ -1,0 +1,70 @@
+struct Entry
+    priority: i64
+    id: i64
+end
+
+fn push(a: [..]Entry, index: i64, item: Entry)
+    var i = index
+    while i > 0 do
+        let parent = (i - 1) / 2
+        if a[parent].priority <= item.priority then
+            break
+        end
+        a[i] = a[parent]
+        i = parent
+    end
+    a[i] = item
+end
+
+fn pop(a: [..]Entry, count: i64) -> Entry
+    let result = a[0]
+    let size = count - 1
+    let item = a[size]
+    var i = 0
+    var child = 1
+    while child < size do
+        if child + 1 < size then
+            if a[child + 1].priority < a[child].priority then
+                child = child + 1
+            end
+        end
+        if item.priority <= a[child].priority then
+            break
+        end
+        a[i] = a[child]
+        i = child
+        child = 2 * i + 1
+    end
+    a[i] = item
+    return result
+end
+
+pub fn main() -> i64
+    let n = 4000
+    var a: [..]Entry = []
+    var state = 123456789
+    var h = 0
+    var prev = 0
+    for i in 0..n do
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        a.push(Entry{ priority = 0, id = 0 })
+        push(a, i, Entry{ priority = state & 0xfffff, id = i })
+    end
+    for i in 0..n do
+        let item = pop(a, n)
+        h = (h * 31 + item.priority * 17 + item.id) & 0x7fffffff
+        state = (state * 1103515245 + 12345) & 0x7fffffff
+        push(a, n - 1, Entry{ priority = state & 0xfffff, id = n + i })
+    end
+    var size = n
+    while size > 0 do
+        let item = pop(a, size)
+        if prev > item.priority then
+            return -1
+        end
+        h = (h * 31 + item.priority * 17 + item.id) & 0x7fffffff
+        prev = item.priority
+        size = size - 1
+    end
+    return h
+end

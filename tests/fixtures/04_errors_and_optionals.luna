@@ -1,0 +1,56 @@
+-- 04_errors_and_optionals.luna
+-- Tests: `?T` optionals, `!T` error unions, `try` propagation, `catch |err| do ... end`,
+-- and reverse-order ARC cleanup (`processScope`) on early-return error paths.
+
+ref struct Resource
+    id: u64
+    tag: str
+end
+
+fn find_positive(nums: []i64) -> ?i64
+    for n in nums do
+        if n > 0 then
+            return n
+        end
+    end
+    return nil
+end
+
+fn parse_port(raw: i64) -> !u32
+    if raw <= 0 or raw > 65535 then
+        return err("port out of range")
+    end
+    return raw as u32
+end
+
+-- Demonstrates early-return cleanup:
+-- When `try parse_port(raw)` fails, `r2` then `r1` must be RC_DEC'd in reverse order.
+fn connect_with_cleanup(raw: i64) -> !u32
+    let r1 = Resource{ id = 1, tag = "first_resource_allocated_on_arc" }
+    let r2 = Resource{ id = 2, tag = "second_resource_allocated_on_arc" }
+    let port = try parse_port(raw)
+    let _ = r1
+    let _ = r2
+    return port
+end
+
+pub fn main() -> i64
+    -- Optional `?T` unwrap and coalescing
+    let vals: [..]i64 = [-5, -1, 7, 12]
+    let found = find_positive(vals[..])
+    var first_pos: i64 = 0
+    if found |v| then
+        first_pos = v
+    end
+    let fallback: i64 = find_positive([-1, -2][..]) ?? 99
+
+    -- Error union `!T` with `catch`
+    let ok_port = connect_with_cleanup(8080) catch 0
+    let bad_port = connect_with_cleanup(-1) catch |err| do
+        let _ = err
+        return 443
+    end
+
+    -- 7 + 99 + 8080 + 443 = 8629
+    return first_pos + fallback + (ok_port as i64) + (bad_port as i64)
+end
