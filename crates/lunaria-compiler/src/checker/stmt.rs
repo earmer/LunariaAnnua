@@ -156,7 +156,13 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let (index_ty, elem_ty) = match self.check_expr(iter, None) {
                     Type::Slice(e) | Type::DynArray(e) => (Type::I64, *e),
-                    Type::Map(k, v) => (*k, *v),
+                    Type::Map(k, v) => {
+                        if index.is_some() {
+                            (*k, *v)
+                        } else {
+                            (Type::I64, *k)
+                        }
+                    }
                     _ => (Type::I64, Type::I64),
                 };
                 self.with_scope(|this| {

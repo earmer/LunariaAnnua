@@ -168,7 +168,8 @@ enum LunariaOpcode {
     OP_FMT_NEW               = 0x5E,
     OP_FMT_PUSH              = 0x5F,
     OP_FMT_FINISH            = 0x60,
-    OP_COUNT                 = 0x61
+    OP_MAP_NEXT              = 0x61,
+    OP_COUNT                 = 0x62
 };
 
 typedef struct VmContext VmContext;

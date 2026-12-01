@@ -543,6 +543,7 @@ static const OpHandler k_dispatch_table[256] = {
     [OP_FMT_NEW] = op_fmt_new,
     [OP_FMT_PUSH] = op_fmt_push,
     [OP_FMT_FINISH] = op_fmt_finish,
+    [OP_MAP_NEXT] = op_map_next,
     [OP_COUNT ... 255]     = op_invalid
 };
 

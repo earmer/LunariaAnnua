@@ -245,6 +245,10 @@ pub enum InstOp {
         key_vals: Vec<ValId>,
         is_str: bool,
     },
+    MapNext {
+        map: ValId,
+        cursor: ValId,
+    },
     LoadStr {
         text: String,
         len_val: ValId,
@@ -731,6 +735,13 @@ macro_rules! visit_inst_uses {
                 for v in key_vals {
                     ($f)(v);
                 }
+            }
+            InstOp::MapNext {
+                map,
+                cursor,
+            } => {
+                ($f)(map);
+                ($f)(cursor);
             }
             InstOp::CmpEqStr {
                 lhs,

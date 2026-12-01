@@ -138,6 +138,7 @@ define_opcodes!(
     FmtNew = 0x5E,
     FmtPush = 0x5F,
     FmtFinish = 0x60,
+    MapNext = 0x61,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.

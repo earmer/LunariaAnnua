@@ -208,8 +208,8 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
    values `lo, lo+1, ..., hi-1`. `for i in lo..=hi do` includes `hi`.
 5. `for x in coll do` and `for i, x in coll do` capture the collection's length once
    before the loop; `i` is a zero-based index and `x` is the element at that index.
-6. `for k, v in map do` visits each entry once, binding its key and value. Iteration
-   order is unspecified.
+6. `for k, v in map do` visits each entry once, binding its key and value (`for k in map do`
+   binds each key). Iteration order is unspecified.
 7. `match scrutinee ... end` evaluates the scrutinee once, then tests `case` arms in
    source order and executes the first matching arm. Patterns are limited to an `i64` literal,
    a unit-enum shorthand `.Variant`, and the wildcard `_`. A match is not required to be
@@ -227,10 +227,3 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
    value; on a miss it returns the zero value of `V` (see `[types]`) and inserts nothing.
 4. `m.get(k)` returns `?V`: tag `1` with the value on a hit, `nil` on a miss. `m.len`
    returns the number of entries as `i64`.
-
-> Note: [KNOWN-DIVERGENCE] Maps with signed and unsigned integer keys (`key_ty.is_int()`)
-> use an open-addressed hash table in the native fast path, while general keys use a linear
-> scan. Hits return identical results, while `m[k]` on a miss currently returns zero on the
-> integer-key hash path (`key_ty.is_int()`) and traps with `TrapOob` on the general-key
-> linear path; physical entry order is also implementation-defined, so an oracle must not
-> depend on map iteration order.

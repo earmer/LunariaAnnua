@@ -10,12 +10,29 @@ use super::{LoopInfo, LoweredVal, Lowerer};
 use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
 use crate::types::Type;
 
-struct ForElemLoad {
-    binding_name: String,
-    elem_ty: Type,
-    arr: ValId,
-    slice_meta: Option<ValId>,
-    map_key: Option<(Type, String)>,
+enum ForHeader {
+    Counted {
+        end_val: ValId,
+        cmp_op: CmpOp,
+    },
+    Map {
+        map: ValId,
+    },
+}
+
+enum ForElemLoad {
+    Array {
+        binding_name: String,
+        elem_ty: Type,
+        arr: ValId,
+        slice_meta: Option<ValId>,
+    },
+    Map {
+        map: ValId,
+        key_name: String,
+        key_ty: Type,
+        val_binding: Option<(String, Type)>,
+    },
 }
 
 impl<'a> Lowerer<'a> {
@@ -154,33 +171,61 @@ impl<'a> Lowerer<'a> {
             } else {
                 CmpOp::LtI64
             };
-            return self.lower_counted_for(bname, start_val, end_val, cmp_op, body, None);
+            return self.lower_counted_for(
+                bname,
+                start_val,
+                ForHeader::Counted {
+                    end_val,
+                    cmp_op,
+                },
+                body,
+                None,
+            );
         }
 
-        // Array / Slice / Map loop (`for x in arr`, `for i, x in arr`, `for k, v in map`)
+        // Array / Slice / Map loop (`for x in arr`, `for i, x in arr`, `for k in map`, `for k, v in map`)
         let iter_ty = self.expr_type(iter);
-        let (elem_ty, arr_val, slice_meta, map_key) = match iter_ty {
+        let bname = self.module.interner.resolve(binding).to_string();
+        let idx_name = index.map(|s| self.module.interner.resolve(s).to_string());
+        let start_val = self.emit_const_i64(0);
+        if let Type::Map(k, v) = iter_ty {
+            let Some(map) = self.lower_scalar(iter)? else {
+                return Ok(false);
+            };
+            let (key_name, val_binding) = match idx_name {
+                Some(kname) => (kname, Some((bname, *v))),
+                None => (bname, None),
+            };
+            return self.lower_counted_for(
+                "__for_map_idx".to_string(),
+                start_val,
+                ForHeader::Map {
+                    map,
+                },
+                body,
+                Some(ForElemLoad::Map {
+                    map,
+                    key_name,
+                    key_ty: *k,
+                    val_binding,
+                }),
+            );
+        }
+        let (elem_ty, arr_val, slice_meta) = match iter_ty {
             Type::DynArray(elem) => {
                 let Some(a) = self.lower_scalar(iter)? else {
                     return Ok(false);
                 };
-                (*elem, a, None, None)
+                (*elem, a, None)
             }
             Type::Slice(elem) => {
                 let Some(lv) = self.lower_expr(iter)? else {
                     return Ok(false);
                 };
-                (*elem, lv.slots[0], Some(lv.slots[1]), None)
-            }
-            Type::Map(k, v) => {
-                let Some(m) = self.lower_scalar(iter)? else {
-                    return Ok(false);
-                };
-                (*v, m, None, Some(*k))
+                (*elem, lv.slots[0], Some(lv.slots[1]))
             }
             _ => return Ok(false),
         };
-        let start_val = self.emit_const_i64(0);
         let end_val = self
             .func
             .push_inst(
@@ -193,25 +238,20 @@ impl<'a> Lowerer<'a> {
             )
             .1
             .unwrap();
-        let bname = self.module.interner.resolve(binding).to_string();
-        let idx_name = index.map(|s| self.module.interner.resolve(s).to_string());
-        let iv_name = if map_key.is_some() {
-            "__for_map_idx".to_string()
-        } else {
-            idx_name.clone().unwrap_or_else(|| "__for_idx".to_string())
-        };
+        let iv_name = idx_name.unwrap_or_else(|| "__for_idx".to_string());
         self.lower_counted_for(
             iv_name,
             start_val,
-            end_val,
-            CmpOp::LtI64,
+            ForHeader::Counted {
+                end_val,
+                cmp_op: CmpOp::LtI64,
+            },
             body,
-            Some(ForElemLoad {
+            Some(ForElemLoad::Array {
                 binding_name: bname,
                 elem_ty,
                 arr: arr_val,
                 slice_meta,
-                map_key: map_key.zip(idx_name),
             }),
         )
     }
@@ -220,8 +260,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         iv_name: String,
         start_val: ValId,
-        end_val: ValId,
-        cmp_op: CmpOp,
+        header: ForHeader,
         body: AstId,
         elem_load: Option<ForElemLoad>,
     ) -> Result<bool, String> {
@@ -264,19 +303,58 @@ impl<'a> Lowerer<'a> {
         self.cur_bb = header_bb;
         self.env = header_env;
         self.terminated = false;
-        let cond_val = self
-            .func
-            .push_inst(
-                header_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: cmp_op,
-                    lhs: iv_param,
-                    rhs: end_val,
-                },
-            )
-            .1
-            .unwrap();
+        let (slot_val, cond_val) = match header {
+            ForHeader::Counted {
+                end_val,
+                cmp_op,
+            } => {
+                let cond = self
+                    .func
+                    .push_inst(
+                        header_bb,
+                        Some(IrType::Bool),
+                        InstOp::Cmp {
+                            op: cmp_op,
+                            lhs: iv_param,
+                            rhs: end_val,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                (iv_param, cond)
+            }
+            ForHeader::Map {
+                map,
+            } => {
+                let slot = self
+                    .func
+                    .push_inst(
+                        header_bb,
+                        Some(IrType::I64),
+                        InstOp::MapNext {
+                            map,
+                            cursor: iv_param,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                let neg1 = self.emit_const_i64(-1);
+                let cond = self
+                    .func
+                    .push_inst(
+                        header_bb,
+                        Some(IrType::Bool),
+                        InstOp::Cmp {
+                            op: CmpOp::Ne,
+                            lhs: slot,
+                            rhs: neg1,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                (slot, cond)
+            }
+        };
         let exit_args = flatten_env_vars(&self.env, &loop_vars);
         self.func.set_term(
             header_bb,
@@ -292,7 +370,7 @@ impl<'a> Lowerer<'a> {
         self.cur_bb = body_bb;
         self.terminated = false;
         let Some((elem_binding_name, map_key_binding)) =
-            self.emit_for_elem_bindings(body_bb, iv_param, elem_load)
+            self.emit_for_elem_bindings(body_bb, slot_val, elem_load)
         else {
             return Ok(false);
         };
@@ -314,7 +392,7 @@ impl<'a> Lowerer<'a> {
             header_bb,
             step_bb,
             exit_bb,
-            iv_param,
+            slot_val,
             step_params,
             &iv_name,
             elem_binding_name,
@@ -399,50 +477,62 @@ impl<'a> Lowerer<'a> {
     fn emit_for_elem_bindings(
         &mut self,
         body_bb: BlockId,
-        iv_param: ValId,
+        slot_val: ValId,
         elem_load: Option<ForElemLoad>,
     ) -> Option<(Option<String>, Option<String>)> {
-        let Some(ForElemLoad {
-            binding_name,
-            elem_ty,
-            arr,
-            slice_meta,
-            map_key,
-        }) = elem_load
-        else {
+        let Some(load) = elem_load else {
             return Some((None, None));
         };
 
-        let key_w = map_key.as_ref().map_or(0, |(kt, _)| self.type_slots(kt));
-        let mut map_key_binding = None;
-        if let Some((kt, kname)) = map_key {
-            let kw = self.type_slots(&kt).max(1);
-            let vs = self.emit_array_load(body_bb, arr, None, iv_param, 0, kw)?;
-            self.env.insert(kname.clone(), LoweredVal::multi(vs, kt));
-            map_key_binding = Some(kname);
+        match load {
+            ForElemLoad::Array {
+                binding_name,
+                elem_ty,
+                arr,
+                slice_meta,
+            } => {
+                let slots = self.type_slots(&elem_ty).max(1);
+                if slots == 1 && slice_meta.is_none() {
+                    let et = lower_type(self.checked, &elem_ty).unwrap_or(IrType::I64);
+                    let v = self
+                        .func
+                        .push_inst(
+                            body_bb,
+                            Some(et),
+                            InstOp::ArrGet1 {
+                                arr,
+                                idx: slot_val,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    self.env.insert(binding_name.clone(), LoweredVal::scalar(v, elem_ty));
+                } else {
+                    let vs = self.emit_array_load(body_bb, arr, slice_meta, slot_val, 0, slots)?;
+                    self.env.insert(binding_name.clone(), LoweredVal::multi(vs, elem_ty));
+                }
+                Some((Some(binding_name), None))
+            }
+            ForElemLoad::Map {
+                map,
+                key_name,
+                key_ty,
+                val_binding,
+            } => {
+                let key_w = self.type_slots(&key_ty).max(1);
+                let kvs = self.emit_array_load(body_bb, map, None, slot_val, 0, key_w)?;
+                self.env.insert(key_name.clone(), LoweredVal::multi(kvs, key_ty));
+                let val_name = if let Some((vname, val_ty)) = val_binding {
+                    let val_w = self.type_slots(&val_ty).max(1);
+                    let vvs = self.emit_array_load(body_bb, map, None, slot_val, key_w, val_w)?;
+                    self.env.insert(vname.clone(), LoweredVal::multi(vvs, val_ty));
+                    Some(vname)
+                } else {
+                    None
+                };
+                Some((val_name, Some(key_name)))
+            }
         }
-
-        let slots = self.type_slots(&elem_ty).max(1);
-        if slots == 1 && slice_meta.is_none() && key_w == 0 {
-            let et = lower_type(self.checked, &elem_ty).unwrap_or(IrType::I64);
-            let v = self
-                .func
-                .push_inst(
-                    body_bb,
-                    Some(et),
-                    InstOp::ArrGet1 {
-                        arr,
-                        idx: iv_param,
-                    },
-                )
-                .1
-                .unwrap();
-            self.env.insert(binding_name.clone(), LoweredVal::scalar(v, elem_ty));
-        } else {
-            let vs = self.emit_array_load(body_bb, arr, slice_meta, iv_param, key_w, slots)?;
-            self.env.insert(binding_name.clone(), LoweredVal::multi(vs, elem_ty));
-        }
-        Some((Some(binding_name), map_key_binding))
     }
 
     pub(super) fn lower_break(&mut self) -> Result<bool, String> {

@@ -5,7 +5,7 @@ use lunaria_syntax::{AstId, AstNode, AstRange};
 use super::opt_val::OptVal;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrType, Terminator, ValId};
+use crate::ir::{BlockId, CmpOp, DEF_PARAM, InstOp, IrType, Terminator, ValId};
 use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
@@ -189,6 +189,55 @@ impl<'a> Lowerer<'a> {
         Ok(Some(LoweredVal::scalar(map, map_ty)))
     }
 
+    fn emit_map_lookup_branch(
+        &mut self,
+        map: ValId,
+        key_vals: Vec<ValId>,
+        is_str: bool,
+    ) -> (ValId, BlockId, BlockId, BlockId) {
+        let idx = self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::I64),
+                InstOp::MapFind {
+                    map,
+                    key_vals,
+                    is_str,
+                },
+            )
+            .1
+            .unwrap();
+        let neg1 = self.emit_const_i64(-1);
+        let missing = self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(IrType::Bool),
+                InstOp::Cmp {
+                    op: CmpOp::Eq,
+                    lhs: idx,
+                    rhs: neg1,
+                },
+            )
+            .1
+            .unwrap();
+        let miss_bb = self.func.new_block();
+        let hit_bb = self.func.new_block();
+        let merge_bb = self.func.new_block();
+        self.func.set_term(
+            self.cur_bb,
+            Terminator::Branch {
+                cond: missing,
+                then_bb: miss_bb,
+                then_args: Vec::new(),
+                else_bb: hit_bb,
+                else_args: Vec::new(),
+            },
+        );
+        (idx, miss_bb, hit_bb, merge_bb)
+    }
+
     pub(super) fn lower_map_index(
         &mut self,
         object: AstId,
@@ -223,41 +272,45 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         let key_w = self.type_slots(key_ty);
-        let idx = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::I64),
-                InstOp::MapFind {
-                    map,
-                    key_vals: kval.slots,
-                    is_str: *key_ty == Type::Str,
-                },
-            )
-            .1
-            .unwrap();
         let val_w = self.type_slots(val_ty).max(1);
+        let (idx, miss_bb, hit_bb, merge_bb) =
+            self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
+
+        let miss_args: Vec<ValId> = (0..val_w)
+            .map(|_| {
+                self.func.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap()
+            })
+            .collect();
+        self.func.set_term(
+            miss_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: miss_args,
+            },
+        );
+
+        let Some(hit_args) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
+            return Ok(None);
+        };
+        self.func.set_term(
+            hit_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: hit_args,
+            },
+        );
+
+        self.cur_bb = merge_bb;
         if val_w == 1 {
             let vt = lower_type(self.checked, val_ty).unwrap_or(IrType::I64);
-            return Ok(self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(vt),
-                    InstOp::ArrayLoad {
-                        arr: map,
-                        slice_meta: None,
-                        idx,
-                        offset: key_w,
-                        extra_dsts: Vec::new(),
-                    },
-                )
-                .1
-                .map(|v| LoweredVal::scalar(v, val_ty.clone())));
+            let out = self.func.add_block_param(merge_bb, vt);
+            return Ok(Some(LoweredVal::scalar(out, val_ty.clone())));
         }
-        Ok(self
-            .emit_array_load(self.cur_bb, map, None, idx, key_w, val_w)
-            .map(|vs| LoweredVal::multi(vs, val_ty.clone())))
+        let mut out = Vec::with_capacity(usize::from(val_w));
+        for _ in 0..val_w {
+            out.push(self.func.add_block_param(merge_bb, IrType::I64));
+        }
+        Ok(Some(LoweredVal::multi(out, val_ty.clone())))
     }
 
     pub(super) fn lower_assign_map_index(
@@ -315,46 +368,8 @@ impl<'a> Lowerer<'a> {
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
         let opt_w = OptVal::total_slots(usize::from(val_w));
-        let idx = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::I64),
-                InstOp::MapFind {
-                    map,
-                    key_vals: kval.slots,
-                    is_str: *key_ty == Type::Str,
-                },
-            )
-            .1
-            .unwrap();
-        let neg1 = self.emit_const_i64(-1);
-        let missing = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: CmpOp::Eq,
-                    lhs: idx,
-                    rhs: neg1,
-                },
-            )
-            .1
-            .unwrap();
-        let miss_bb = self.func.new_block();
-        let hit_bb = self.func.new_block();
-        let merge_bb = self.func.new_block();
-        self.func.set_term(
-            self.cur_bb,
-            Terminator::Branch {
-                cond: missing,
-                then_bb: miss_bb,
-                then_args: Vec::new(),
-                else_bb: hit_bb,
-                else_args: Vec::new(),
-            },
-        );
+        let (idx, miss_bb, hit_bb, merge_bb) =
+            self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
         let miss_args = self.opt_none_in(miss_bb, val_ty).into_slots();
         self.func.set_term(
             miss_bb,

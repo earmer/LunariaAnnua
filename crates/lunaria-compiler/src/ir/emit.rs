@@ -392,6 +392,12 @@ pub fn emit_function(
                     ctx.emit(Instruction::abc(Opcode::MapFind, dst, reg(*map), k_base));
                     ctx.emit(Instruction::abc(Opcode::Nop, u8::from(*is_str), 0, 0));
                 }
+                InstOp::MapNext {
+                    map,
+                    cursor,
+                } => {
+                    ctx.abc(Opcode::MapNext, dst, reg(*map), reg(*cursor));
+                }
                 InstOp::LoadStr {
                     text,
                     len_val,
