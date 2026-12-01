@@ -114,3 +114,16 @@ end
 "#;
     assert_opt_equivalence(src, VmStatus::Ok, 42);
 }
+
+#[test]
+fn leaf_inlining_preserves_named_argument_ordering() {
+    let src = r#"
+fn sub(a: i64, b: i64) -> i64
+    return a * 10 - b
+end
+pub fn main() -> i64
+    return sub(b = 3, a = 5)
+end
+"#;
+    assert_opt_equivalence(src, VmStatus::Ok, 47);
+}

@@ -221,3 +221,31 @@ fn invalid_collection_indexing_and_literal_types_rejected() {
         assert!(compile_source("bad_collection", &src).is_err(), "{statement}");
     }
 }
+
+#[test]
+fn duplicate_and_unknown_named_arguments_rejected() {
+    let dup = compile_source(
+        "dup_named_arg",
+        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, a = 2)\nend\n",
+    )
+    .expect_err("duplicate named argument must fail");
+    assert!(
+        dup.diagnostics
+            .items
+            .iter()
+            .any(|d| d.code == "E3002" && d.message.contains("duplicate argument"))
+    );
+
+    let unknown = compile_source(
+        "unknown_named_arg",
+        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, z = 2)\nend\n",
+    )
+    .expect_err("unknown named argument must fail");
+    assert!(
+        unknown
+            .diagnostics
+            .items
+            .iter()
+            .any(|d| d.code == "E3002" && d.message.contains("unknown parameter name `z`"))
+    );
+}

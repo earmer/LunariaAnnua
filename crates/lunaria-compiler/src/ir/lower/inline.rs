@@ -2,21 +2,18 @@
 
 use std::collections::HashMap;
 
-use lunaria_syntax::{AstId, AstNode, AstRange};
+use lunaria_syntax::{AstId, AstNode};
 
 use super::{LoweredVal, Lowerer};
+use crate::checker::FnInfo;
 
 impl<'a> Lowerer<'a> {
     pub(super) fn try_inline_leaf_call(
         &mut self,
-        call_id: AstId,
+        f: &FnInfo,
         callee: AstId,
-        args: AstRange,
+        ordered_args: &[AstId],
     ) -> Result<Option<LoweredVal>, String> {
-        let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, call_id)) else {
-            return Ok(None);
-        };
-        let f = self.checked.functions[target_fn.0].clone();
         if f.module != self.mod_id {
             return Ok(None);
         }
@@ -56,7 +53,7 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        let Some(call_env) = self.build_inline_call_env(&f, receiver, callee, args)? else {
+        let Some(call_env) = self.build_inline_call_env(f, receiver, callee, ordered_args)? else {
             return Ok(None);
         };
 
@@ -74,10 +71,10 @@ impl<'a> Lowerer<'a> {
 
     fn build_inline_call_env(
         &mut self,
-        f: &crate::checker::FnInfo,
+        f: &FnInfo,
         receiver: Option<AstId>,
         callee: AstId,
-        args: AstRange,
+        ordered_args: &[AstId],
     ) -> Result<Option<HashMap<String, LoweredVal>>, String> {
         let mut call_env: HashMap<String, LoweredVal> = HashMap::new();
         if let Some(rid) = receiver
@@ -97,18 +94,10 @@ impl<'a> Lowerer<'a> {
             call_env.insert(self.module.interner.resolve(name).to_string(), lv);
         }
 
-        let arg_slice = self.module.arena.slice(args);
-        if arg_slice.len() != f.params.len() {
+        if ordered_args.len() != f.params.len() {
             return Ok(None);
         }
-        for (param, &aid) in f.params.iter().zip(arg_slice.iter()) {
-            let AstNode::CallArg {
-                value,
-                ..
-            } = *self.module.arena.get(aid)
-            else {
-                return Ok(None);
-            };
+        for (param, &value) in f.params.iter().zip(ordered_args.iter()) {
             let Some(lv) = self.lower_expr_as(value, &param.ty)? else {
                 return Ok(None);
             };

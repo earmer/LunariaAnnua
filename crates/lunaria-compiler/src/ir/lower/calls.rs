@@ -11,11 +11,35 @@ use crate::ir::{DEF_PARAM, InstOp, IrType, ValId};
 use crate::types::{Type, TypeDefId};
 
 impl<'a> Lowerer<'a> {
+    fn resolve_ordered_call_args(&self, finfo: &FnInfo, args: AstRange) -> Option<Vec<AstId>> {
+        let mut ordered = vec![None; finfo.params.len()];
+        for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
+            let AstNode::CallArg {
+                name,
+                value,
+            } = *self.module.arena.get(aid)
+            else {
+                return None;
+            };
+            let pos = if let Some(nsym) = name {
+                let nstr = self.module.interner.resolve(nsym);
+                finfo.params.iter().position(|p| p.name == nstr)?
+            } else {
+                i
+            };
+            if pos >= ordered.len() || ordered[pos].is_some() {
+                return None;
+            }
+            ordered[pos] = Some(value);
+        }
+        ordered.into_iter().collect()
+    }
+
     pub(super) fn lower_call_args(
         &mut self,
         finfo: &FnInfo,
         callee: AstId,
-        args: AstRange,
+        ordered_args: &[AstId],
     ) -> Result<Option<Vec<ValId>>, String> {
         let mut arg_vals = Vec::new();
         if let Some(ref rty) = finfo.receiver_type
@@ -29,29 +53,10 @@ impl<'a> Lowerer<'a> {
             };
             arg_vals.extend(rv.slots);
         }
-        let mut ordered = vec![None; finfo.params.len()];
-        for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
-            let AstNode::CallArg {
-                name,
-                value,
-            } = *self.module.arena.get(aid)
-            else {
-                return Ok(None);
-            };
-            let pos = name
-                .and_then(|nsym| {
-                    let nstr = self.module.interner.resolve(nsym);
-                    finfo.params.iter().position(|p| p.name == nstr)
-                })
-                .or(Some(i));
-            if let Some(idx) = pos.filter(|&idx| idx < ordered.len()) {
-                ordered[idx] = Some(value);
-            }
+        if ordered_args.len() != finfo.params.len() {
+            return Ok(None);
         }
-        for (param, arg_opt) in finfo.params.iter().zip(ordered) {
-            let Some(aval) = arg_opt else {
-                return Ok(None);
-            };
+        for (param, &aval) in finfo.params.iter().zip(ordered_args.iter()) {
             let Some(av) = self.lower_expr_as(aval, &param.ty)? else {
                 return Ok(None);
             };
@@ -97,32 +102,6 @@ impl<'a> Lowerer<'a> {
             return Ok(res);
         }
 
-        if let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) {
-            let finfo = self.checked.functions[target_fn.0].clone();
-            let target_mod = self.graph.get(finfo.module);
-            if target_mod.is_builtin
-                && target_mod.name == "std.io"
-                && matches!(finfo.name.as_str(), "print" | "println")
-            {
-                return self.lower_builtin_io_call(&finfo.name, args);
-            }
-            if target_mod.is_builtin
-                && target_mod.name == "std.math"
-                && matches!(finfo.name.as_str(), "abs" | "min" | "max" | "clamp")
-            {
-                return self.lower_builtin_math_call(expr_id, &finfo.name, args);
-            }
-            if let Some(host_name) = host_import_name(self.graph, self.checked, target_fn) {
-                return self.lower_host_call(&finfo, host_name, callee, args);
-            }
-        }
-
-        if self.optimize
-            && let Some(lv) = self.try_inline_leaf_call(expr_id, callee, args)?
-        {
-            return Ok(Some(lv));
-        }
-
         let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
             let target = match self.module.arena.get(callee) {
                 AstNode::Ident(name)
@@ -135,10 +114,38 @@ impl<'a> Lowerer<'a> {
             return Err(format!("unsupported call to `{target}`"));
         };
         let finfo = self.checked.functions[target_fn.0].clone();
+        let target_mod = self.graph.get(finfo.module);
+        if target_mod.is_builtin
+            && target_mod.name == "std.io"
+            && matches!(finfo.name.as_str(), "print" | "println")
+        {
+            return self.lower_builtin_io_call(&finfo.name, args);
+        }
+        if target_mod.is_builtin
+            && target_mod.name == "std.math"
+            && matches!(finfo.name.as_str(), "abs" | "min" | "max" | "clamp")
+        {
+            return self.lower_builtin_math_call(expr_id, &finfo.name, args);
+        }
+
+        let Some(ordered_args) = self.resolve_ordered_call_args(&finfo, args) else {
+            return Ok(None);
+        };
+
+        if let Some(host_name) = host_import_name(self.graph, self.checked, target_fn) {
+            return self.lower_host_call(&finfo, host_name, callee, &ordered_args);
+        }
+
+        if self.optimize
+            && let Some(lv) = self.try_inline_leaf_call(&finfo, callee, &ordered_args)?
+        {
+            return Ok(Some(lv));
+        }
+
         let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
             return Ok(None);
         };
-        let Some(arg_vals) = self.lower_call_args(&finfo, callee, args)? else {
+        let Some(arg_vals) = self.lower_call_args(&finfo, callee, &ordered_args)? else {
             return Ok(None);
         };
         let ret_slots = self.type_slots(&finfo.ret);
@@ -254,9 +261,9 @@ impl<'a> Lowerer<'a> {
         finfo: &FnInfo,
         host_name: String,
         callee: AstId,
-        args: AstRange,
+        ordered_args: &[AstId],
     ) -> Result<Option<LoweredVal>, String> {
-        let Some(arg_vals) = self.lower_call_args(finfo, callee, args)? else {
+        let Some(arg_vals) = self.lower_call_args(finfo, callee, ordered_args)? else {
             return Ok(None);
         };
         if matches!(finfo.ret, Type::Str) {

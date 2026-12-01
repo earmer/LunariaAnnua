@@ -697,19 +697,57 @@ impl<'a> TypeChecker<'a> {
             );
         }
 
+        let mut seen_params = params.as_ref().map(|ps| vec![false; ps.len()]);
         for (i, &aid) in arg_ids.iter().enumerate() {
             if let AstNode::CallArg {
                 name,
                 value,
             } = *self.module(mod_id).arena.get(aid)
             {
-                let expected = params.as_ref().and_then(|ps| {
-                    name.and_then(|nsym| {
-                        let nstr = self.module(mod_id).interner.resolve(nsym);
-                        ps.iter().find(|p| p.name == nstr).map(|p| &p.ty)
-                    })
-                    .or_else(|| ps.get(i).map(|p| &p.ty))
-                });
+                let arg_span = self.module(mod_id).arena.span(aid);
+                let expected = if let Some(ps) = &params {
+                    let seen = seen_params.as_mut().unwrap();
+                    if let Some(nsym) = name {
+                        let nstr = self.module(mod_id).interner.resolve(nsym).to_string();
+                        if let Some(idx) = ps.iter().position(|p| p.name == nstr) {
+                            if seen[idx] {
+                                self.err(
+                                    mod_id,
+                                    "E3002",
+                                    format!("duplicate argument for parameter `{nstr}`"),
+                                    arg_span,
+                                );
+                            } else {
+                                seen[idx] = true;
+                            }
+                            Some(&ps[idx].ty)
+                        } else {
+                            self.err(
+                                mod_id,
+                                "E3002",
+                                format!("unknown parameter name `{nstr}`"),
+                                arg_span,
+                            );
+                            None
+                        }
+                    } else if let Some(p) = ps.get(i) {
+                        if seen[i] {
+                            self.err(
+                                mod_id,
+                                "E3002",
+                                format!("duplicate argument for parameter `{}`", p.name),
+                                arg_span,
+                            );
+                        } else {
+                            seen[i] = true;
+                        }
+                        Some(&p.ty)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let _ = self.check_expr(value, expected);
             }
         }
