@@ -324,11 +324,13 @@ impl<'a> Lowerer<'a> {
             AstNode::Unary {
                 operand,
                 ..
-            }
-            | AstNode::FieldAccess {
-                object: operand,
-                ..
             } => self.is_pure_bool_expr(operand),
+            AstNode::FieldAccess {
+                object,
+                ..
+            } => {
+                matches!(self.expr_type(object), Type::Struct(_)) && self.is_pure_bool_expr(object)
+            }
             AstNode::Binary {
                 op,
                 lhs,

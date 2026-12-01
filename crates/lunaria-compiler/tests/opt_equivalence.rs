@@ -127,3 +127,35 @@ end
 "#;
     assert_opt_equivalence(src, VmStatus::Ok, 47);
 }
+
+#[test]
+fn logical_and_or_short_circuits_nil_ref_field_access() {
+    let src = r#"
+ref struct Node
+    x: i64
+end
+@arena
+struct ArenaNode
+    x: i64
+end
+pub fn main() -> i64
+    var r: Node = nil
+    var a: ArenaNode = nil
+    var score: i64 = 0
+    if r != nil and r.x == 1 then
+        score += 100
+    end
+    if r == nil or r.x == 1 then
+        score += 10
+    end
+    if a != nil and a.x == 1 then
+        score += 100
+    end
+    if a == nil or a.x == 1 then
+        score += 1
+    end
+    return score
+end
+"#;
+    assert_opt_equivalence(src, VmStatus::Ok, 11);
+}
