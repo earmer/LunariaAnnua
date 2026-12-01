@@ -15,15 +15,16 @@ impl<'a> Lowerer<'a> {
         slice_meta: Option<ValId>,
         idx: ValId,
         offset: u8,
-        slots: u8,
+        slot_tys: &[IrType],
     ) -> Option<Vec<ValId>> {
-        let mut extra_dsts = Vec::with_capacity(slots.saturating_sub(1) as usize);
-        for _ in 1..slots {
-            extra_dsts.push(self.func.new_val(IrType::I64, DEF_PARAM));
+        let (&first_ty, rest_tys) = slot_tys.split_first()?;
+        let mut extra_dsts = Vec::with_capacity(rest_tys.len());
+        for &ty in rest_tys {
+            extra_dsts.push(self.func.new_val(ty, DEF_PARAM));
         }
         let (iid, Some(first)) = self.func.push_inst(
             bb,
-            Some(IrType::I64),
+            Some(first_ty),
             InstOp::ArrayLoad {
                 arr,
                 slice_meta,
@@ -37,7 +38,7 @@ impl<'a> Lowerer<'a> {
         for &d in &extra_dsts {
             self.func.val_defs[d.0 as usize] = iid;
         }
-        let mut out = Vec::with_capacity(slots as usize);
+        let mut out = Vec::with_capacity(slot_tys.len());
         out.push(first);
         out.extend(extra_dsts);
         Some(out)
@@ -231,29 +232,19 @@ impl<'a> Lowerer<'a> {
                 .map(|v| LoweredVal::scalar(v, elem)));
         }
 
+        let slot_tys = self.slot_ir_types(&elem);
         if slice_meta.is_some() || !matches!(elem, Type::Struct(_)) {
             return Ok(self
-                .emit_array_load(self.cur_bb, arr, slice_meta, idx, 0, slots)
+                .emit_array_load(self.cur_bb, arr, slice_meta, idx, 0, &slot_tys)
                 .map(|vs| LoweredVal::multi(vs, elem)));
         }
 
         let Type::Struct(id) = elem else {
             unreachable!()
         };
-        let Some(s) = self.checked.get_struct(id) else {
+        let Some(_) = self.checked.get_struct(id) else {
             return Ok(None);
         };
-        let mut slot_tys = Vec::with_capacity(slots as usize);
-        for f in &s.fields {
-            let fw = self.type_slots(&f.ty).max(1);
-            if fw == 1 {
-                slot_tys.push(lower_type(self.checked, &f.ty).unwrap_or(IrType::I64));
-            } else {
-                for _ in 0..fw {
-                    slot_tys.push(IrType::I64);
-                }
-            }
-        }
         let ptr = self
             .func
             .push_inst(

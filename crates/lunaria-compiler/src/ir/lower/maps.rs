@@ -289,7 +289,9 @@ impl<'a> Lowerer<'a> {
             },
         );
 
-        let Some(hit_args) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
+        let val_slot_tys = self.slot_ir_types(val_ty);
+        let Some(hit_args) = self.emit_array_load(hit_bb, map, None, idx, key_w, &val_slot_tys)
+        else {
             return Ok(None);
         };
         self.func.set_term(
@@ -306,10 +308,8 @@ impl<'a> Lowerer<'a> {
             let out = self.func.add_block_param(merge_bb, vt);
             return Ok(Some(LoweredVal::scalar(out, val_ty.clone())));
         }
-        let mut out = Vec::with_capacity(usize::from(val_w));
-        for _ in 0..val_w {
-            out.push(self.func.add_block_param(merge_bb, IrType::I64));
-        }
+        let out: Vec<ValId> =
+            val_slot_tys.into_iter().map(|vt| self.func.add_block_param(merge_bb, vt)).collect();
         Ok(Some(LoweredVal::multi(out, val_ty.clone())))
     }
 
@@ -378,7 +378,9 @@ impl<'a> Lowerer<'a> {
                 args: miss_args,
             },
         );
-        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
+        let val_slot_tys = self.slot_ir_types(val_ty);
+        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, &val_slot_tys)
+        else {
             return Ok(None);
         };
         let hit_args = self.opt_some_in(hit_bb, val_slots, val_ty).into_slots();

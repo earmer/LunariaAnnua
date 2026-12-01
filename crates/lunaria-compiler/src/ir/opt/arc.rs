@@ -46,9 +46,45 @@ pub fn pass_arc_elision(func: &mut IrFunc) {
     }
 
     propagate_owned_merge_params(func, &dom, &mut owned);
-    let alias_parent = build_alias_map(func);
-    let live_in = compute_backward_liveness(func, &dom, &alias_parent);
-    insert_frontier_releases(func, &dom, &owned, &alias_parent, &live_in);
+    let alias_parents = build_alias_map(func, &dom, &owned);
+    let live_in = compute_backward_liveness(func, &dom, &alias_parents);
+    insert_frontier_releases(func, &dom, &owned, &alias_parents, &live_in);
+}
+
+fn block_incoming_args(func: &IrFunc, bb: BlockId) -> Vec<&[ValId]> {
+    let preds = &func.blocks[bb.0 as usize].preds;
+    let mut incoming = Vec::with_capacity(preds.len());
+    for &p in preds {
+        match &func.blocks[p.0 as usize].term {
+            Terminator::Jump {
+                target,
+                args,
+            } if *target == bb => incoming.push(args.as_slice()),
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            }
+            | Terminator::BranchCmp {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if *then_bb == bb {
+                    incoming.push(then_args.as_slice());
+                }
+                if *else_bb == bb {
+                    incoming.push(else_args.as_slice());
+                }
+            }
+            _ => {}
+        }
+    }
+    incoming
 }
 
 fn propagate_owned_merge_params(func: &IrFunc, dom: &DomTree, owned: &mut OwnedSet) {
@@ -64,37 +100,7 @@ fn propagate_owned_merge_params(func: &IrFunc, dom: &DomTree, owned: &mut OwnedS
         if block.preds.iter().any(|&p| dom.dominates(bb, p)) {
             continue;
         }
-        let mut incoming: Vec<&[ValId]> = Vec::with_capacity(block.preds.len());
-        for &p in &block.preds {
-            match &func.blocks[p.0 as usize].term {
-                Terminator::Jump {
-                    target,
-                    args,
-                } if *target == bb => incoming.push(args.as_slice()),
-                Terminator::Branch {
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                    ..
-                }
-                | Terminator::BranchCmp {
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                    ..
-                } => {
-                    if *then_bb == bb {
-                        incoming.push(then_args.as_slice());
-                    }
-                    if *else_bb == bb {
-                        incoming.push(else_args.as_slice());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let incoming = block_incoming_args(func, bb);
         if incoming.is_empty() {
             continue;
         }
@@ -276,11 +282,27 @@ fn emit_store_retains(func: &mut IrFunc, op: &InstOp, out: &mut Vec<InstId>) {
     }
 }
 
-fn build_alias_map(func: &IrFunc) -> HashMap<ValId, ValId> {
-    let mut alias_parent: HashMap<ValId, ValId> = HashMap::new();
+fn is_arc_or_str(ty: IrType) -> bool {
+    matches!(ty, IrType::ArcHandle | IrType::StrLo | IrType::StrHi)
+}
+
+fn push_alias_parent(parents: &mut HashMap<ValId, Vec<ValId>>, dst: ValId, src: ValId) -> bool {
+    if dst == src {
+        return false;
+    }
+    let list = parents.entry(dst).or_default();
+    if list.contains(&src) {
+        return false;
+    }
+    list.push(src);
+    true
+}
+
+fn build_alias_map(func: &IrFunc, dom: &DomTree, owned: &OwnedSet) -> HashMap<ValId, Vec<ValId>> {
+    let mut parents: HashMap<ValId, Vec<ValId>> = HashMap::new();
     for inst in &func.insts {
         if let Some(dst) = inst.result {
-            match inst.op {
+            match &inst.op {
                 InstOp::Copy(src)
                 | InstOp::ArraySlice {
                     arr: src,
@@ -294,13 +316,20 @@ fn build_alias_map(func: &IrFunc) -> HashMap<ValId, ValId> {
                     arr: src,
                     ..
                 } => {
-                    alias_parent.insert(dst, src);
+                    push_alias_parent(&mut parents, dst, *src);
                 }
                 InstOp::ArrayLoad {
                     arr: src,
+                    extra_dsts,
                     ..
+                } => {
+                    for v in std::iter::once(dst).chain(extra_dsts.iter().copied()) {
+                        if is_arc_or_str(func.val_types[v.0 as usize]) {
+                            push_alias_parent(&mut parents, v, *src);
+                        }
+                    }
                 }
-                | InstOp::ArrGet1 {
+                InstOp::ArrGet1 {
                     arr: src,
                     ..
                 }
@@ -319,40 +348,113 @@ fn build_alias_map(func: &IrFunc) -> HashMap<ValId, ValId> {
                 | InstOp::MapGet {
                     map: src,
                     ..
-                } if matches!(
-                    func.val_types[dst.0 as usize],
-                    IrType::ArcHandle | IrType::StrLo | IrType::StrHi
-                ) =>
-                {
-                    alias_parent.insert(dst, src);
+                } if is_arc_or_str(func.val_types[dst.0 as usize]) => {
+                    push_alias_parent(&mut parents, dst, *src);
                 }
                 _ => {}
             }
         }
     }
-    alias_parent
+
+    let mut owned_slots: HashSet<ValId> = HashSet::new();
+    let mut val_def_bb: HashMap<ValId, BlockId> = HashMap::new();
+    for &(v, def_bb) in &owned.vals {
+        owned_slots.insert(v);
+        val_def_bb.insert(v, def_bb);
+    }
+    for &([lo, hi], def_bb) in &owned.strs {
+        owned_slots.insert(lo);
+        owned_slots.insert(hi);
+        val_def_bb.insert(lo, def_bb);
+        val_def_bb.insert(hi, def_bb);
+    }
+    for &v in &owned.borrowed_params {
+        val_def_bb.insert(v, BlockId(0));
+    }
+    for &[lo, hi] in &owned.borrowed_str_params {
+        val_def_bb.insert(lo, BlockId(0));
+        val_def_bb.insert(hi, BlockId(0));
+    }
+
+    // Propagate alias roots through block parameters (e.g., hit/miss merges in map/field loads)
+    // when the borrowed container dominates the merge block.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in &dom.rpo {
+            let block = &func.blocks[bb.0 as usize];
+            if block.params.is_empty() || block.preds.is_empty() {
+                continue;
+            }
+            let incoming = block_incoming_args(func, bb);
+            for args in incoming {
+                for (i, &param) in block.params.iter().enumerate() {
+                    if owned_slots.contains(&param)
+                        || !is_arc_or_str(func.val_types[param.0 as usize])
+                    {
+                        continue;
+                    }
+                    if let Some(&arg) = args.get(i) {
+                        for root in alias_roots(arg, &parents) {
+                            if val_def_bb.get(&root).is_none_or(|&def_bb| dom.dominates(def_bb, bb))
+                                && push_alias_parent(&mut parents, param, root)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    parents
 }
 
-fn alias_root(mut v: ValId, alias_parent: &HashMap<ValId, ValId>) -> ValId {
-    let mut steps = 0;
-    while let Some(&p) = alias_parent.get(&v) {
-        if p == v || steps >= alias_parent.len() {
-            break;
-        }
-        v = p;
-        steps += 1;
+fn alias_roots(start: ValId, parents: &HashMap<ValId, Vec<ValId>>) -> Vec<ValId> {
+    if !parents.contains_key(&start) {
+        return Vec::new();
     }
-    v
+    let mut stack = vec![start];
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    while let Some(v) = stack.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        match parents.get(&v) {
+            Some(ps) if !ps.is_empty() => {
+                for &p in ps {
+                    stack.push(p);
+                }
+            }
+            _ if v != start => {
+                roots.push(v);
+            }
+            _ => {}
+        }
+    }
+    roots
 }
 
 fn compute_backward_liveness(
     func: &IrFunc,
     dom: &DomTree,
-    alias_parent: &HashMap<ValId, ValId>,
+    alias_parents: &HashMap<ValId, Vec<ValId>>,
 ) -> Vec<HashSet<ValId>> {
     let num_blocks = func.blocks.len();
     let mut defs: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
     let mut uses: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    let record_use = |v: ValId, b: usize, defs: &[HashSet<ValId>], uses: &mut [HashSet<ValId>]| {
+        if !defs[b].contains(&v) {
+            uses[b].insert(v);
+        }
+        for root in alias_roots(v, alias_parents) {
+            if !defs[b].contains(&root) {
+                uses[b].insert(root);
+            }
+        }
+    };
     for b in 0..num_blocks {
         for &p in &func.blocks[b].params {
             defs[b].insert(p);
@@ -360,11 +462,7 @@ fn compute_backward_liveness(
         for &iid in &func.blocks[b].insts {
             let inst = &func.insts[iid.0 as usize];
             regalloc::for_each_use(&inst.op, |v| {
-                for cand in [v, alias_root(v, alias_parent)] {
-                    if !defs[b].contains(&cand) {
-                        uses[b].insert(cand);
-                    }
-                }
+                record_use(v, b, &defs, &mut uses);
             });
             if let Some(r) = inst.result {
                 defs[b].insert(r);
@@ -406,11 +504,7 @@ fn compute_backward_liveness(
             }
         }
         func.blocks[b].term.for_each_use(|v| {
-            for cand in [v, alias_root(v, alias_parent)] {
-                if !defs[b].contains(&cand) {
-                    uses[b].insert(cand);
-                }
-            }
+            record_use(v, b, &defs, &mut uses);
         });
     }
 
@@ -464,7 +558,7 @@ fn insert_frontier_releases(
     func: &mut IrFunc,
     dom: &DomTree,
     owned: &OwnedSet,
-    alias_parent: &HashMap<ValId, ValId>,
+    alias_parents: &HashMap<ValId, Vec<ValId>>,
     live_in: &[HashSet<ValId>],
 ) {
     let num_blocks = func.blocks.len();
@@ -476,7 +570,9 @@ fn insert_frontier_releases(
         let mut esc = HashSet::with_capacity(args.len() * 2);
         for &v in args {
             esc.insert(v);
-            esc.insert(alias_root(v, alias_parent));
+            for root in alias_roots(v, alias_parents) {
+                esc.insert(root);
+            }
         }
         let mut ops = Vec::new();
         for &(ov, def_bb) in &owned.vals {
@@ -515,7 +611,7 @@ fn insert_frontier_releases(
                     if func.val_types[lo.0 as usize] == IrType::StrLo
                         && func.val_types[hi.0 as usize] == IrType::StrHi
                         && (owned.borrowed_str_params.contains(&[lo, hi])
-                            || alias_parent.contains_key(&lo))
+                            || alias_parents.contains_key(&lo))
                     {
                         func.push_inst(bb, None, InstOp::StrRetain([lo, hi]));
                     }

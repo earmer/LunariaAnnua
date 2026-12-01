@@ -745,6 +745,64 @@ end
     );
 }
 
+#[test]
+fn value_struct_field_access_general_exprs_and_arc_cleanup() {
+    assert_three_way(
+        r#"
+struct S
+    label: str
+    items: [..]i64
+    a: i64
+end
+fn make_s(tag: i64) -> S
+    return S{
+        label = f"dyn_heap_string_{tag}_12345678901234567890",
+        items = [tag, tag + 1],
+        a = tag * 10 + 7,
+    }
+end
+pub fn main() -> i64
+    var score: i64 = 0
+
+    var ms: [str]S = {}
+    ms["k"] = S{
+        label = f"map_str_{1}_12345678901234567890",
+        items = [10, 20],
+        a = 42,
+    }
+    if ms["k"].a == 42 and ms["miss"].a == 0 and ms["miss"].label == "" and ms.len == 1 then
+        score += 1
+    end
+    if ms["k"].label == "map_str_1_12345678901234567890" then score += 32 end
+
+    var mi: [i64]S = {}
+    mi[5] = S{
+        label = f"int_map_{5}_12345678901234567890",
+        items = [30],
+        a = 99,
+    }
+    if mi[5].a == 99 and mi[99].a == 0 and mi.len == 1 then score += 2 end
+
+    if make_s(3).a == 37 and make_s(2).label == "dyn_heap_string_2_12345678901234567890" then
+        score += 4
+    end
+
+    let arr = [
+        S{ label = "heap_allocated_slice_elem_0_1234567890", items = [1], a = 11 },
+        S{ label = "heap_allocated_slice_elem_1_1234567890", items = [2], a = 22 },
+    ]
+    let sl = arr[0..2]
+    if sl[0].a == 11 and sl[1].a == 22 then score += 8 end
+
+    let s = S{ label = "heap_allocated_paren_local_1234567890", items = [3], a = 55 }
+    if (s).a == 55 and (make_s(4)).a == 47 then score += 16 end
+
+    return score
+end
+"#,
+    );
+}
+
 // =========================================================================
 // 7. Control flow, recursion, match, precedence, named-arg eval order
 // =========================================================================
