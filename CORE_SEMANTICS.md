@@ -191,9 +191,9 @@ strategy, or diagnostic details. Each numbered step is deterministic. Where
        evaluated.
 4. Struct, array, and map literal elements are evaluated left to right in source order;
    the container is created after those evaluations.
-5. For simple assignment `target = rhs`, evaluate the right-hand side, then write the
-   target. For compound assignment `target op= rhs`, read the target, evaluate the
-   right-hand side, apply `op`, then write the target.
+5. For both simple assignment (`target = rhs`) and compound assignment (`target op= rhs`),
+   evaluate the target's base object and index expressions (if any) once left to right,
+   then evaluate `rhs`, then perform any read and operation and write the target.
 
 ## [ctrl]
 

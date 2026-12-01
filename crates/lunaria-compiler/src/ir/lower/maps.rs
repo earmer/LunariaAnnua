@@ -54,7 +54,6 @@ impl<'a> Lowerer<'a> {
         val_vals: Vec<ValId>,
     ) {
         let is_str = *key_ty == Type::Str;
-        let key_w = key_vals.len() as u8;
         let idx = self
             .func
             .push_inst(
@@ -82,6 +81,21 @@ impl<'a> Lowerer<'a> {
             )
             .1
             .unwrap();
+        self.emit_map_write_at(map, idx, missing, key_ty, key_vals, val_ty, val_vals);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_map_write_at(
+        &mut self,
+        map: ValId,
+        idx: ValId,
+        missing: ValId,
+        key_ty: &Type,
+        key_vals: Vec<ValId>,
+        val_ty: &Type,
+        val_vals: Vec<ValId>,
+    ) {
+        let key_w = key_vals.len() as u8;
         let push_bb = self.func.new_block();
         let store_bb = self.func.new_block();
         let done_bb = self.func.new_block();
@@ -189,12 +203,12 @@ impl<'a> Lowerer<'a> {
         Ok(Some(LoweredVal::scalar(map, map_ty)))
     }
 
-    fn emit_map_lookup_branch(
+    pub(super) fn emit_map_lookup_branch(
         &mut self,
         map: ValId,
         key_vals: Vec<ValId>,
         is_str: bool,
-    ) -> (ValId, BlockId, BlockId, BlockId) {
+    ) -> (ValId, ValId, BlockId, BlockId, BlockId) {
         let idx = self
             .func
             .push_inst(
@@ -235,7 +249,7 @@ impl<'a> Lowerer<'a> {
                 else_args: Vec::new(),
             },
         );
-        (idx, miss_bb, hit_bb, merge_bb)
+        (idx, missing, miss_bb, hit_bb, merge_bb)
     }
 
     pub(super) fn lower_map_index(
@@ -273,7 +287,7 @@ impl<'a> Lowerer<'a> {
         };
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
-        let (idx, miss_bb, hit_bb, merge_bb) =
+        let (idx, _, miss_bb, hit_bb, merge_bb) =
             self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
 
         let miss_args: Vec<ValId> = (0..val_w)
@@ -368,7 +382,7 @@ impl<'a> Lowerer<'a> {
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
         let opt_w = OptVal::total_slots(usize::from(val_w));
-        let (idx, miss_bb, hit_bb, merge_bb) =
+        let (idx, _, miss_bb, hit_bb, merge_bb) =
             self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
         let miss_args = self.opt_none_in(miss_bb, val_ty).into_slots();
         self.func.set_term(

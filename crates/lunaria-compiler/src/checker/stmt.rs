@@ -112,6 +112,16 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let tty = self.check_expr(target, None);
+                if matches!(*self.module(mod_id).arena.get(target), AstNode::FieldAccess { .. })
+                    && !self.is_assignable_target(target)
+                {
+                    self.err(
+                        mod_id,
+                        "E3005",
+                        "cannot assign to field of temporary value struct",
+                        span,
+                    );
+                }
                 let _ = self.check_expr(value, Some(&tty));
                 if let AstNode::Index {
                     object,
@@ -235,6 +245,30 @@ impl<'a> TypeChecker<'a> {
             }
             AstNode::Ident(sym) => self.define_var(self.sym(mod_id, sym), scrutinee_ty.clone()),
             _ => {}
+        }
+    }
+
+    fn is_assignable_target(&self, target: AstId) -> bool {
+        let mod_id = self.current_module;
+        let m = self.module(mod_id);
+        match *m.arena.get(target) {
+            AstNode::Ident(_) => true,
+            AstNode::Index {
+                object,
+                ..
+            } => matches!(
+                self.program.expr_type(mod_id, object),
+                Some(Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _) | Type::Unknown) | None
+            ),
+            AstNode::FieldAccess {
+                object,
+                ..
+            } => match self.program.expr_type(mod_id, object) {
+                Some(Type::RefStruct(_) | Type::ArenaStruct(_) | Type::Unknown) | None => true,
+                Some(Type::Struct(_)) => self.is_assignable_target(object),
+                _ => false,
+            },
+            _ => false,
         }
     }
 }

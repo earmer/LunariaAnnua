@@ -1016,10 +1016,8 @@ fn divergence_f32_same_type_rounding_cast_after_arith() {
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: simple assign a[idx()] = rhs() evaluates target index before rhs, whereas [eval.order] 5 specifies rhs then target"]
 fn divergence_simple_assign_rhs_before_target_eval_order() {
-    assert_three_way(
-        r#"
+    let src = r#"
 ref struct Log
     seq: i64
 end
@@ -1037,15 +1035,20 @@ pub fn main() -> i64
     a[idx(log, 1)] = rhs(log, 2)
     return log.seq * 100 + a[0]
 end
-"#,
-    );
+"#;
+    assert_three_way(src);
+    assert!(matches!(
+        diff_three_way(src),
+        DiffOutcome::AgreeOk {
+            bits: 1242,
+            ..
+        }
+    ));
 }
 
 #[test]
-#[ignore = "compiler/vm divergence: compound assign a[idx()] += rhs() evaluates rhs before reading target, whereas [eval.order] 5 specifies read target, eval rhs, apply op, write target"]
 fn divergence_compound_assign_target_before_rhs_eval_order() {
-    assert_three_way(
-        r#"
+    let src = r#"
 ref struct Log
     seq: i64
 end
@@ -1062,6 +1065,118 @@ pub fn main() -> i64
     let log = Log{ seq = 0 }
     a[idx(log, 1)] += rhs(log, 2)
     return log.seq * 100 + a[0]
+end
+"#;
+    assert_three_way(src);
+    assert!(matches!(
+        diff_three_way(src),
+        DiffOutcome::AgreeOk {
+            bits: 1215,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn compound_assign_maps_hit_miss_and_eval_order() {
+    let src = r#"
+ref struct Log
+    seq: i64
+end
+fn key_i(log: Log, v: i64, k: i64) -> i64
+    log.seq = log.seq * 10 + v
+    return k
+end
+fn key_s(log: Log, v: i64, k: str) -> str
+    log.seq = log.seq * 10 + v
+    return k
+end
+fn rhs_i(log: Log, v: i64, d: i64) -> i64
+    log.seq = log.seq * 10 + v
+    return d
+end
+pub fn main() -> i64
+    let log = Log{ seq = 0 }
+    var mi: [i64]i64 = { 1 = 100 }
+    mi[key_i(log, 1, 1)] += rhs_i(log, 2, 23)
+    mi[key_i(log, 3, 2)] += rhs_i(log, 4, 7)
+
+    var ms: [str]i64 = { "hit" = 50 }
+    ms[key_s(log, 5, "hit")] -= rhs_i(log, 6, 8)
+    ms[key_s(log, 7, "miss")] += rhs_i(log, 8, 9)
+
+    return log.seq * 1000000 + mi[1] * 1000 + mi[2] * 100 + ms["hit"] + ms["miss"]
+end
+"#;
+    assert_three_way(src);
+    assert!(matches!(
+        diff_three_way(src),
+        DiffOutcome::AgreeOk {
+            bits: 12345678123751,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn assign_ref_array_elem_and_map_struct_field_lvalues() {
+    assert_three_way(
+        r#"
+struct ValS
+    label: str
+    x: i64
+    y: i64
+end
+ref struct RefS
+    x: i64
+    arr: [..]i64
+    pts: [..]ValS
+end
+ref struct Log
+    seq: i64
+end
+fn step(log: Log, tag: i64, out: i64) -> i64
+    log.seq = log.seq * 10 + tag
+    return out
+end
+pub fn main() -> i64
+    let log = Log{ seq = 0 }
+    let r = RefS{
+        x = 5,
+        arr = [10, 20],
+        pts = [ValS{ label = f"elem_{0}_12345678901234567890", x = 1, y = 2 }],
+    }
+    r.arr[step(log, 1, 1)] += step(log, 2, 3)
+    r.pts[step(log, 3, 0)].x = step(log, 4, 41)
+    r.pts[0].y += 5
+
+    var mi: [i64]ValS = {
+        7 = ValS{ label = f"int_{7}_12345678901234567890", x = 10, y = 20 },
+    }
+    mi[7].x = 1
+    mi[8].x = 2
+    mi[8].y += 6
+
+    var ms: [str]ValS = {
+        "k" = ValS{ label = f"str_{9}_12345678901234567890", x = 30, y = 40 },
+    }
+    ms["k"].x = 3
+    ms["miss"].x = 4
+
+    var mr: [str]RefS = {
+        "r" = RefS{ x = 70, arr = [1], pts = [] },
+    }
+    mr["r"].x += 12
+
+    var score: i64 = 0
+    if r.arr[1] == 23 and r.pts[0].x == 41 and r.pts[0].y == 7 then score += 1 end
+    if log.seq == 1234 then score += 2 end
+    if mi[7].x == 1 and mi[7].y == 20 and mi[8].x == 2 and mi[8].y == 6 then score += 4 end
+    if ms["k"].x == 3 and ms["k"].label == "str_9_12345678901234567890" and ms["miss"].x == 4 and ms["miss"].label == "" then
+        score += 8
+    end
+    if mr["r"].x == 82 then score += 16 end
+    return score
 end
 "#,
     );

@@ -223,3 +223,28 @@ end
     assert_eq!(vm.reg(0), Some(200_000));
     assert_eq!(vm.arc_live_count(), 0);
 }
+
+#[test]
+fn arc_escaping_branch_optional_ref_str_zero_leaks() {
+    let src = r#"
+ref struct LinkTarget
+    url: str
+end
+fn make_target(cond: bool, tag: i64) -> ?LinkTarget
+    if not cond then
+        return nil
+    end
+    return LinkTarget{ url = f"https://example.com/{tag}_long_heap_url" }
+end
+pub fn main() -> i64
+    var url = ""
+    if true then
+        if make_target(true, 42) |lt| then
+            url = lt.url
+        end
+    end
+    return url.len()
+end
+"#;
+    assert_eq!(run_source(src), 36);
+}

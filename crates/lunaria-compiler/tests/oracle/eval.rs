@@ -639,8 +639,8 @@ impl<'a> Interpreter<'a> {
     ) -> Result<(), EvalError> {
         let target_ty = self.expr_ty(target).cloned();
         if op == AssignOp::Assign {
-            let rhs_raw = self.eval_expr(value, scopes)?;
             let place = self.resolve_place(target, scopes)?;
+            let rhs_raw = self.eval_expr(value, scopes)?;
             let rhs = match target_ty {
                 Some(ref tty) => self.coerce_expr(rhs_raw, value, tty)?,
                 None => rhs_raw,
