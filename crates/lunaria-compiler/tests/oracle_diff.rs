@@ -1232,3 +1232,26 @@ end
 "#,
     );
 }
+
+#[test]
+fn loop_phi_mixes_owned_and_borrowed_strings() {
+    let outcome = diff_three_way(
+        r#"
+pub fn main() -> i64
+    let arr = ["borrowed heap string"]
+    var s: str = "initial heap " + "string"
+    var t: str = arr[0]
+    var score: i64 = 0
+    for i in 0..4 do
+        if i % 2 == 0 then
+            s = arr[0]
+            t = t + "x"
+        end
+        score += s.len + t.len
+    end
+    return score + s.len + t.len
+end
+"#,
+    );
+    assert!(matches!(outcome, DiffOutcome::AgreeOk { .. }), "{outcome:?}");
+}
