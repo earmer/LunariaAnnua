@@ -1261,3 +1261,21 @@ end
     );
     assert!(matches!(outcome, DiffOutcome::AgreeOk { .. }), "{outcome:?}");
 }
+
+#[test]
+fn map_str_overwrite_does_not_leak() {
+    let outcome = diff_three_way(
+        r#"
+pub fn main() -> i64
+    var ms: [str]str = {"k" = "initial heap " + "value one"}
+    var mi: [i64]str = {1 = "initial int-key " + "value one"}
+    for i in 0..4 do
+        ms["k"] = "updated heap " + "string value"
+        mi[1] = "updated int-key " + "string value"
+    end
+    return ms["k"].len + mi[1].len
+end
+"#,
+    );
+    assert!(matches!(outcome, DiffOutcome::AgreeOk { .. }), "{outcome:?}");
+}

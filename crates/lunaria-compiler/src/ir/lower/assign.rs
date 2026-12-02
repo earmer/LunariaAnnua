@@ -2,10 +2,18 @@
 
 use lunaria_syntax::{AssignOp, AstId, AstNode};
 
+use super::maps::MapKey;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::ir::{DEF_PARAM, InstOp, IrType, ValId};
+use crate::ir::{DEF_PARAM, InstOp, IrType};
 use crate::types::Type;
+
+struct ElemFieldTarget {
+    elem_ast: AstId,
+    arr_ast: AstId,
+    idx_ast: AstId,
+    off: u8,
+}
 
 impl<'a> Lowerer<'a> {
     pub(super) fn lower_assign(
@@ -149,7 +157,7 @@ impl<'a> Lowerer<'a> {
         Ok(true)
     }
 
-    fn resolve_elem_field(&self, expr_id: AstId) -> Option<(AstId, AstId, AstId, u8)> {
+    fn resolve_elem_field(&self, expr_id: AstId) -> Option<ElemFieldTarget> {
         let AstNode::FieldAccess {
             object,
             field,
@@ -165,19 +173,31 @@ impl<'a> Lowerer<'a> {
             index: idx_ast,
         } = *self.module.arena.get(object)
         {
-            return Some((object, arr_ast, idx_ast, off));
+            return Some(ElemFieldTarget {
+                elem_ast: object,
+                arr_ast,
+                idx_ast,
+                off,
+            });
         }
-        let (elem_ast, arr_ast, idx_ast, base_off) = self.resolve_elem_field(object)?;
-        Some((elem_ast, arr_ast, idx_ast, base_off + off))
+        let mut inner = self.resolve_elem_field(object)?;
+        inner.off += off;
+        Some(inner)
     }
 
     fn lower_assign_elem_field(
         &mut self,
         target: AstId,
-        (elem_ast, arr_ast, idx_ast, off): (AstId, AstId, AstId, u8),
+        elem_field: ElemFieldTarget,
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
+        let ElemFieldTarget {
+            elem_ast,
+            arr_ast,
+            idx_ast,
+            off,
+        } = elem_field;
         let fty = self.expr_type(target);
         let arr_ty = self.expr_type(arr_ast);
         if !matches!(arr_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(..)) {
@@ -282,41 +302,21 @@ impl<'a> Lowerer<'a> {
                 if usize::from(off) + vals.len() > usize::from(self.type_slots(&val_ty).max(1)) {
                     return Ok(false);
                 }
-                self.emit_map_assignment(
+                self.emit_map_write_at(
                     arr,
-                    (&key_ty, key),
+                    MapKey {
+                        ty: &key_ty,
+                        vals: key,
+                    },
                     &val_ty,
                     Some((off, &fty)),
-                    vals,
+                    &vals,
                     compound_ty.map(|ty| (op, ty)),
                 );
             }
             _ => unreachable!(),
         }
         Ok(true)
-    }
-
-    fn emit_map_assignment(
-        &mut self,
-        map: ValId,
-        key: (&Type, Vec<ValId>),
-        val_ty: &Type,
-        field: Option<(u8, &Type)>,
-        rhs: Vec<ValId>,
-        compound: Option<(AssignOp, IrType)>,
-    ) {
-        let ty = field.map_or(val_ty, |(_, ty)| ty);
-        self.emit_map_write_at(map, key, val_ty, field, |lowerer, at| {
-            let Some((op, ir_ty)) = compound else {
-                return rhs.clone();
-            };
-            let lhs = if let Some((idx, off)) = at {
-                lowerer.emit_array_load(lowerer.cur_bb, map, None, idx, off, &[ir_ty]).unwrap()[0]
-            } else {
-                lowerer.func.push_inst(lowerer.cur_bb, Some(ir_ty), InstOp::ConstI64(0)).1.unwrap()
-            };
-            vec![lowerer.emit_assign_binop(op, lhs, rhs[0], ty, ir_ty)]
-        });
     }
 
     fn lower_assign_index(
@@ -606,12 +606,15 @@ impl<'a> Lowerer<'a> {
                     );
                     return Ok(true);
                 }
-                self.emit_map_assignment(
+                self.emit_map_write_at(
                     map,
-                    (&key_ty, kval.slots),
+                    MapKey {
+                        ty: &key_ty,
+                        vals: kval.slots,
+                    },
                     &val_ty,
                     None,
-                    vec![rhs_raw],
+                    &[rhs_raw],
                     Some((op, ir_ty)),
                 );
                 Ok(true)

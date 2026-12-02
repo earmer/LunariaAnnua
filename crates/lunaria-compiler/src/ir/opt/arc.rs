@@ -51,6 +51,9 @@ impl ArcValue {
 /// Function arguments and local container reads borrow. Each ARC block parameter
 /// owns one reference, acquired on its incoming edge.
 pub fn pass_arc_elision(func: &mut IrFunc) {
+    if !func.val_types.iter().any(|&ty| is_arc_or_str(ty)) {
+        return;
+    }
     let owned = collect_owned_and_insert_store_retains(func);
     let dom = DomTree::compute(func);
     let alias_parents = build_alias_map(func);
@@ -391,6 +394,8 @@ fn insert_frontier_ops(
 ) {
     let owned_values: HashSet<_> = owned.iter().map(|&(value, _)| value).collect();
     let edge_ops = |func: &IrFunc, bb: BlockId, target: Option<BlockId>, args: &[ValId]| {
+        // `Return` has no target block params so we inspect `args` directly; `Jump`/`Branch`
+        // edges inspect the target's params (which match `args` 1-to-1 in length and types).
         let slots = target.map_or(args, |t| &func.blocks[t.0 as usize].params);
         let live_at_target =
             |value: ArcValue| target.is_some_and(|t| value.is_live(&live_in[t.0 as usize]));
@@ -450,10 +455,52 @@ fn insert_frontier_ops(
                 mut else_bb,
                 mut else_args,
             } => {
-                let then_ops = edge_ops(func, bb, Some(then_bb), &then_args);
-                let else_ops = edge_ops(func, bb, Some(else_bb), &else_args);
-                let updated = split_ops_edge(func, then_ops, &mut then_bb, &mut then_args)
-                    | split_ops_edge(func, else_ops, &mut else_bb, &mut else_args);
+                let mut then_ops = edge_ops(func, bb, Some(then_bb), &then_args);
+                let mut else_ops = edge_ops(func, bb, Some(else_bb), &else_args);
+                let has_retain = |ops: &[InstOp]| {
+                    ops.iter().any(|op| matches!(op, InstOp::Retain(_) | InstOp::StrRetain(_)))
+                };
+                if !has_retain(&then_ops) && !has_retain(&else_ops) {
+                    let same_release = |a: &InstOp, b: &InstOp| {
+                        matches!(
+                            (a, b),
+                            (InstOp::Release(x), InstOp::Release(y)) if x == y
+                        ) || matches!(
+                            (a, b),
+                            (InstOp::StrRelease(x), InstOp::StrRelease(y)) if x == y
+                        )
+                    };
+                    let mut then_only = Vec::with_capacity(then_ops.len());
+                    for op in then_ops {
+                        if let Some(pos) = else_ops.iter().position(|e| same_release(e, &op)) {
+                            else_ops.remove(pos);
+                            func.push_inst(bb, None, op);
+                        } else {
+                            then_only.push(op);
+                        }
+                    }
+                    then_ops = then_only;
+                }
+                let distinct = then_bb != else_bb;
+                let then_single = distinct
+                    && then_bb != BlockId(0)
+                    && func.blocks[then_bb.0 as usize].preds.len() == 1;
+                let else_single = distinct
+                    && else_bb != BlockId(0)
+                    && func.blocks[else_bb.0 as usize].preds.len() == 1;
+                let updated = place_branch_edge_ops(
+                    func,
+                    then_ops,
+                    &mut then_bb,
+                    &mut then_args,
+                    then_single,
+                ) | place_branch_edge_ops(
+                    func,
+                    else_ops,
+                    &mut else_bb,
+                    &mut else_args,
+                    else_single,
+                );
                 if updated {
                     split_any = true;
                     func.set_term(
@@ -479,8 +526,26 @@ fn insert_frontier_ops(
             } => {
                 let then_ops = edge_ops(func, bb, Some(then_bb), &then_args);
                 let else_ops = edge_ops(func, bb, Some(else_bb), &else_args);
-                let updated = split_ops_edge(func, then_ops, &mut then_bb, &mut then_args)
-                    | split_ops_edge(func, else_ops, &mut else_bb, &mut else_args);
+                let distinct = then_bb != else_bb;
+                let then_single = distinct
+                    && then_bb != BlockId(0)
+                    && func.blocks[then_bb.0 as usize].preds.len() == 1;
+                let else_single = distinct
+                    && else_bb != BlockId(0)
+                    && func.blocks[else_bb.0 as usize].preds.len() == 1;
+                let updated = place_branch_edge_ops(
+                    func,
+                    then_ops,
+                    &mut then_bb,
+                    &mut then_args,
+                    then_single,
+                ) | place_branch_edge_ops(
+                    func,
+                    else_ops,
+                    &mut else_bb,
+                    &mut else_args,
+                    else_single,
+                );
                 if updated {
                     split_any = true;
                     func.set_term(
@@ -503,6 +568,32 @@ fn insert_frontier_ops(
     if split_any {
         func.recompute_preds();
     }
+}
+
+fn place_branch_edge_ops(
+    func: &mut IrFunc,
+    ops: Vec<InstOp>,
+    target: &mut BlockId,
+    args: &mut Vec<ValId>,
+    can_prepend_to_target: bool,
+) -> bool {
+    if ops.is_empty() {
+        return false;
+    }
+    if can_prepend_to_target {
+        let mut prefix = Vec::with_capacity(ops.len());
+        for op in ops {
+            let iid = InstId(func.insts.len() as u32);
+            func.insts.push(Inst {
+                result: None,
+                op,
+            });
+            prefix.push(iid);
+        }
+        func.blocks[target.0 as usize].insts.splice(0..0, prefix);
+        return false;
+    }
+    split_ops_edge(func, ops, target, args)
 }
 
 fn split_ops_edge(
