@@ -2,10 +2,18 @@
 
 use lunaria_syntax::{AssignOp, AstId, AstNode};
 
+use super::maps::MapKey;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::ir::{InstOp, IrType};
+use crate::ir::{DEF_PARAM, InstOp, IrType};
 use crate::types::Type;
+
+struct ElemFieldTarget {
+    elem_ast: AstId,
+    arr_ast: AstId,
+    idx_ast: AstId,
+    off: u8,
+}
 
 impl<'a> Lowerer<'a> {
     pub(super) fn lower_assign(
@@ -65,21 +73,16 @@ impl<'a> Lowerer<'a> {
     fn lower_assign_field(
         &mut self,
         target: AstId,
-        object: AstId,
-        field: lunaria_syntax::Symbol,
+        _object: AstId,
+        _field: lunaria_syntax::Symbol,
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
         if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(target) {
             return self.lower_assign_mem_field(target, base_ast, off, is_arena, op, value);
         }
-        if let AstNode::Index {
-            object: arr_ast,
-            index: idx_ast,
-        } = *self.module.arena.get(object)
-        {
-            return self
-                .lower_assign_elem_field(target, object, arr_ast, idx_ast, field, op, value);
+        if let Some(elem_field) = self.resolve_elem_field(target) {
+            return self.lower_assign_elem_field(target, elem_field, op, value);
         }
         let Some((oname, off)) = self.resolve_local_struct_field(target) else {
             return Ok(false);
@@ -154,37 +157,87 @@ impl<'a> Lowerer<'a> {
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn resolve_elem_field(&self, expr_id: AstId) -> Option<ElemFieldTarget> {
+        let AstNode::FieldAccess {
+            object,
+            field,
+        } = *self.module.arena.get(expr_id)
+        else {
+            return None;
+        };
+        let fname = self.module.interner.resolve(field);
+        let obj_ty = self.expr_type(object);
+        let (off, _) = self.field_offset(&obj_ty, fname)?;
+        if let AstNode::Index {
+            object: arr_ast,
+            index: idx_ast,
+        } = *self.module.arena.get(object)
+        {
+            return Some(ElemFieldTarget {
+                elem_ast: object,
+                arr_ast,
+                idx_ast,
+                off,
+            });
+        }
+        let mut inner = self.resolve_elem_field(object)?;
+        inner.off += off;
+        Some(inner)
+    }
+
     fn lower_assign_elem_field(
         &mut self,
         target: AstId,
-        object: AstId,
-        arr_ast: AstId,
-        idx_ast: AstId,
-        field: lunaria_syntax::Symbol,
+        elem_field: ElemFieldTarget,
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let fname = self.module.interner.resolve(field);
-        let elem_ty = self.expr_type(object);
-        let Some((off, slots)) = self.field_offset(&elem_ty, fname) else {
-            return Ok(false);
-        };
-        let Some(idx) = self.lower_scalar(idx_ast)? else {
-            return Ok(false);
-        };
-        let Some(rhs_raw) = self.lower_scalar(value)? else {
-            return Ok(false);
-        };
+        let ElemFieldTarget {
+            elem_ast,
+            arr_ast,
+            idx_ast,
+            off,
+        } = elem_field;
         let fty = self.expr_type(target);
-        let Some(ir_ty) = lower_type(self.checked, &fty) else {
+        let arr_ty = self.expr_type(arr_ast);
+        if !matches!(arr_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(..)) {
+            return Ok(false);
+        }
+        let Some(container) = self.lower_expr(arr_ast)? else {
             return Ok(false);
         };
-        match self.expr_type(arr_ast) {
+        let (arr, slice_meta) = match *container.slots.as_slice() {
+            [arr, meta] if matches!(arr_ty, Type::Slice(_)) => (arr, Some(meta)),
+            [arr] if !matches!(arr_ty, Type::Slice(_)) => (arr, None),
+            _ => return Ok(false),
+        };
+        let key = match &arr_ty {
+            Type::Map(key_ty, _) => self.lower_expr_as(idx_ast, key_ty)?,
+            _ => self.lower_expr(idx_ast)?.filter(|val| val.single().is_some()),
+        };
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let key = key.slots;
+
+        let (mut vals, compound_ty) = if op == AssignOp::Assign {
+            let Some(rhs) = self.lower_expr_as(value, &fty)? else {
+                return Ok(false);
+            };
+            (rhs.slots, None)
+        } else {
+            let Some(rhs) = self.lower_scalar(value)? else {
+                return Ok(false);
+            };
+            let Some(ir_ty) = lower_type(self.checked, &fty) else {
+                return Ok(false);
+            };
+            (vec![rhs], Some(ir_ty))
+        };
+
+        match arr_ty {
             Type::DynArray(_) => {
-                let Some(arr) = self.lower_scalar(arr_ast)? else {
-                    return Ok(false);
-                };
+                let slots = self.type_slots(&self.expr_type(elem_ast)).max(1);
                 let ptr = self
                     .func
                     .push_inst(
@@ -192,15 +245,13 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::Ptr),
                         InstOp::ElemAddr {
                             arr,
-                            idx,
+                            idx: key[0],
                             stride_slots: slots,
                         },
                     )
                     .1
                     .unwrap();
-                let rhs = if op == AssignOp::Assign {
-                    rhs_raw
-                } else {
+                if let Some(ir_ty) = compound_ty {
                     let lhs = self
                         .func
                         .push_inst(
@@ -213,58 +264,59 @@ impl<'a> Lowerer<'a> {
                         )
                         .1
                         .unwrap();
-                    self.emit_assign_binop(op, lhs, rhs_raw, &fty, ir_ty)
-                };
-                self.func.push_inst(
-                    self.cur_bb,
-                    None,
-                    InstOp::StoreOff {
-                        ptr,
-                        slot_off: off,
-                        val: rhs,
-                    },
-                );
-                Ok(true)
+                    vals[0] = self.emit_assign_binop(op, lhs, vals[0], &fty, ir_ty);
+                }
+                for (i, val) in vals.into_iter().enumerate() {
+                    self.func.push_inst(
+                        self.cur_bb,
+                        None,
+                        InstOp::StoreOff {
+                            ptr,
+                            slot_off: off + i as u8,
+                            val,
+                        },
+                    );
+                }
             }
             Type::Slice(_) => {
-                let Some(sv) = self.lower_expr(arr_ast)? else {
-                    return Ok(false);
-                };
-                let rhs = if op == AssignOp::Assign {
-                    rhs_raw
-                } else {
+                let idx = key[0];
+                if let Some(ir_ty) = compound_ty {
                     let lhs = self
-                        .func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(ir_ty),
-                            InstOp::ArrayLoad {
-                                arr: sv.slots[0],
-                                slice_meta: Some(sv.slots[1]),
-                                idx,
-                                offset: off,
-                                extra_dsts: Vec::new(),
-                            },
-                        )
-                        .1
-                        .unwrap();
-                    self.emit_assign_binop(op, lhs, rhs_raw, &fty, ir_ty)
-                };
+                        .emit_array_load(self.cur_bb, arr, slice_meta, idx, off, &[ir_ty])
+                        .unwrap()[0];
+                    vals[0] = self.emit_assign_binop(op, lhs, vals[0], &fty, ir_ty);
+                }
                 self.func.push_inst(
                     self.cur_bb,
                     None,
                     InstOp::ArrayStore {
-                        arr: sv.slots[0],
-                        slice_meta: Some(sv.slots[1]),
+                        arr,
+                        slice_meta,
                         idx,
                         offset: off,
-                        vals: vec![rhs],
+                        vals,
                     },
                 );
-                Ok(true)
             }
-            _ => Ok(false),
+            Type::Map(key_ty, val_ty) => {
+                if usize::from(off) + vals.len() > usize::from(self.type_slots(&val_ty).max(1)) {
+                    return Ok(false);
+                }
+                self.emit_map_write_at(
+                    arr,
+                    MapKey {
+                        ty: &key_ty,
+                        vals: key,
+                    },
+                    &val_ty,
+                    Some((off, &fty)),
+                    &vals,
+                    compound_ty.map(|ty| (op, ty)),
+                );
+            }
+            _ => unreachable!(),
         }
+        Ok(true)
     }
 
     fn lower_assign_index(
@@ -438,19 +490,19 @@ impl<'a> Lowerer<'a> {
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let Some(rhs_raw) = self.lower_scalar(value)? else {
-            return Ok(false);
-        };
         let ty = self.expr_type(target);
         let Some(ir_ty) = lower_type(self.checked, &ty) else {
-            return Ok(false);
-        };
-        let Some(idx) = self.lower_scalar(index)? else {
             return Ok(false);
         };
         match self.expr_type(object) {
             Type::DynArray(_) => {
                 let Some(arr) = self.lower_scalar(object)? else {
+                    return Ok(false);
+                };
+                let Some(idx) = self.lower_scalar(index)? else {
+                    return Ok(false);
+                };
+                let Some(rhs_raw) = self.lower_scalar(value)? else {
                     return Ok(false);
                 };
                 let lhs = self
@@ -481,6 +533,12 @@ impl<'a> Lowerer<'a> {
                 let Some(sv) = self.lower_expr(object)? else {
                     return Ok(false);
                 };
+                let Some(idx) = self.lower_scalar(index)? else {
+                    return Ok(false);
+                };
+                let Some(rhs_raw) = self.lower_scalar(value)? else {
+                    return Ok(false);
+                };
                 let lhs = self
                     .func
                     .push_inst(
@@ -507,6 +565,57 @@ impl<'a> Lowerer<'a> {
                         offset: 0,
                         vals: vec![rhs],
                     },
+                );
+                Ok(true)
+            }
+            Type::Map(key_ty, val_ty) => {
+                let Some(map) = self.lower_scalar(object)? else {
+                    return Ok(false);
+                };
+                let Some(kval) = self.lower_expr_as(index, &key_ty)? else {
+                    return Ok(false);
+                };
+                let Some(rhs_raw) = self.lower_scalar(value)? else {
+                    return Ok(false);
+                };
+                if key_ty.is_int()
+                    && (val_ty.is_int() || val_ty.is_float() || *val_ty == Type::Bool)
+                {
+                    let key = kval.slots[0];
+                    let found_val = self.func.new_val(IrType::Bool, DEF_PARAM);
+                    let (iid, res) = self.func.push_inst(
+                        self.cur_bb,
+                        Some(ir_ty),
+                        InstOp::MapGet {
+                            map,
+                            key,
+                            found_val,
+                        },
+                    );
+                    self.func.val_defs[found_val.0 as usize] = iid;
+                    let lhs = res.unwrap();
+                    let rhs = self.emit_assign_binop(op, lhs, rhs_raw, &ty, ir_ty);
+                    self.func.push_inst(
+                        self.cur_bb,
+                        None,
+                        InstOp::MapInsert {
+                            map,
+                            key,
+                            val: rhs,
+                        },
+                    );
+                    return Ok(true);
+                }
+                self.emit_map_write_at(
+                    map,
+                    MapKey {
+                        ty: &key_ty,
+                        vals: kval.slots,
+                    },
+                    &val_ty,
+                    None,
+                    &[rhs_raw],
+                    Some((op, ir_ty)),
                 );
                 Ok(true)
             }

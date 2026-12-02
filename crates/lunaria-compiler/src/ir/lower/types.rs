@@ -87,6 +87,36 @@ impl<'a> Lowerer<'a> {
         slots_of(self.checked, ty).unwrap_or(1).min(usize::from(u8::MAX)) as u8
     }
 
+    /// Flattens a lowered value type into exact per-slot [`IrType`]s so multi-slot
+    /// `ArrayLoad` destinations and merge block parameters preserve `ArcHandle`/`StrLo`/`StrHi`.
+    pub(super) fn slot_ir_types(&self, ty: &Type) -> Vec<IrType> {
+        match ty {
+            Type::Str => vec![IrType::StrLo, IrType::StrHi],
+            Type::Slice(_) => vec![IrType::ArcHandle, IrType::I64],
+            Type::Struct(id) => {
+                let Some(s) = self.checked.get_struct(*id) else {
+                    return vec![IrType::I64];
+                };
+                let mut out = Vec::new();
+                for f in &s.fields {
+                    out.extend(self.slot_ir_types(&f.ty));
+                }
+                if out.is_empty() {
+                    out.push(IrType::I64);
+                }
+                out
+            }
+            _ => {
+                let w = usize::from(self.type_slots(ty).max(1));
+                if w == 1 {
+                    vec![lower_type(self.checked, ty).unwrap_or(IrType::I64)]
+                } else {
+                    vec![IrType::I64; w]
+                }
+            }
+        }
+    }
+
     pub(super) fn shift_drop_masks(arc: u64, str_: u64, shift: u32) -> Option<(u64, u64)> {
         let fits = |m: u64| m == 0 || (shift < 64 && (64 - m.leading_zeros()) + shift <= 64);
         (fits(arc) && fits(str_))

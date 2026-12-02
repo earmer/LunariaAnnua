@@ -249,3 +249,17 @@ fn duplicate_and_unknown_named_arguments_rejected() {
             .any(|d| d.code == "E3002" && d.message.contains("unknown parameter name `z`"))
     );
 }
+
+#[test]
+fn temporary_value_struct_field_assignment_rejected() {
+    assert_compile_err_code(
+        "temp_struct_call_field_assign",
+        "struct Pt\n    x: i64\nend\nfn make_pt() -> Pt\n    return Pt { x = 1 }\nend\npub fn main() -> i64\n    make_pt().x = 2\n    return 0\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "temp_struct_lit_field_assign",
+        "struct Pt\n    x: i64\nend\npub fn main() -> i64\n    Pt { x = 1 }.x = 2\n    return 0\nend\n",
+        "E3005",
+    );
+}

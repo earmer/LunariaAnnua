@@ -1,12 +1,17 @@
 //! Map lowering (`MapNew`, `MapLit`, `MapFind`/`MapGet`, `m.get(k)`, general map insert, map index assign).
 
-use lunaria_syntax::{AstId, AstNode, AstRange};
+use lunaria_syntax::{AssignOp, AstId, AstNode, AstRange};
 
 use super::opt_val::OptVal;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
 use crate::ir::{BlockId, CmpOp, DEF_PARAM, InstOp, IrType, Terminator, ValId};
 use crate::types::Type;
+
+pub(super) struct MapKey<'a> {
+    pub ty: &'a Type,
+    pub vals: Vec<ValId>,
+}
 
 impl<'a> Lowerer<'a> {
     pub(super) fn emit_new_map(&mut self, key_ty: &Type, val_ty: &Type) -> Result<ValId, String> {
@@ -53,55 +58,53 @@ impl<'a> Lowerer<'a> {
         val_ty: &Type,
         val_vals: Vec<ValId>,
     ) {
-        let is_str = *key_ty == Type::Str;
-        let key_w = key_vals.len() as u8;
-        let idx = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::I64),
-                InstOp::MapFind {
-                    map,
-                    key_vals: key_vals.clone(),
-                    is_str,
-                },
-            )
-            .1
-            .unwrap();
-        let neg1 = self.emit_const_i64(-1);
-        let missing = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: CmpOp::Eq,
-                    lhs: idx,
-                    rhs: neg1,
-                },
-            )
-            .1
-            .unwrap();
-        let push_bb = self.func.new_block();
-        let store_bb = self.func.new_block();
-        let done_bb = self.func.new_block();
-        self.func.set_term(
-            self.cur_bb,
-            Terminator::Branch {
-                cond: missing,
-                then_bb: push_bb,
-                then_args: Vec::new(),
-                else_bb: store_bb,
-                else_args: Vec::new(),
+        self.emit_map_write_at(
+            map,
+            MapKey {
+                ty: key_ty,
+                vals: key_vals,
             },
+            val_ty,
+            None,
+            &val_vals,
+            None,
         );
-        self.cur_bb = push_bb;
-        self.emit_str_retains(key_ty, &key_vals);
-        self.emit_str_retains(val_ty, &val_vals);
-        let mut entry = key_vals;
-        entry.extend_from_slice(&val_vals);
+    }
+
+    pub(super) fn emit_map_write_at(
+        &mut self,
+        map: ValId,
+        key: MapKey<'_>,
+        val_ty: &Type,
+        field: Option<(u8, &Type)>,
+        rhs: &[ValId],
+        compound: Option<(AssignOp, IrType)>,
+    ) {
+        let (off, ty) = field.unwrap_or((0, val_ty));
+        let val_width = usize::from(self.type_slots(val_ty).max(1));
+        let field_off = key.vals.len() as u8 + off;
+        let (idx, miss_bb, hit_bb, done_bb) =
+            self.emit_map_lookup_branch(map, key.vals.clone(), *key.ty == Type::Str);
+
+        // Miss path: insert a new `[key..., value...]` entry (zero-padding sibling fields if partial).
+        self.cur_bb = miss_bb;
+        let miss_vals = if let Some((op, ir_ty)) = compound {
+            let zero = self.func.push_inst(miss_bb, Some(ir_ty), InstOp::ConstI64(0)).1.unwrap();
+            vec![self.emit_assign_binop(op, zero, rhs[0], ty, ir_ty)]
+        } else {
+            rhs.to_vec()
+        };
+        self.emit_str_retains(key.ty, &key.vals);
+        self.emit_str_retains(ty, &miss_vals);
+        let mut entry = key.vals;
+        let end = usize::from(off) + miss_vals.len();
+        entry.extend((0..off).map(|_| self.emit_const_i64(0)));
+        entry.extend(miss_vals);
+        if end < val_width {
+            entry.extend((end..val_width).map(|_| self.emit_const_i64(0)));
+        }
         self.func.push_inst(
-            push_bb,
+            miss_bb,
             None,
             InstOp::ArrayPush {
                 arr: map,
@@ -109,32 +112,49 @@ impl<'a> Lowerer<'a> {
             },
         );
         self.func.set_term(
-            push_bb,
+            miss_bb,
             Terminator::Jump {
                 target: done_bb,
                 args: Vec::new(),
             },
         );
-        self.cur_bb = store_bb;
-        self.emit_str_retains(val_ty, &val_vals);
+
+        // Hit path: update the target slots in-place, releasing any overwritten string after storing.
+        self.cur_bb = hit_bb;
+        let hit_vals = if let Some((op, ir_ty)) = compound {
+            let lhs = self.emit_array_load(hit_bb, map, None, idx, field_off, &[ir_ty]).unwrap()[0];
+            vec![self.emit_assign_binop(op, lhs, rhs[0], ty, ir_ty)]
+        } else {
+            rhs.to_vec()
+        };
+        let old_str = if *ty == Type::Str {
+            self.emit_array_load(hit_bb, map, None, idx, field_off, &[IrType::StrLo, IrType::StrHi])
+        } else {
+            None
+        };
+        self.emit_str_retains(ty, &hit_vals);
         self.func.push_inst(
-            store_bb,
+            hit_bb,
             None,
             InstOp::ArrayStore {
                 arr: map,
                 slice_meta: None,
                 idx,
-                offset: key_w,
-                vals: val_vals,
+                offset: field_off,
+                vals: hit_vals,
             },
         );
+        if let Some(old) = old_str {
+            self.func.push_inst(hit_bb, None, InstOp::StrRelease([old[0], old[1]]));
+        }
         self.func.set_term(
-            store_bb,
+            hit_bb,
             Terminator::Jump {
                 target: done_bb,
                 args: Vec::new(),
             },
         );
+
         self.cur_bb = done_bb;
     }
 
@@ -189,7 +209,7 @@ impl<'a> Lowerer<'a> {
         Ok(Some(LoweredVal::scalar(map, map_ty)))
     }
 
-    fn emit_map_lookup_branch(
+    pub(super) fn emit_map_lookup_branch(
         &mut self,
         map: ValId,
         key_vals: Vec<ValId>,
@@ -289,7 +309,9 @@ impl<'a> Lowerer<'a> {
             },
         );
 
-        let Some(hit_args) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
+        let val_slot_tys = self.slot_ir_types(val_ty);
+        let Some(hit_args) = self.emit_array_load(hit_bb, map, None, idx, key_w, &val_slot_tys)
+        else {
             return Ok(None);
         };
         self.func.set_term(
@@ -306,10 +328,8 @@ impl<'a> Lowerer<'a> {
             let out = self.func.add_block_param(merge_bb, vt);
             return Ok(Some(LoweredVal::scalar(out, val_ty.clone())));
         }
-        let mut out = Vec::with_capacity(usize::from(val_w));
-        for _ in 0..val_w {
-            out.push(self.func.add_block_param(merge_bb, IrType::I64));
-        }
+        let out: Vec<ValId> =
+            val_slot_tys.into_iter().map(|vt| self.func.add_block_param(merge_bb, vt)).collect();
         Ok(Some(LoweredVal::multi(out, val_ty.clone())))
     }
 
@@ -378,7 +398,9 @@ impl<'a> Lowerer<'a> {
                 args: miss_args,
             },
         );
-        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, val_w) else {
+        let val_slot_tys = self.slot_ir_types(val_ty);
+        let Some(val_slots) = self.emit_array_load(hit_bb, map, None, idx, key_w, &val_slot_tys)
+        else {
             return Ok(None);
         };
         let hit_args = self.opt_some_in(hit_bb, val_slots, val_ty).into_slots();

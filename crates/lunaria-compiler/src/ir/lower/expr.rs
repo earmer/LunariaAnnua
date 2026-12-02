@@ -351,7 +351,16 @@ impl<'a> Lowerer<'a> {
                         .collect();
                     return Ok(Some(LoweredVal::multi(out, field_ty)));
                 }
-                Ok(None)
+                // General fallback for arbitrary value-struct expressions (`mv["k"].a`, `get_struct().a`, `arr_slice[0].a`, `(s).a`).
+                let Some(lv) = self.lower_expr(object)? else {
+                    return Ok(None);
+                };
+                let start = usize::from(off);
+                let end = start + usize::from(w);
+                if end > lv.slots.len() {
+                    return Ok(None);
+                }
+                Ok(Some(LoweredVal::multi(lv.slots[start..end].to_vec(), field_ty)))
             }
         }
     }

@@ -221,9 +221,11 @@ static inline int eval_cast(uint64_t raw, uint8_t kind, uint64_t *out) {
         case CAST_INT_TO_BOOL:
             *out = (raw != 0u) ? 1u : 0u;
             return 1;
-        case CAST_F64_TO_BOOL:
-            *out = (bits_to_f64(raw) != 0.0) ? 1u : 0u;
+        case CAST_F64_TO_BOOL: {
+            double v = bits_to_f64(raw);
+            *out = (v == v && v != 0.0) ? 1u : 0u;
             return 1;
+        }
         default:
             return 0;
     }

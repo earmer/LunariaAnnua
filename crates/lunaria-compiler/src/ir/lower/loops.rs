@@ -508,7 +508,15 @@ impl<'a> Lowerer<'a> {
                         .unwrap();
                     self.env.insert(binding_name.clone(), LoweredVal::scalar(v, elem_ty));
                 } else {
-                    let vs = self.emit_array_load(body_bb, arr, slice_meta, slot_val, 0, slots)?;
+                    let elem_slot_tys = self.slot_ir_types(&elem_ty);
+                    let vs = self.emit_array_load(
+                        body_bb,
+                        arr,
+                        slice_meta,
+                        slot_val,
+                        0,
+                        &elem_slot_tys,
+                    )?;
                     self.env.insert(binding_name.clone(), LoweredVal::multi(vs, elem_ty));
                 }
                 Some((Some(binding_name), None))
@@ -520,11 +528,13 @@ impl<'a> Lowerer<'a> {
                 val_binding,
             } => {
                 let key_w = self.type_slots(&key_ty).max(1);
-                let kvs = self.emit_array_load(body_bb, map, None, slot_val, 0, key_w)?;
+                let key_slot_tys = self.slot_ir_types(&key_ty);
+                let kvs = self.emit_array_load(body_bb, map, None, slot_val, 0, &key_slot_tys)?;
                 self.env.insert(key_name.clone(), LoweredVal::multi(kvs, key_ty));
                 let val_name = if let Some((vname, val_ty)) = val_binding {
-                    let val_w = self.type_slots(&val_ty).max(1);
-                    let vvs = self.emit_array_load(body_bb, map, None, slot_val, key_w, val_w)?;
+                    let val_slot_tys = self.slot_ir_types(&val_ty);
+                    let vvs =
+                        self.emit_array_load(body_bb, map, None, slot_val, key_w, &val_slot_tys)?;
                     self.env.insert(vname.clone(), LoweredVal::multi(vvs, val_ty));
                     Some(vname)
                 } else {
