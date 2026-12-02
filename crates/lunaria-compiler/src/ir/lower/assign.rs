@@ -4,7 +4,7 @@ use lunaria_syntax::{AssignOp, AstId, AstNode};
 
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::ir::{DEF_PARAM, InstOp, IrType, Terminator, ValId};
+use crate::ir::{DEF_PARAM, InstOp, IrType, ValId};
 use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
@@ -73,9 +73,8 @@ impl<'a> Lowerer<'a> {
         if let Some((base_ast, off, is_arena)) = self.resolve_mem_field(target) {
             return self.lower_assign_mem_field(target, base_ast, off, is_arena, op, value);
         }
-        if let Some((elem_ast, arr_ast, idx_ast, off)) = self.resolve_elem_field(target) {
-            return self
-                .lower_assign_elem_field(target, elem_ast, arr_ast, idx_ast, off, op, value);
+        if let Some(elem_field) = self.resolve_elem_field(target) {
+            return self.lower_assign_elem_field(target, elem_field, op, value);
         }
         let Some((oname, off)) = self.resolve_local_struct_field(target) else {
             return Ok(false);
@@ -172,64 +171,53 @@ impl<'a> Lowerer<'a> {
         Some((elem_ast, arr_ast, idx_ast, base_off + off))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_assign_elem_field(
         &mut self,
         target: AstId,
-        elem_ast: AstId,
-        arr_ast: AstId,
-        idx_ast: AstId,
-        off: u8,
+        (elem_ast, arr_ast, idx_ast, off): (AstId, AstId, AstId, u8),
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let elem_ty = self.expr_type(elem_ast);
-        let slots = self.type_slots(&elem_ty).max(1);
         let fty = self.expr_type(target);
-        match self.expr_type(arr_ast) {
+        let arr_ty = self.expr_type(arr_ast);
+        if !matches!(arr_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(..)) {
+            return Ok(false);
+        }
+        let Some(container) = self.lower_expr(arr_ast)? else {
+            return Ok(false);
+        };
+        let (arr, slice_meta) = match *container.slots.as_slice() {
+            [arr, meta] if matches!(arr_ty, Type::Slice(_)) => (arr, Some(meta)),
+            [arr] if !matches!(arr_ty, Type::Slice(_)) => (arr, None),
+            _ => return Ok(false),
+        };
+        let key = match &arr_ty {
+            Type::Map(key_ty, _) => self.lower_expr_as(idx_ast, key_ty)?,
+            _ => self.lower_expr(idx_ast)?.filter(|val| val.single().is_some()),
+        };
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let key = key.slots;
+
+        let (mut vals, compound_ty) = if op == AssignOp::Assign {
+            let Some(rhs) = self.lower_expr_as(value, &fty)? else {
+                return Ok(false);
+            };
+            (rhs.slots, None)
+        } else {
+            let Some(rhs) = self.lower_scalar(value)? else {
+                return Ok(false);
+            };
+            let Some(ir_ty) = lower_type(self.checked, &fty) else {
+                return Ok(false);
+            };
+            (vec![rhs], Some(ir_ty))
+        };
+
+        match arr_ty {
             Type::DynArray(_) => {
-                let Some(arr) = self.lower_scalar(arr_ast)? else {
-                    return Ok(false);
-                };
-                let Some(idx) = self.lower_scalar(idx_ast)? else {
-                    return Ok(false);
-                };
-                if op == AssignOp::Assign {
-                    let Some(rhs) = self.lower_expr_as(value, &fty)? else {
-                        return Ok(false);
-                    };
-                    let ptr = self
-                        .func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(IrType::Ptr),
-                            InstOp::ElemAddr {
-                                arr,
-                                idx,
-                                stride_slots: slots,
-                            },
-                        )
-                        .1
-                        .unwrap();
-                    for (i, v) in rhs.slots.into_iter().enumerate() {
-                        self.func.push_inst(
-                            self.cur_bb,
-                            None,
-                            InstOp::StoreOff {
-                                ptr,
-                                slot_off: off + i as u8,
-                                val: v,
-                            },
-                        );
-                    }
-                    return Ok(true);
-                }
-                let Some(rhs_raw) = self.lower_scalar(value)? else {
-                    return Ok(false);
-                };
-                let Some(ir_ty) = lower_type(self.checked, &fty) else {
-                    return Ok(false);
-                };
+                let slots = self.type_slots(&self.expr_type(elem_ast)).max(1);
                 let ptr = self
                     .func
                     .push_inst(
@@ -237,232 +225,98 @@ impl<'a> Lowerer<'a> {
                         Some(IrType::Ptr),
                         InstOp::ElemAddr {
                             arr,
-                            idx,
+                            idx: key[0],
                             stride_slots: slots,
                         },
                     )
                     .1
                     .unwrap();
-                let lhs = self
-                    .func
-                    .push_inst(
-                        self.cur_bb,
-                        Some(ir_ty),
-                        InstOp::LoadOff {
-                            ptr,
-                            slot_off: off,
-                        },
-                    )
-                    .1
-                    .unwrap();
-                let rhs = self.emit_assign_binop(op, lhs, rhs_raw, &fty, ir_ty);
-                self.func.push_inst(
-                    self.cur_bb,
-                    None,
-                    InstOp::StoreOff {
-                        ptr,
-                        slot_off: off,
-                        val: rhs,
-                    },
-                );
-                Ok(true)
-            }
-            Type::Slice(_) => {
-                let Some(sv) = self.lower_expr(arr_ast)? else {
-                    return Ok(false);
-                };
-                let Some(idx) = self.lower_scalar(idx_ast)? else {
-                    return Ok(false);
-                };
-                if op == AssignOp::Assign {
-                    let Some(rhs) = self.lower_expr_as(value, &fty)? else {
-                        return Ok(false);
-                    };
+                if let Some(ir_ty) = compound_ty {
+                    let lhs = self
+                        .func
+                        .push_inst(
+                            self.cur_bb,
+                            Some(ir_ty),
+                            InstOp::LoadOff {
+                                ptr,
+                                slot_off: off,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    vals[0] = self.emit_assign_binop(op, lhs, vals[0], &fty, ir_ty);
+                }
+                for (i, val) in vals.into_iter().enumerate() {
                     self.func.push_inst(
                         self.cur_bb,
                         None,
-                        InstOp::ArrayStore {
-                            arr: sv.slots[0],
-                            slice_meta: Some(sv.slots[1]),
-                            idx,
-                            offset: off,
-                            vals: rhs.slots,
+                        InstOp::StoreOff {
+                            ptr,
+                            slot_off: off + i as u8,
+                            val,
                         },
                     );
-                    return Ok(true);
                 }
-                let Some(rhs_raw) = self.lower_scalar(value)? else {
-                    return Ok(false);
-                };
-                let Some(ir_ty) = lower_type(self.checked, &fty) else {
-                    return Ok(false);
-                };
-                let lhs = self
-                    .func
-                    .push_inst(
-                        self.cur_bb,
-                        Some(ir_ty),
-                        InstOp::ArrayLoad {
-                            arr: sv.slots[0],
-                            slice_meta: Some(sv.slots[1]),
-                            idx,
-                            offset: off,
-                            extra_dsts: Vec::new(),
-                        },
-                    )
-                    .1
-                    .unwrap();
-                let rhs = self.emit_assign_binop(op, lhs, rhs_raw, &fty, ir_ty);
+            }
+            Type::Slice(_) => {
+                let idx = key[0];
+                if let Some(ir_ty) = compound_ty {
+                    let lhs = self
+                        .emit_array_load(self.cur_bb, arr, slice_meta, idx, off, &[ir_ty])
+                        .unwrap()[0];
+                    vals[0] = self.emit_assign_binop(op, lhs, vals[0], &fty, ir_ty);
+                }
                 self.func.push_inst(
                     self.cur_bb,
                     None,
                     InstOp::ArrayStore {
-                        arr: sv.slots[0],
-                        slice_meta: Some(sv.slots[1]),
+                        arr,
+                        slice_meta,
                         idx,
                         offset: off,
-                        vals: vec![rhs],
+                        vals,
                     },
                 );
-                Ok(true)
             }
             Type::Map(key_ty, val_ty) => {
-                let Some(map) = self.lower_scalar(arr_ast)? else {
+                if usize::from(off) + vals.len() > usize::from(self.type_slots(&val_ty).max(1)) {
                     return Ok(false);
-                };
-                let Some(kval) = self.lower_expr_as(idx_ast, &key_ty)? else {
-                    return Ok(false);
-                };
-                let (rhs_slots, ir_ty) = if op == AssignOp::Assign {
-                    let Some(rhs) = self.lower_expr_as(value, &fty)? else {
-                        return Ok(false);
-                    };
-                    (rhs.slots, IrType::I64)
-                } else {
-                    let Some(rhs_raw) = self.lower_scalar(value)? else {
-                        return Ok(false);
-                    };
-                    let Some(ir_ty) = lower_type(self.checked, &fty) else {
-                        return Ok(false);
-                    };
-                    (vec![rhs_raw], ir_ty)
-                };
-                let key_w = self.type_slots(&key_ty);
-                let val_w = self.type_slots(&val_ty).max(1) as usize;
-                let (idx, _, miss_bb, hit_bb, done_bb) =
-                    self.emit_map_lookup_branch(map, kval.slots.clone(), *key_ty == Type::Str);
-
-                // Miss path: push a zero-initialized struct entry with the assigned field applied.
-                self.cur_bb = miss_bb;
-                let start = usize::from(off);
-                let mut miss_entry = Vec::with_capacity(kval.slots.len() + val_w);
-                miss_entry.extend_from_slice(&kval.slots);
-                let mut struct_slots: Vec<ValId> =
-                    (0..val_w).map(|_| self.emit_const_i64(0)).collect();
-                if op == AssignOp::Assign {
-                    if start + rhs_slots.len() > struct_slots.len() {
-                        return Ok(false);
-                    }
-                    for (i, &v) in rhs_slots.iter().enumerate() {
-                        struct_slots[start + i] = v;
-                    }
-                } else {
-                    if start >= struct_slots.len() {
-                        return Ok(false);
-                    }
-                    struct_slots[start] =
-                        self.emit_assign_binop(op, struct_slots[start], rhs_slots[0], &fty, ir_ty);
                 }
-                self.emit_str_retains(&key_ty, &kval.slots);
-                self.emit_str_retains(&fty, &struct_slots[start..start + rhs_slots.len()]);
-                miss_entry.extend(struct_slots);
-                self.func.push_inst(
-                    miss_bb,
-                    None,
-                    InstOp::ArrayPush {
-                        arr: map,
-                        vals: miss_entry,
-                    },
+                self.emit_map_assignment(
+                    arr,
+                    (&key_ty, key),
+                    &val_ty,
+                    Some((off, &fty)),
+                    vals,
+                    compound_ty.map(|ty| (op, ty)),
                 );
-                self.func.set_term(
-                    miss_bb,
-                    Terminator::Jump {
-                        target: done_bb,
-                        args: Vec::new(),
-                    },
-                );
-
-                // Hit path: update only the targeted field slots in place so sibling `str`/`ARC`
-                // fields keep their existing refcounts untouched.
-                self.cur_bb = hit_bb;
-                let field_off = key_w + off;
-                let store_vals = if op == AssignOp::Assign {
-                    if fty == Type::Str {
-                        let old = self.emit_array_load(
-                            hit_bb,
-                            map,
-                            None,
-                            idx,
-                            field_off,
-                            &[IrType::StrLo, IrType::StrHi],
-                        );
-                        self.emit_str_retains(&fty, &rhs_slots);
-                        self.func.push_inst(
-                            hit_bb,
-                            None,
-                            InstOp::ArrayStore {
-                                arr: map,
-                                slice_meta: None,
-                                idx,
-                                offset: field_off,
-                                vals: rhs_slots,
-                            },
-                        );
-                        if let Some(old_slots) = old {
-                            self.func.push_inst(
-                                hit_bb,
-                                None,
-                                InstOp::StrRelease([old_slots[0], old_slots[1]]),
-                            );
-                        }
-                        None
-                    } else {
-                        Some(rhs_slots)
-                    }
-                } else {
-                    let Some(lhs_vals) =
-                        self.emit_array_load(hit_bb, map, None, idx, field_off, &[ir_ty])
-                    else {
-                        return Ok(false);
-                    };
-                    Some(vec![self.emit_assign_binop(op, lhs_vals[0], rhs_slots[0], &fty, ir_ty)])
-                };
-                if let Some(vals) = store_vals {
-                    self.func.push_inst(
-                        hit_bb,
-                        None,
-                        InstOp::ArrayStore {
-                            arr: map,
-                            slice_meta: None,
-                            idx,
-                            offset: field_off,
-                            vals,
-                        },
-                    );
-                }
-                self.func.set_term(
-                    hit_bb,
-                    Terminator::Jump {
-                        target: done_bb,
-                        args: Vec::new(),
-                    },
-                );
-
-                self.cur_bb = done_bb;
-                Ok(true)
             }
-            _ => Ok(false),
+            _ => unreachable!(),
         }
+        Ok(true)
+    }
+
+    fn emit_map_assignment(
+        &mut self,
+        map: ValId,
+        key: (&Type, Vec<ValId>),
+        val_ty: &Type,
+        field: Option<(u8, &Type)>,
+        rhs: Vec<ValId>,
+        compound: Option<(AssignOp, IrType)>,
+    ) {
+        let ty = field.map_or(val_ty, |(_, ty)| ty);
+        self.emit_map_write_at(map, key, val_ty, field, |lowerer, at| {
+            let Some((op, ir_ty)) = compound else {
+                return rhs.clone();
+            };
+            let lhs = if let Some((idx, off)) = at {
+                lowerer.emit_array_load(lowerer.cur_bb, map, None, idx, off, &[ir_ty]).unwrap()[0]
+            } else {
+                lowerer.func.push_inst(lowerer.cur_bb, Some(ir_ty), InstOp::ConstI64(0)).1.unwrap()
+            };
+            vec![lowerer.emit_assign_binop(op, lhs, rhs[0], ty, ir_ty)]
+        });
     }
 
     fn lower_assign_index(
@@ -752,38 +606,14 @@ impl<'a> Lowerer<'a> {
                     );
                     return Ok(true);
                 }
-                let key_w = self.type_slots(&key_ty);
-                let val_slot_tys = self.slot_ir_types(&val_ty);
-                let (idx, missing, miss_bb, hit_bb, merge_bb) =
-                    self.emit_map_lookup_branch(map, kval.slots.clone(), *key_ty == Type::Str);
-
-                let miss_val =
-                    self.func.push_inst(miss_bb, Some(ir_ty), InstOp::ConstI64(0)).1.unwrap();
-                self.func.set_term(
-                    miss_bb,
-                    Terminator::Jump {
-                        target: merge_bb,
-                        args: vec![miss_val],
-                    },
+                self.emit_map_assignment(
+                    map,
+                    (&key_ty, kval.slots),
+                    &val_ty,
+                    None,
+                    vec![rhs_raw],
+                    Some((op, ir_ty)),
                 );
-
-                let Some(hit_vals) =
-                    self.emit_array_load(hit_bb, map, None, idx, key_w, &val_slot_tys)
-                else {
-                    return Ok(false);
-                };
-                self.func.set_term(
-                    hit_bb,
-                    Terminator::Jump {
-                        target: merge_bb,
-                        args: hit_vals,
-                    },
-                );
-
-                let lhs = self.func.add_block_param(merge_bb, ir_ty);
-                self.cur_bb = merge_bb;
-                let rhs = self.emit_assign_binop(op, lhs, rhs_raw, &ty, ir_ty);
-                self.emit_map_write_at(map, idx, missing, &key_ty, kval.slots, &val_ty, vec![rhs]);
                 Ok(true)
             }
             _ => Ok(false),

@@ -1176,6 +1176,12 @@ pub fn main() -> i64
         score += 8
     end
     if mr["r"].x == 82 then score += 16 end
+
+    ms["k"].label = "replacement heap string"
+    ms["new"].label = "inserted heap string"
+    if ms["k"].label == "replacement heap string" and ms["k"].y == 40 and ms["new"].label == "inserted heap string" and ms["new"].y == 0 then
+        score += 32
+    end
     return score
 end
 "#,

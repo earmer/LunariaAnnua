@@ -53,102 +53,81 @@ impl<'a> Lowerer<'a> {
         val_ty: &Type,
         val_vals: Vec<ValId>,
     ) {
-        let is_str = *key_ty == Type::Str;
-        let idx = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::I64),
-                InstOp::MapFind {
-                    map,
-                    key_vals: key_vals.clone(),
-                    is_str,
-                },
-            )
-            .1
-            .unwrap();
-        let neg1 = self.emit_const_i64(-1);
-        let missing = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(IrType::Bool),
-                InstOp::Cmp {
-                    op: CmpOp::Eq,
-                    lhs: idx,
-                    rhs: neg1,
-                },
-            )
-            .1
-            .unwrap();
-        self.emit_map_write_at(map, idx, missing, key_ty, key_vals, val_ty, val_vals);
+        self.emit_map_write_at(map, (key_ty, key_vals), val_ty, None, |_, _| val_vals.clone());
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_map_write_at(
         &mut self,
         map: ValId,
-        idx: ValId,
-        missing: ValId,
-        key_ty: &Type,
-        key_vals: Vec<ValId>,
+        (key_ty, key_vals): (&Type, Vec<ValId>),
         val_ty: &Type,
-        val_vals: Vec<ValId>,
+        field: Option<(u8, &Type)>,
+        mut value_at: impl FnMut(&mut Self, Option<(ValId, u8)>) -> Vec<ValId>,
     ) {
-        let key_w = key_vals.len() as u8;
-        let push_bb = self.func.new_block();
-        let store_bb = self.func.new_block();
-        let done_bb = self.func.new_block();
-        self.func.set_term(
-            self.cur_bb,
-            Terminator::Branch {
-                cond: missing,
-                then_bb: push_bb,
-                then_args: Vec::new(),
-                else_bb: store_bb,
-                else_args: Vec::new(),
-            },
-        );
-        self.cur_bb = push_bb;
-        self.emit_str_retains(key_ty, &key_vals);
-        self.emit_str_retains(val_ty, &val_vals);
-        let mut entry = key_vals;
-        entry.extend_from_slice(&val_vals);
-        self.func.push_inst(
-            push_bb,
-            None,
-            InstOp::ArrayPush {
-                arr: map,
-                vals: entry,
-            },
-        );
-        self.func.set_term(
-            push_bb,
-            Terminator::Jump {
-                target: done_bb,
-                args: Vec::new(),
-            },
-        );
-        self.cur_bb = store_bb;
-        self.emit_str_retains(val_ty, &val_vals);
-        self.func.push_inst(
-            store_bb,
-            None,
-            InstOp::ArrayStore {
-                arr: map,
-                slice_meta: None,
-                idx,
-                offset: key_w,
-                vals: val_vals,
-            },
-        );
-        self.func.set_term(
-            store_bb,
-            Terminator::Jump {
-                target: done_bb,
-                args: Vec::new(),
-            },
-        );
+        let (off, ty) = field.unwrap_or((0, val_ty));
+        let val_width = usize::from(self.type_slots(val_ty).max(1));
+        let field_off = key_vals.len() as u8 + off;
+        let (idx, miss_bb, hit_bb, done_bb) =
+            self.emit_map_lookup_branch(map, key_vals.clone(), *key_ty == Type::Str);
+        for (bb, at) in [(miss_bb, None), (hit_bb, Some((idx, field_off)))] {
+            self.cur_bb = bb;
+            let vals = value_at(self, at);
+            if let Some((idx, offset)) = at {
+                // Preserve sibling fields, and release the old string after storing its replacement.
+                let old_str = if field.is_some() && *ty == Type::Str {
+                    self.emit_array_load(
+                        bb,
+                        map,
+                        None,
+                        idx,
+                        offset,
+                        &[IrType::StrLo, IrType::StrHi],
+                    )
+                } else {
+                    None
+                };
+                self.emit_str_retains(ty, &vals);
+                self.func.push_inst(
+                    bb,
+                    None,
+                    InstOp::ArrayStore {
+                        arr: map,
+                        slice_meta: None,
+                        idx,
+                        offset,
+                        vals,
+                    },
+                );
+                if let Some(old) = old_str {
+                    self.func.push_inst(bb, None, InstOp::StrRelease([old[0], old[1]]));
+                }
+            } else {
+                self.emit_str_retains(key_ty, &key_vals);
+                self.emit_str_retains(ty, &vals);
+                let mut entry = key_vals.clone();
+                let end = usize::from(off) + vals.len();
+                entry.extend((0..off).map(|_| self.emit_const_i64(0)));
+                entry.extend(vals);
+                if field.is_some() {
+                    entry.extend((end..val_width).map(|_| self.emit_const_i64(0)));
+                }
+                self.func.push_inst(
+                    bb,
+                    None,
+                    InstOp::ArrayPush {
+                        arr: map,
+                        vals: entry,
+                    },
+                );
+            }
+            self.func.set_term(
+                bb,
+                Terminator::Jump {
+                    target: done_bb,
+                    args: Vec::new(),
+                },
+            );
+        }
         self.cur_bb = done_bb;
     }
 
@@ -208,7 +187,7 @@ impl<'a> Lowerer<'a> {
         map: ValId,
         key_vals: Vec<ValId>,
         is_str: bool,
-    ) -> (ValId, ValId, BlockId, BlockId, BlockId) {
+    ) -> (ValId, BlockId, BlockId, BlockId) {
         let idx = self
             .func
             .push_inst(
@@ -249,7 +228,7 @@ impl<'a> Lowerer<'a> {
                 else_args: Vec::new(),
             },
         );
-        (idx, missing, miss_bb, hit_bb, merge_bb)
+        (idx, miss_bb, hit_bb, merge_bb)
     }
 
     pub(super) fn lower_map_index(
@@ -287,7 +266,7 @@ impl<'a> Lowerer<'a> {
         };
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
-        let (idx, _, miss_bb, hit_bb, merge_bb) =
+        let (idx, miss_bb, hit_bb, merge_bb) =
             self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
 
         let miss_args: Vec<ValId> = (0..val_w)
@@ -382,7 +361,7 @@ impl<'a> Lowerer<'a> {
         let key_w = self.type_slots(key_ty);
         let val_w = self.type_slots(val_ty).max(1);
         let opt_w = OptVal::total_slots(usize::from(val_w));
-        let (idx, _, miss_bb, hit_bb, merge_bb) =
+        let (idx, miss_bb, hit_bb, merge_bb) =
             self.emit_map_lookup_branch(map, kval.slots, *key_ty == Type::Str);
         let miss_args = self.opt_none_in(miss_bb, val_ty).into_slots();
         self.func.set_term(
