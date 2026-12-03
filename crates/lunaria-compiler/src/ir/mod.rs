@@ -11,10 +11,13 @@
 //! 4. `emit`: Lowering to 32-bit fixed-width Lunaria bytecode
 
 pub mod emit;
+pub mod expand;
 pub mod lower;
 pub mod module;
 pub mod opt;
 pub mod regalloc;
+pub mod sem;
+pub mod verify;
 
 pub use module::{generate_module, generate_module_spanned};
 
