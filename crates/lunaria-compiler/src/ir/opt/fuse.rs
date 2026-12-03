@@ -33,20 +33,14 @@ pub fn pass_fuse_branch_cmp(func: &mut IrFunc) {
             continue;
         }
         // Do not fuse if lhs or rhs is released between the Cmp and the Branch terminator.
-        let start = func.blocks[b]
-            .insts
-            .iter()
-            .position(|&iid| iid == def)
-            .map_or(0, |pos| pos + 1);
-        let released_before_branch = func.blocks[b].insts[start..].iter().any(|&iid| {
-            match func.insts[iid.0 as usize].op {
+        let start =
+            func.blocks[b].insts.iter().position(|&iid| iid == def).map_or(0, |pos| pos + 1);
+        let released_before_branch =
+            func.blocks[b].insts[start..].iter().any(|&iid| match func.insts[iid.0 as usize].op {
                 InstOp::Release(v) => v == lhs || v == rhs,
-                InstOp::StrRelease([lo, hi]) => {
-                    lo == lhs || lo == rhs || hi == lhs || hi == rhs
-                }
+                InstOp::StrRelease([lo, hi]) => lo == lhs || lo == rhs || hi == lhs || hi == rhs,
                 _ => false,
-            }
-        });
+            });
         if released_before_branch {
             continue;
         }

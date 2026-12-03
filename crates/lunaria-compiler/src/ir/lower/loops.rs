@@ -283,6 +283,7 @@ impl<'a> Lowerer<'a> {
             },
         );
 
+        let saved_iv = self.env.get(&iv_name).cloned();
         let iv_param = self.func.add_block_param(header_bb, SemType::I64);
         let mut header_env = self.env.clone();
         header_env.insert(iv_name.clone(), LoweredVal::new(iv_param, Type::I64));
@@ -358,11 +359,21 @@ impl<'a> Lowerer<'a> {
 
         self.cur_bb = body_bb;
         self.terminated = false;
+        let pre_elem_env = self.env.clone();
         let Some((elem_binding_name, map_key_binding)) =
             self.emit_for_elem_bindings(body_bb, slot_val, elem_load)
         else {
             return Ok(false);
         };
+        let mut shadowed_bindings = vec![(iv_name.clone(), saved_iv)];
+        if let Some(bn) = elem_binding_name {
+            let prev = pre_elem_env.get(&bn).cloned();
+            shadowed_bindings.push((bn, prev));
+        }
+        if let Some(kn) = map_key_binding {
+            let prev = pre_elem_env.get(&kn).cloned();
+            shadowed_bindings.push((kn, prev));
+        }
 
         let step_params = self.add_loop_step_params(step_bb, &loop_vars);
 
@@ -383,9 +394,7 @@ impl<'a> Lowerer<'a> {
             exit_bb,
             slot_val,
             step_params,
-            &iv_name,
-            elem_binding_name,
-            map_key_binding,
+            shadowed_bindings,
             loop_vars,
             exit_env_vals,
         );
@@ -411,9 +420,7 @@ impl<'a> Lowerer<'a> {
         exit_bb: BlockId,
         iv_param: ValId,
         step_params: Vec<ValId>,
-        iv_name: &str,
-        elem_binding_name: Option<String>,
-        map_key_binding: Option<String>,
+        shadowed_bindings: Vec<(String, Option<LoweredVal>)>,
         loop_vars: Vec<String>,
         exit_env_vals: Vec<LoweredVal>,
     ) {
@@ -451,12 +458,15 @@ impl<'a> Lowerer<'a> {
 
         self.cur_bb = exit_bb;
         self.terminated = false;
-        self.env.remove(iv_name);
-        if let Some(bn) = elem_binding_name {
-            self.env.remove(&bn);
-        }
-        if let Some(kn) = map_key_binding {
-            self.env.remove(&kn);
+        for (name, prev) in shadowed_bindings {
+            match prev {
+                Some(lv) => {
+                    self.env.insert(name, lv);
+                }
+                None => {
+                    self.env.remove(&name);
+                }
+            }
         }
         for (k, ev) in loop_vars.into_iter().zip(exit_env_vals) {
             self.env.insert(k, ev);

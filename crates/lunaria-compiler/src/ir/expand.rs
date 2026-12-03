@@ -15,7 +15,12 @@ pub fn slot_ir_types(ty: &SemType, structs: &SemStructTable) -> Vec<IrType> {
         SemType::F64 => vec![IrType::F64],
         SemType::Str => vec![IrType::StrLo, IrType::StrHi],
         SemType::Slice(_) => vec![IrType::ArcHandle, IrType::I64],
-        SemType::DynArray(_) | SemType::Map { .. } | SemType::RefStruct(_) | SemType::FmtBuf => {
+        SemType::DynArray(_)
+        | SemType::Map {
+            ..
+        }
+        | SemType::RefStruct(_)
+        | SemType::FmtBuf => {
             vec![IrType::ArcHandle]
         }
         SemType::ArenaStruct(_) => vec![IrType::ArenaPtr],
@@ -50,7 +55,10 @@ fn shift_drop_masks(arc: u64, str_: u64, shift: u32) -> Option<(u64, u64)> {
         .then(|| (arc.checked_shl(shift).unwrap_or(0), str_.checked_shl(shift).unwrap_or(0)))
 }
 
-fn struct_fields_drop_masks(def: TypeDefId, structs: &SemStructTable) -> Result<(u64, u64), String> {
+fn struct_fields_drop_masks(
+    def: TypeDefId,
+    structs: &SemStructTable,
+) -> Result<(u64, u64), String> {
     let Some(s) = structs.get(&def) else {
         return Ok((0, 0));
     };
@@ -69,9 +77,12 @@ fn struct_fields_drop_masks(def: TypeDefId, structs: &SemStructTable) -> Result<
 /// Computes `(arc_mask, str_mask)` for a value of type `ty`.
 pub fn drop_masks(ty: &SemType, structs: &SemStructTable) -> Result<(u64, u64), String> {
     match ty {
-        SemType::DynArray(_) | SemType::Map { .. } | SemType::RefStruct(_) | SemType::Slice(_) => {
-            Ok((1, 0))
+        SemType::DynArray(_)
+        | SemType::Map {
+            ..
         }
+        | SemType::RefStruct(_)
+        | SemType::Slice(_) => Ok((1, 0)),
         SemType::Str => Ok((0, 1)),
         SemType::Struct(def) => struct_fields_drop_masks(*def, structs),
         SemType::Optional(inner) => {
@@ -96,9 +107,12 @@ fn sem_to_ir_ret_ty(ty: &SemType, structs: &SemStructTable) -> IrType {
         SemType::I64 => IrType::I64,
         SemType::U64 => IrType::U64,
         SemType::F64 => IrType::F64,
-        SemType::DynArray(_) | SemType::Map { .. } | SemType::RefStruct(_) | SemType::FmtBuf => {
-            IrType::ArcHandle
+        SemType::DynArray(_)
+        | SemType::Map {
+            ..
         }
+        | SemType::RefStruct(_)
+        | SemType::FmtBuf => IrType::ArcHandle,
         SemType::ArenaStruct(_) => IrType::ArenaPtr,
         SemType::Str | SemType::Slice(_) => IrType::Struct {
             def: TypeDefId {
@@ -130,7 +144,12 @@ fn emit_arc_op(
     retain: bool,
 ) {
     match ty {
-        SemType::DynArray(_) | SemType::Map { .. } | SemType::RefStruct(_) | SemType::Slice(_) => {
+        SemType::DynArray(_)
+        | SemType::Map {
+            ..
+        }
+        | SemType::RefStruct(_)
+        | SemType::Slice(_) => {
             if let Some(&h) = slots.first() {
                 let op = if retain {
                     InstOp::Retain(h)
@@ -206,10 +225,8 @@ fn struct_field_slot_range(
     field_idx: usize,
 ) -> Result<(u8, &SemType), String> {
     let s = structs.get(&def).ok_or_else(|| format!("unknown struct {def:?}"))?;
-    let fty = s
-        .fields
-        .get(field_idx)
-        .ok_or_else(|| format!("field_idx {field_idx} out of bounds"))?;
+    let fty =
+        s.fields.get(field_idx).ok_or_else(|| format!("field_idx {field_idx} out of bounds"))?;
     let mut off = 0usize;
     for f in &s.fields[..field_idx] {
         off += slot_ir_types(f, structs).len();
@@ -449,7 +466,9 @@ fn expand_inst(
     let res_ty = inst.result.map(|r| &sem.val_types[r.0 as usize]);
 
     match &inst.op {
-        SemOp::ConstI64(v) => Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::ConstI64(*v)).1.unwrap()]),
+        SemOp::ConstI64(v) => {
+            Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::ConstI64(*v)).1.unwrap()])
+        }
         SemOp::ConstU64(v) => {
             Ok(vec![ir.push_inst(bb, Some(IrType::U64), InstOp::ConstI64(*v as i64)).1.unwrap()])
         }
@@ -531,11 +550,15 @@ fn expand_inst(
         SemOp::BitNot(val) => {
             let ir_ty = slot_ir_types(&sem.val_types[val.0 as usize], structs)[0];
             Ok(vec![
-                ir.push_inst(bb, Some(ir_ty), InstOp::BitNot(val_map[val.0 as usize][0])).1.unwrap(),
+                ir.push_inst(bb, Some(ir_ty), InstOp::BitNot(val_map[val.0 as usize][0]))
+                    .1
+                    .unwrap(),
             ])
         }
         SemOp::Not(val) => Ok(vec![
-            ir.push_inst(bb, Some(IrType::Bool), InstOp::Not(val_map[val.0 as usize][0])).1.unwrap(),
+            ir.push_inst(bb, Some(IrType::Bool), InstOp::Not(val_map[val.0 as usize][0]))
+                .1
+                .unwrap(),
         ]),
         SemOp::Cast {
             val,
@@ -1202,14 +1225,7 @@ fn expand_inst(
                     return Err("MapGet produced no value".into());
                 };
                 ir.val_defs[found_val.0 as usize] = iid;
-                let tag = ir
-                    .push_inst(
-                        bb,
-                        Some(IrType::I64),
-                        InstOp::Copy(found_val),
-                    )
-                    .1
-                    .unwrap();
+                let tag = ir.push_inst(bb, Some(IrType::I64), InstOp::Copy(found_val)).1.unwrap();
                 return Ok(vec![tag, val]);
             }
             let key_w = slot_ir_types(key_ty, structs).len() as u8;
@@ -1230,9 +1246,8 @@ fn expand_inst(
             let tag_some = ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
             let mut hit_args = vec![tag_some];
             if val_ir_tys.is_empty() {
-                hit_args.push(
-                    ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap(),
-                );
+                hit_args
+                    .push(ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
             } else {
                 let loaded = emit_array_load(ir, hit_bb, map_v, None, idx, key_w, &val_ir_tys);
                 if val_ty.needs_arc(structs) {
@@ -1350,7 +1365,8 @@ fn expand_inst(
             }
             let mut entry = key_slots.clone();
             if val_slots.is_empty() {
-                entry.push(ir.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
+                entry
+                    .push(ir.push_inst(miss_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
             } else {
                 entry.extend_from_slice(val_slots);
             }
@@ -1731,9 +1747,7 @@ fn expand_inst(
             ir.push_inst(bb, None, InstOp::CtxPush(val_map[v.0 as usize][0]));
             Ok(Vec::new())
         }
-        SemOp::CtxPop => {
-            Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::CtxPop).1.unwrap()])
-        }
+        SemOp::CtxPop => Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::CtxPop).1.unwrap()]),
         SemOp::Nop => {
             ir.push_inst(bb, None, InstOp::Nop);
             Ok(Vec::new())
@@ -1781,10 +1795,24 @@ mod tests {
         let structs = SemStructTable::new();
         let mut sem = SemFunc::new(FnId(0), "str_test".into(), SemType::Unit);
         let bb = sem.new_block();
-        let s = sem.push_inst(bb, Some(SemType::Str), SemOp::LoadStr { text: "hi".into() }).1.unwrap();
+        let s = sem
+            .push_inst(
+                bb,
+                Some(SemType::Str),
+                SemOp::LoadStr {
+                    text: "hi".into(),
+                },
+            )
+            .1
+            .unwrap();
         sem.push_inst(bb, None, SemOp::RetainVal(s));
         sem.push_inst(bb, None, SemOp::DropVal(s));
-        sem.set_term(bb, SemTerminator::Return { val: None });
+        sem.set_term(
+            bb,
+            SemTerminator::Return {
+                val: None,
+            },
+        );
 
         verify_ir(&sem, &structs).unwrap();
         let ir = expand_slots(&sem, &structs).unwrap();
@@ -1802,23 +1830,34 @@ mod tests {
         let bb = sem.new_block();
 
         let none_v = sem.push_inst(bb, Some(opt_str.clone()), SemOp::OptNone).1.unwrap();
-        let s = sem.push_inst(bb, Some(SemType::Str), SemOp::LoadStr { text: "ok".into() }).1.unwrap();
+        let s = sem
+            .push_inst(
+                bb,
+                Some(SemType::Str),
+                SemOp::LoadStr {
+                    text: "ok".into(),
+                },
+            )
+            .1
+            .unwrap();
         let some_v = sem.push_inst(bb, Some(opt_str), SemOp::OptSome(s)).1.unwrap();
         let is_some = sem.push_inst(bb, Some(SemType::Bool), SemOp::OptIsSome(some_v)).1.unwrap();
         let unwrapped = sem.push_inst(bb, Some(SemType::Str), SemOp::OptUnwrap(some_v)).1.unwrap();
         sem.push_inst(bb, None, SemOp::DropVal(none_v));
         sem.push_inst(bb, None, SemOp::DropVal(some_v));
         sem.push_inst(bb, None, SemOp::DropVal(unwrapped));
-        sem.set_term(bb, SemTerminator::Return { val: Some(is_some) });
+        sem.set_term(
+            bb,
+            SemTerminator::Return {
+                val: Some(is_some),
+            },
+        );
 
         verify_ir(&sem, &structs).unwrap();
         let ir = expand_slots(&sem, &structs).unwrap();
 
-        let str_releases = ir
-            .insts
-            .iter()
-            .filter(|i| matches!(i.op, InstOp::StrRelease(_)))
-            .count();
+        let str_releases =
+            ir.insts.iter().filter(|i| matches!(i.op, InstOp::StrRelease(_))).count();
         assert_eq!(str_releases, 3);
     }
 
@@ -1829,7 +1868,16 @@ mod tests {
         let mut sem = SemFunc::new(FnId(0), "item_test".into(), SemType::Unit);
         let bb = sem.new_block();
 
-        let s = sem.push_inst(bb, Some(SemType::Str), SemOp::LoadStr { text: "a".into() }).1.unwrap();
+        let s = sem
+            .push_inst(
+                bb,
+                Some(SemType::Str),
+                SemOp::LoadStr {
+                    text: "a".into(),
+                },
+            )
+            .1
+            .unwrap();
         let n = sem.push_inst(bb, Some(SemType::I64), SemOp::ConstI64(42)).1.unwrap();
         let item = sem
             .push_inst(
@@ -1852,22 +1900,40 @@ mod tests {
             )
             .1
             .unwrap();
-        sem.push_inst(bb, None, SemOp::ArrPush { arr, val: item });
+        sem.push_inst(
+            bb,
+            None,
+            SemOp::ArrPush {
+                arr,
+                val: item,
+            },
+        );
         let idx = sem.push_inst(bb, Some(SemType::I64), SemOp::ConstI64(0)).1.unwrap();
-        let got = sem.push_inst(bb, Some(item_ty), SemOp::ArrGet { arr, idx }).1.unwrap();
+        let got = sem
+            .push_inst(
+                bb,
+                Some(item_ty),
+                SemOp::ArrGet {
+                    arr,
+                    idx,
+                },
+            )
+            .1
+            .unwrap();
         sem.push_inst(bb, None, SemOp::DropVal(got));
         sem.push_inst(bb, None, SemOp::DropVal(arr));
-        sem.set_term(bb, SemTerminator::Return { val: None });
+        sem.set_term(
+            bb,
+            SemTerminator::Return {
+                val: None,
+            },
+        );
 
         verify_ir(&sem, &structs).unwrap();
         let ir = expand_slots(&sem, &structs).unwrap();
 
         // ArrPush retains item's str, ArrGet retains loaded item's str.
-        let str_retains = ir
-            .insts
-            .iter()
-            .filter(|i| matches!(i.op, InstOp::StrRetain(_)))
-            .count();
+        let str_retains = ir.insts.iter().filter(|i| matches!(i.op, InstOp::StrRetain(_))).count();
         assert_eq!(str_retains, 2);
         assert!(ir.insts.iter().any(|i| matches!(i.op, InstOp::StrRelease(_))));
         assert!(ir.insts.iter().any(|i| matches!(i.op, InstOp::Release(_))));
@@ -1880,7 +1946,16 @@ mod tests {
         let mut sem = SemFunc::new(FnId(0), "overwrite_test".into(), SemType::Unit);
         let bb = sem.new_block();
 
-        let s = sem.push_inst(bb, Some(SemType::Str), SemOp::LoadStr { text: "v".into() }).1.unwrap();
+        let s = sem
+            .push_inst(
+                bb,
+                Some(SemType::Str),
+                SemOp::LoadStr {
+                    text: "v".into(),
+                },
+            )
+            .1
+            .unwrap();
         let n = sem.push_inst(bb, Some(SemType::I64), SemOp::ConstI64(1)).1.unwrap();
         let item = sem
             .push_inst(
@@ -1904,7 +1979,15 @@ mod tests {
             .1
             .unwrap();
         let idx = sem.push_inst(bb, Some(SemType::I64), SemOp::ConstI64(0)).1.unwrap();
-        sem.push_inst(bb, None, SemOp::ArrSet { arr, idx, val: item });
+        sem.push_inst(
+            bb,
+            None,
+            SemOp::ArrSet {
+                arr,
+                idx,
+                val: item,
+            },
+        );
 
         let map = sem
             .push_inst(
@@ -1920,7 +2003,15 @@ mod tests {
             )
             .1
             .unwrap();
-        sem.push_inst(bb, None, SemOp::MapSet { map, key: s, val: s });
+        sem.push_inst(
+            bb,
+            None,
+            SemOp::MapSet {
+                map,
+                key: s,
+                val: s,
+            },
+        );
 
         let ref_obj = sem
             .push_inst(
@@ -1942,7 +2033,12 @@ mod tests {
                 val: s,
             },
         );
-        sem.set_term(bb, SemTerminator::Return { val: None });
+        sem.set_term(
+            bb,
+            SemTerminator::Return {
+                val: None,
+            },
+        );
 
         verify_ir(&sem, &structs).unwrap();
         let ir = expand_slots(&sem, &structs).unwrap();
@@ -1951,11 +2047,21 @@ mod tests {
         let arr_store_pos = ir
             .insts
             .iter()
-            .position(|i| matches!(i.op, InstOp::ArrayStore { offset: 0, .. }))
+            .position(|i| {
+                matches!(
+                    i.op,
+                    InstOp::ArrayStore {
+                        offset: 0,
+                        ..
+                    }
+                )
+            })
             .unwrap();
         assert!(ir.insts[..arr_store_pos].iter().any(|i| matches!(i.op, InstOp::StrRetain(_))));
         assert!(ir.insts[..arr_store_pos].iter().any(|i| matches!(i.op, InstOp::ArrayLoad { .. })));
-        assert!(ir.insts[arr_store_pos + 1..].iter().any(|i| matches!(i.op, InstOp::StrRelease(_))));
+        assert!(
+            ir.insts[arr_store_pos + 1..].iter().any(|i| matches!(i.op, InstOp::StrRelease(_)))
+        );
 
         // RefFieldSet: retain new -> LoadField old -> StoreField new -> StrRelease old
         let store_field_positions: Vec<usize> = ir

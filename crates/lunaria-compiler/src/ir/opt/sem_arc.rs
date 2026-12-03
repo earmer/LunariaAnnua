@@ -12,8 +12,7 @@ use crate::ir::{BlockId, InstId, ValId};
 
 /// Inserts `SemOp::RetainVal` and `SemOp::DropVal` at ownership frontiers of `func`.
 pub fn pass_sem_arc(func: &mut SemFunc, structs: &SemStructTable) {
-    let needs_arc: Vec<bool> =
-        func.val_types.iter().map(|ty| ty.needs_arc(structs)).collect();
+    let needs_arc: Vec<bool> = func.val_types.iter().map(|ty| ty.needs_arc(structs)).collect();
     if !needs_arc.iter().any(|&b| b) {
         return;
     }
@@ -50,21 +49,51 @@ fn collect_owned(func: &SemFunc, needs_arc: &[bool]) -> Vec<(ValId, BlockId)> {
                 continue;
             }
             let is_owned_op = match &inst.op {
-                SemOp::ArrNew { .. }
-                | SemOp::MapNew { .. }
-                | SemOp::RefMake { .. }
-                | SemOp::StrConcat { .. }
-                | SemOp::StrSlice { .. }
-                | SemOp::FmtFinish { .. }
-                | SemOp::Call { .. }
-                | SemOp::CallHost { .. }
-                | SemOp::ArrGet { .. }
-                | SemOp::ArrFieldGet { .. }
-                | SemOp::MapGet { .. }
-                | SemOp::MapIndex { .. }
-                | SemOp::MapEntryKey { .. }
-                | SemOp::MapEntryVal { .. }
-                | SemOp::RefFieldGet { .. } => true,
+                SemOp::ArrNew {
+                    ..
+                }
+                | SemOp::MapNew {
+                    ..
+                }
+                | SemOp::RefMake {
+                    ..
+                }
+                | SemOp::StrConcat {
+                    ..
+                }
+                | SemOp::StrSlice {
+                    ..
+                }
+                | SemOp::FmtFinish {
+                    ..
+                }
+                | SemOp::Call {
+                    ..
+                }
+                | SemOp::CallHost {
+                    ..
+                }
+                | SemOp::ArrGet {
+                    ..
+                }
+                | SemOp::ArrFieldGet {
+                    ..
+                }
+                | SemOp::MapGet {
+                    ..
+                }
+                | SemOp::MapIndex {
+                    ..
+                }
+                | SemOp::MapEntryKey {
+                    ..
+                }
+                | SemOp::MapEntryVal {
+                    ..
+                }
+                | SemOp::RefFieldGet {
+                    ..
+                } => true,
                 SemOp::LoadStr {
                     text,
                 } => text.len() > lunaria_vm::SSO_MAX_LEN,
@@ -321,11 +350,7 @@ fn insert_frontier_ops(
                 continue;
             }
             let alive = bb == def_bb || live_in[bb.0 as usize].contains(&o);
-            if alive
-                && dom.dominates(def_bb, bb)
-                && !live_at_target(o)
-                && !moved.contains(&o)
-            {
+            if alive && dom.dominates(def_bb, bb) && !live_at_target(o) && !moved.contains(&o) {
                 ops.push(SemOp::DropVal(o));
             }
         }
@@ -376,8 +401,9 @@ fn insert_frontier_ops(
                     let mut then_only = Vec::with_capacity(then_ops.len());
                     for op in then_ops {
                         if let SemOp::DropVal(x) = op
-                            && let Some(pos) =
-                                else_ops.iter().position(|e| matches!(e, SemOp::DropVal(y) if *y == x))
+                            && let Some(pos) = else_ops
+                                .iter()
+                                .position(|e| matches!(e, SemOp::DropVal(y) if *y == x))
                         {
                             else_ops.remove(pos);
                             append_sem_inst(func, bb, op);

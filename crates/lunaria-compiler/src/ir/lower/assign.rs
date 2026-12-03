@@ -179,8 +179,11 @@ impl<'a> Lowerer<'a> {
                     field_idx: first_idx,
                 }
             };
-            let cur_struct =
-                self.func.push_inst(self.cur_bb, Some(first_field_sem_ty.clone()), get_op).1.unwrap();
+            let cur_struct = self
+                .func
+                .push_inst(self.cur_bb, Some(first_field_sem_ty.clone()), get_op)
+                .1
+                .unwrap();
             let new_field_val = if op == AssignOp::Assign {
                 let Some(rhs) = self.lower_expr_as(value, &ty)?.and_then(|v| v.val) else {
                     return Ok(false);
@@ -336,7 +339,8 @@ impl<'a> Lowerer<'a> {
                     let lhs = self.emit_field_get_path(cur, val_sem_ty.clone(), &field_path)?;
                     self.emit_assign_binop(op, lhs, rhs_raw, &f_sem_ty)
                 };
-                let updated = self.emit_field_set_path(cur, val_sem_ty, &field_path, new_field_val)?;
+                let updated =
+                    self.emit_field_set_path(cur, val_sem_ty, &field_path, new_field_val)?;
                 self.func.push_inst(
                     self.cur_bb,
                     None,

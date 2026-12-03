@@ -281,7 +281,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Resolves a chain of `FieldAccess` on a local value struct into `(root_var_name, field_path)`.
-    pub(super) fn resolve_local_struct_field(&self, expr_id: AstId) -> Option<(String, Vec<usize>)> {
+    pub(super) fn resolve_local_struct_field(
+        &self,
+        expr_id: AstId,
+    ) -> Option<(String, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
             field,

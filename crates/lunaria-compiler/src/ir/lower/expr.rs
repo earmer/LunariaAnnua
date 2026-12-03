@@ -82,9 +82,7 @@ impl<'a> Lowerer<'a> {
                     .1
                     .map(|val| LoweredVal::new(val, ty)))
             }
-            AstNode::BoolLit(b) => {
-                Ok(Some(LoweredVal::new(self.emit_const_bool(b), Type::Bool)))
-            }
+            AstNode::BoolLit(b) => Ok(Some(LoweredVal::new(self.emit_const_bool(b), Type::Bool))),
             AstNode::NilLit => {
                 let ty = self.expr_type(expr_id);
                 match ty {
@@ -196,7 +194,8 @@ impl<'a> Lowerer<'a> {
                 let Some(lv) = self.lower_expr(expr)? else {
                     return Ok(None);
                 };
-                let val = lv.val.ok_or_else(|| "trailing block target cannot be unit".to_string())?;
+                let val =
+                    lv.val.ok_or_else(|| "trailing block target cannot be unit".to_string())?;
                 self.func.push_inst(self.cur_bb, None, SemOp::CtxPush(val));
                 if !self.lower_stmt(block)? {
                     return Ok(None);
@@ -330,8 +329,11 @@ impl<'a> Lowerer<'a> {
                             field_idx: first_idx,
                         }
                     };
-                    let first_val =
-                        self.func.push_inst(self.cur_bb, Some(first_sem_ty.clone()), get_op).1.unwrap();
+                    let first_val = self
+                        .func
+                        .push_inst(self.cur_bb, Some(first_sem_ty.clone()), get_op)
+                        .1
+                        .unwrap();
                     let val = if rest.is_empty() {
                         first_val
                     } else {
@@ -439,21 +441,36 @@ impl<'a> Lowerer<'a> {
                     .1
                     .unwrap();
                 let value = if op == BinOp::Eq {
-                    self.func.push_inst(self.cur_bb, Some(SemType::Bool), SemOp::Not(is_some)).1.unwrap()
+                    self.func
+                        .push_inst(self.cur_bb, Some(SemType::Bool), SemOp::Not(is_some))
+                        .1
+                        .unwrap()
                 } else {
                     is_some
                 };
                 return Ok(Some(LoweredVal::new(value, Type::Bool)));
             }
             if lhs_is_nil || rhs_is_nil {
-                let non_nil = if rhs_is_nil { lhs } else { rhs };
+                let non_nil = if rhs_is_nil {
+                    lhs
+                } else {
+                    rhs
+                };
                 let Some(v) = self.lower_scalar(non_nil)? else {
                     return Ok(None);
                 };
                 let v_ty = self.func.val_types[v.0 as usize].clone();
                 let null_v = self.emit_const_null(v_ty);
-                let (cl, cr) = if rhs_is_nil { (v, null_v) } else { (null_v, v) };
-                let cmp_op = if op == BinOp::Eq { CmpOp::Eq } else { CmpOp::Ne };
+                let (cl, cr) = if rhs_is_nil {
+                    (v, null_v)
+                } else {
+                    (null_v, v)
+                };
+                let cmp_op = if op == BinOp::Eq {
+                    CmpOp::Eq
+                } else {
+                    CmpOp::Ne
+                };
                 return Ok(self
                     .func
                     .push_inst(
@@ -504,7 +521,11 @@ impl<'a> Lowerer<'a> {
         let is_unsigned = lty.is_unsigned_int() || rty.is_unsigned_int();
         if let Some((cmp_op, mut cl, mut cr)) = to_cmp_op(op, lty.is_float(), is_unsigned, l, r) {
             if self.func.val_types[cl.0 as usize] != self.func.val_types[cr.0 as usize] {
-                let target = if is_unsigned { SemType::U64 } else { SemType::I64 };
+                let target = if is_unsigned {
+                    SemType::U64
+                } else {
+                    SemType::I64
+                };
                 cl = self.coerce_int_sem_type(cl, &target);
                 cr = self.coerce_int_sem_type(cr, &target);
             }

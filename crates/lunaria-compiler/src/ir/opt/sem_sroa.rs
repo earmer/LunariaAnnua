@@ -73,10 +73,8 @@ pub fn pass_sem_sroa(func: &mut SemFunc) {
                     ..
                 } => {
                     if let Some(res) = inst.result {
-                        let resolved = fields
-                            .into_iter()
-                            .map(|v| resolve_forwarded(&forwarded, v))
-                            .collect();
+                        let resolved =
+                            fields.into_iter().map(|v| resolve_forwarded(&forwarded, v)).collect();
                         origins.insert(res, StructOrigin::Make(resolved));
                     }
                 }

@@ -72,21 +72,12 @@ fn check_struct_fields(
     fields: &[ValId],
     ctx: &str,
 ) -> Result<(), String> {
-    let s = structs
-        .get(&def)
-        .ok_or_else(|| format!("{ctx}: unknown struct {def:?}"))?;
+    let s = structs.get(&def).ok_or_else(|| format!("{ctx}: unknown struct {def:?}"))?;
     if s.kind != expected_kind {
-        return Err(format!(
-            "{ctx}: expected struct kind {expected_kind:?}, got {:?}",
-            s.kind
-        ));
+        return Err(format!("{ctx}: expected struct kind {expected_kind:?}, got {:?}", s.kind));
     }
     if fields.len() != s.fields.len() {
-        return Err(format!(
-            "{ctx}: expected {} fields, got {}",
-            s.fields.len(),
-            fields.len()
-        ));
+        return Err(format!("{ctx}: expected {} fields, got {}", s.fields.len(), fields.len()));
     }
     for (i, (&fv, expected_ty)) in fields.iter().zip(s.fields.iter()).enumerate() {
         expect_type(val_ty(func, fv), expected_ty, &format!("{ctx} field[{i}]"))?;
@@ -101,14 +92,9 @@ fn resolve_struct_field<'a>(
     field_idx: usize,
     ctx: &str,
 ) -> Result<&'a SemType, String> {
-    let s = structs
-        .get(&def)
-        .ok_or_else(|| format!("{ctx}: unknown struct {def:?}"))?;
+    let s = structs.get(&def).ok_or_else(|| format!("{ctx}: unknown struct {def:?}"))?;
     if s.kind != expected_kind {
-        return Err(format!(
-            "{ctx}: expected struct kind {expected_kind:?}, got {:?}",
-            s.kind
-        ));
+        return Err(format!("{ctx}: expected struct kind {expected_kind:?}, got {:?}", s.kind));
     }
     s.fields
         .get(field_idx)
@@ -610,9 +596,7 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
         SemOp::RetainVal(v) | SemOp::DropVal(v) => {
             let vty = val_ty(func, *v);
             if !vty.needs_arc(structs) {
-                return Err(format!(
-                    "{ctx}: RetainVal/DropVal on non-ARC type `{vty:?}`"
-                ));
+                return Err(format!("{ctx}: RetainVal/DropVal on non-ARC type `{vty:?}`"));
             }
         }
         SemOp::CtxPush(v) => {
@@ -658,7 +642,10 @@ pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String>
         for (p_idx, &p) in block.params.iter().enumerate() {
             check_val_bounds(func, p, &format!("bb{b_idx} param[{p_idx}]"))?;
             if func.val_defs[p.0 as usize] != DEF_PARAM {
-                return Err(format!("bb{b_idx} param[{p_idx}] ValId({}) does not have DEF_PARAM", p.0));
+                return Err(format!(
+                    "bb{b_idx} param[{p_idx}] ValId({}) does not have DEF_PARAM",
+                    p.0
+                ));
             }
         }
         for &iid in &block.insts {
@@ -680,7 +667,11 @@ pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String>
                 else_args,
             } => {
                 check_val_bounds(func, *cond, &format!("bb{b_idx} branch cond"))?;
-                expect_type(val_ty(func, *cond), &SemType::Bool, &format!("bb{b_idx} branch cond"))?;
+                expect_type(
+                    val_ty(func, *cond),
+                    &SemType::Bool,
+                    &format!("bb{b_idx} branch cond"),
+                )?;
                 verify_block_args(func, b_idx, *then_bb, then_args)?;
                 verify_block_args(func, b_idx, *else_bb, else_args)?;
             }

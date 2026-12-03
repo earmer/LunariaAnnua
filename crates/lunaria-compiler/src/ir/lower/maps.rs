@@ -10,8 +10,10 @@ use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
     pub(super) fn emit_new_map(&mut self, key_ty: &Type, val_ty: &Type) -> Result<ValId, String> {
-        let key_sem = lower_type(key_ty).ok_or_else(|| format!("cannot lower map key `{key_ty}`"))?;
-        let val_sem = lower_type(val_ty).ok_or_else(|| format!("cannot lower map val `{val_ty}`"))?;
+        let key_sem =
+            lower_type(key_ty).ok_or_else(|| format!("cannot lower map key `{key_ty}`"))?;
+        let val_sem =
+            lower_type(val_ty).ok_or_else(|| format!("cannot lower map val `{val_ty}`"))?;
         let map_sem = SemType::Map {
             key: Box::new(key_sem.clone()),
             val: Box::new(val_sem.clone()),
