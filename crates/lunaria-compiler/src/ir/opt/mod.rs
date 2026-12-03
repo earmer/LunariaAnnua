@@ -13,12 +13,17 @@ mod bce;
 mod cfg;
 mod fuse;
 mod licm;
+pub mod sem_arc;
+pub mod sem_cfg;
+pub mod sem_sroa;
 mod sroa;
 
 pub use arc::pass_arc_elision;
 pub use bce::pass_bce;
 pub use fuse::pass_fuse_branch_cmp;
 pub use licm::pass_array_licm;
+pub use sem_arc::pass_sem_arc;
+pub use sem_sroa::pass_sem_sroa;
 pub use sroa::pass_sroa;
 
 use super::IrFunc;

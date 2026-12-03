@@ -32,6 +32,24 @@ pub fn pass_fuse_branch_cmp(func: &mut IrFunc) {
         if !op.has_fused_branch() {
             continue;
         }
+        // Do not fuse if lhs or rhs is released between the Cmp and the Branch terminator.
+        let start = func.blocks[b]
+            .insts
+            .iter()
+            .position(|&iid| iid == def)
+            .map_or(0, |pos| pos + 1);
+        let released_before_branch = func.blocks[b].insts[start..].iter().any(|&iid| {
+            match func.insts[iid.0 as usize].op {
+                InstOp::Release(v) => v == lhs || v == rhs,
+                InstOp::StrRelease([lo, hi]) => {
+                    lo == lhs || lo == rhs || hi == lhs || hi == rhs
+                }
+                _ => false,
+            }
+        });
+        if released_before_branch {
+            continue;
+        }
         let old = std::mem::replace(&mut func.blocks[b].term, Terminator::Unreachable);
         if let Terminator::Branch {
             then_bb,
@@ -269,5 +287,57 @@ mod tests {
         assert_eq!(*fused_else, else_bb);
         assert_eq!(*fused_then_args, vec![a]);
         assert_eq!(*fused_else_args, vec![b]);
+    }
+
+    #[test]
+    fn release_between_cmp_and_branch_blocks_fusion() {
+        let mut f = IrFunc::new(FnId(0), "arc_guard".into(), IrType::I64);
+        let a = f.new_val(IrType::ArcHandle, DEF_PARAM);
+        let b = f.new_val(IrType::ArcHandle, DEF_PARAM);
+        f.params.push((a, IrType::ArcHandle, true));
+        f.params.push((b, IrType::ArcHandle, true));
+
+        let entry = f.new_block();
+        let then_bb = f.new_block();
+        let else_bb = f.new_block();
+        let (cmp_iid, cmp_val) = f.push_inst(
+            entry,
+            Some(IrType::Bool),
+            InstOp::Cmp {
+                op: CmpOp::LtI64,
+                lhs: a,
+                rhs: b,
+            },
+        );
+        f.push_inst(entry, None, InstOp::Release(a));
+        f.set_term(
+            entry,
+            Terminator::Branch {
+                cond: cmp_val.unwrap(),
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+        let one = f.push_inst(then_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
+        f.set_term(
+            then_bb,
+            Terminator::Return {
+                vals: vec![one],
+            },
+        );
+        let zero = f.push_inst(else_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap();
+        f.set_term(
+            else_bb,
+            Terminator::Return {
+                vals: vec![zero],
+            },
+        );
+
+        pass_fuse_branch_cmp(&mut f);
+
+        assert!(matches!(f.blocks[entry.0 as usize].term, Terminator::Branch { .. }));
+        assert!(matches!(f.insts[cmp_iid.0 as usize].op, InstOp::Cmp { .. }));
     }
 }
