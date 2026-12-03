@@ -193,7 +193,7 @@ fn const_i64_of(func: &IrFunc, v: ValId) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::checker::FnId;
-    use crate::ir::opt::optimize;
+    use crate::ir::opt::optimize_flat_with_flags;
 
     #[test]
     fn bce_eliminates_dominated_duplicate_bounds_check() {
@@ -337,7 +337,7 @@ mod tests {
             },
         );
 
-        optimize(&mut f);
+        optimize_flat_with_flags(&mut f, true);
 
         let pre_insts = &f.blocks[pre.0 as usize].insts;
         let hdr_pos = pre_insts
@@ -457,7 +457,7 @@ mod tests {
             },
         );
 
-        optimize(&mut f);
+        optimize_flat_with_flags(&mut f, true);
         assert!(
             !f.blocks[pre.0 as usize]
                 .insts

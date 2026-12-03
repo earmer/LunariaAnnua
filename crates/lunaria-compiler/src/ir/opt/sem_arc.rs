@@ -4,7 +4,7 @@
 //! Function arguments borrow by default; block parameters are uniformly **Owned** at
 //! their defining block, acquired on incoming edges.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::sem_cfg::SemDomTree;
 use crate::ir::sem::{SemFunc, SemInst, SemOp, SemStructTable, SemTerminator};
@@ -22,7 +22,8 @@ pub fn pass_sem_arc(func: &mut SemFunc, structs: &SemStructTable) {
     let dom = SemDomTree::compute(func);
     let alias_parents = build_alias_parents(func, &needs_arc);
     let live_in = compute_backward_liveness(func, &dom, &alias_parents);
-    insert_frontier_ops(func, &dom, &needs_arc, &owned, &live_in);
+    let early_dropped = drop_dead_in_blocks(func, &dom, &owned, &alias_parents, &live_in);
+    insert_frontier_ops(func, &dom, &needs_arc, &owned, &live_in, &early_dropped);
 }
 
 fn collect_owned(func: &SemFunc, needs_arc: &[bool]) -> Vec<(ValId, BlockId)> {
@@ -205,12 +206,95 @@ fn append_sem_inst(func: &mut SemFunc, bb: BlockId, op: SemOp) {
     func.blocks[bb.0 as usize].insts.push(iid);
 }
 
+fn drop_dead_in_blocks(
+    func: &mut SemFunc,
+    dom: &SemDomTree,
+    owned: &[(ValId, BlockId)],
+    alias_parents: &[Vec<ValId>],
+    live_in: &[HashSet<ValId>],
+) -> Vec<HashSet<ValId>> {
+    let mut early_dropped = vec![HashSet::new(); func.blocks.len()];
+
+    for &bb in &dom.rpo {
+        let b = bb.0 as usize;
+        let mut live_out = HashSet::new();
+        for succ in func.blocks[b].term.successors() {
+            live_out.extend(live_in[succ.0 as usize].iter().copied());
+        }
+        func.blocks[b].term.for_each_use(|v| {
+            let mut stack = vec![v];
+            while let Some(cur) = stack.pop() {
+                if live_out.insert(cur) {
+                    stack.extend(alias_parents[cur.0 as usize].iter().copied());
+                }
+            }
+        });
+
+        let mut last_pos: HashMap<ValId, Option<usize>> = HashMap::new();
+        for &(o, def_bb) in owned {
+            let alive = bb == def_bb || live_in[b].contains(&o);
+            if alive && dom.dominates(def_bb, bb) && !live_out.contains(&o) {
+                last_pos.insert(o, None);
+            }
+        }
+        if last_pos.is_empty() {
+            continue;
+        }
+
+        let old_insts = std::mem::take(&mut func.blocks[b].insts);
+        for (idx, &iid) in old_insts.iter().enumerate() {
+            let inst = &func.insts[iid.0 as usize];
+            inst.op.for_each_use(|v| {
+                let mut stack = vec![v];
+                while let Some(cur) = stack.pop() {
+                    if let Some(slot) = last_pos.get_mut(&cur) {
+                        *slot = Some(idx);
+                    }
+                    for &p in &alias_parents[cur.0 as usize] {
+                        stack.push(p);
+                    }
+                }
+            });
+            if let Some(res) = inst.result
+                && let Some(slot) = last_pos.get_mut(&res)
+            {
+                *slot = Some(idx);
+            }
+        }
+
+        let mut at_start = Vec::new();
+        let mut after_inst: Vec<Vec<ValId>> = vec![Vec::new(); old_insts.len()];
+        for (o, pos_opt) in last_pos {
+            early_dropped[b].insert(o);
+            match pos_opt {
+                None => at_start.push(o),
+                Some(idx) => after_inst[idx].push(o),
+            }
+        }
+
+        let mut new_insts = Vec::with_capacity(old_insts.len() + early_dropped[b].len());
+        for o in at_start {
+            new_insts.push(alloc_sem_inst(func, SemOp::DropVal(o)));
+        }
+        for (idx, iid) in old_insts.into_iter().enumerate() {
+            new_insts.push(iid);
+            for o in &after_inst[idx] {
+                new_insts.push(alloc_sem_inst(func, SemOp::DropVal(*o)));
+            }
+        }
+        func.blocks[b].insts = new_insts;
+    }
+
+    early_dropped
+}
+
 fn insert_frontier_ops(
     func: &mut SemFunc,
     dom: &SemDomTree,
     needs_arc: &[bool],
     owned: &[(ValId, BlockId)],
     live_in: &[HashSet<ValId>],
+    early_dropped: &[HashSet<ValId>],
 ) {
     let mut is_owned = vec![false; func.val_types.len()];
     for &(v, _) in owned {
@@ -233,6 +317,9 @@ fn insert_frontier_ops(
         }
 
         for &(o, def_bb) in owned {
+            if early_dropped[bb.0 as usize].contains(&o) {
+                continue;
+            }
             let alive = bb == def_bb || live_in[bb.0 as usize].contains(&o);
             if alive
                 && dom.dominates(def_bb, bb)

@@ -615,6 +615,15 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
                 ));
             }
         }
+        SemOp::CtxPush(v) => {
+            if matches!(val_ty(func, *v), SemType::Unit) {
+                return Err(format!("{ctx}: CtxPush target cannot be Unit"));
+            }
+        }
+        SemOp::CtxPop => {
+            let (_, rty) = expect_result(func, iid, inst)?;
+            expect_type(rty, &SemType::I64, &ctx)?;
+        }
     }
 
     Ok(())

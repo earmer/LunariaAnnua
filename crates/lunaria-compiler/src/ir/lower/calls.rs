@@ -7,7 +7,8 @@ use super::helpers::host_import_name;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
 use crate::checker::FnInfo;
-use crate::ir::{DEF_PARAM, InstOp, IrType, ValId};
+use crate::ir::ValId;
+use crate::ir::sem::{SemOp, SemType};
 use crate::types::{Type, TypeDefId};
 
 impl<'a> Lowerer<'a> {
@@ -51,7 +52,9 @@ impl<'a> Lowerer<'a> {
             let Some(rv) = self.lower_expr_as(object, rty)? else {
                 return Ok(None);
             };
-            arg_vals.extend(rv.slots);
+            if let Some(v) = rv.val {
+                arg_vals.push(v);
+            }
         }
         if ordered_args.len() != finfo.params.len() {
             return Ok(None);
@@ -60,7 +63,9 @@ impl<'a> Lowerer<'a> {
             let Some(av) = self.lower_expr_as(aval, &param.ty)? else {
                 return Ok(None);
             };
-            arg_vals.extend(av.slots);
+            if let Some(v) = av.val {
+                arg_vals.push(v);
+            }
         }
         Ok(Some(arg_vals))
     }
@@ -142,68 +147,25 @@ impl<'a> Lowerer<'a> {
             return Ok(Some(lv));
         }
 
-        let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
+        let Some(ret_ty) = lower_type(&finfo.ret) else {
             return Ok(None);
         };
         let Some(arg_vals) = self.lower_call_args(&finfo, callee, &ordered_args)? else {
             return Ok(None);
         };
-        let ret_slots = self.type_slots(&finfo.ret);
-        let (ret_arc_mask, ret_str_mask) = self.type_drop_masks(&finfo.ret)?;
-        if ret_slots <= 1 {
-            return Ok(self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(ret_ty),
-                    InstOp::Call {
-                        callee: finfo.id,
-                        args: arg_vals,
-                        extra_rets: Vec::new(),
-                        ret_arc_mask,
-                        ret_str_mask,
-                    },
-                )
-                .1
-                .map(|v| LoweredVal::scalar(v, finfo.ret)));
-        }
-
-        let slot_ir = |slot: u8| -> IrType {
-            if (ret_arc_mask & (1u64 << slot)) != 0 {
-                IrType::ArcHandle
-            } else if (ret_str_mask & (1u64 << slot)) != 0 {
-                IrType::StrLo
-            } else if slot > 0 && (ret_str_mask & (1u64 << (slot - 1))) != 0 {
-                IrType::StrHi
-            } else {
-                IrType::I64
-            }
-        };
-        let mut extra_rets = Vec::with_capacity((ret_slots - 1) as usize);
-        for slot in 1..ret_slots {
-            extra_rets.push(self.func.new_val(slot_ir(slot), DEF_PARAM));
-        }
-        let first_ir = slot_ir(0);
-        let (iid, Some(first_val)) = self.func.push_inst(
+        let res_ty = (ret_ty != SemType::Unit).then_some(ret_ty);
+        let (_, val) = self.func.push_inst(
             self.cur_bb,
-            Some(first_ir),
-            InstOp::Call {
+            res_ty,
+            SemOp::Call {
                 callee: finfo.id,
                 args: arg_vals,
-                extra_rets: extra_rets.clone(),
-                ret_arc_mask,
-                ret_str_mask,
             },
-        ) else {
-            return Ok(None);
-        };
-        for &er in &extra_rets {
-            self.func.val_defs[er.0 as usize] = iid;
-        }
-        let mut out = Vec::with_capacity(ret_slots as usize);
-        out.push(first_val);
-        out.extend(extra_rets);
-        Ok(Some(LoweredVal::multi(out, finfo.ret)))
+        );
+        Ok(Some(match val {
+            Some(v) => LoweredVal::new(v, finfo.ret),
+            None => LoweredVal::unit(),
+        }))
     }
 
     fn try_lower_builtin_method_call(
@@ -226,19 +188,18 @@ impl<'a> Lowerer<'a> {
             let Some(arr) = self.lower_scalar(object)? else {
                 return Ok(Some(None));
             };
-            let Some(val) = self.lower_expr_as(value, &elem)? else {
+            let Some(val) = self.lower_expr_as(value, &elem)?.and_then(|v| v.val) else {
                 return Ok(Some(None));
             };
-            self.emit_str_retains(&elem, &val.slots);
             self.func.push_inst(
                 self.cur_bb,
                 None,
-                InstOp::ArrayPush {
+                SemOp::ArrPush {
                     arr,
-                    vals: val.slots,
+                    val,
                 },
             );
-            return Ok(Some(Some(LoweredVal::scalar(self.emit_const_i64(0), Type::Unit))));
+            return Ok(Some(Some(LoweredVal::unit())));
         }
 
         if let AstNode::Ident(sym) = *self.module.arena.get(callee)
@@ -266,41 +227,22 @@ impl<'a> Lowerer<'a> {
         let Some(arg_vals) = self.lower_call_args(finfo, callee, ordered_args)? else {
             return Ok(None);
         };
-        if matches!(finfo.ret, Type::Str) {
-            let extra_ret = self.func.new_val(IrType::StrHi, DEF_PARAM);
-            let (iid, Some(first_val)) = self.func.push_inst(
-                self.cur_bb,
-                Some(IrType::StrLo),
-                InstOp::CallHost {
-                    name: host_name,
-                    args: arg_vals,
-                    extra_ret: Some(extra_ret),
-                },
-            ) else {
-                return Ok(None);
-            };
-            self.func.val_defs[extra_ret.0 as usize] = iid;
-            return Ok(Some(LoweredVal::multi(vec![first_val, extra_ret], Type::Str)));
-        }
-        let Some(ret_ty) = lower_type(self.checked, &finfo.ret) else {
+        let Some(ret_ty) = lower_type(&finfo.ret) else {
             return Ok(None);
         };
-        let res_ty = if matches!(finfo.ret, Type::Unit) {
-            None
-        } else {
-            Some(ret_ty)
-        };
+        let res_ty = (ret_ty != SemType::Unit).then_some(ret_ty);
         let (_, val) = self.func.push_inst(
             self.cur_bb,
             res_ty,
-            InstOp::CallHost {
+            SemOp::CallHost {
                 name: host_name,
                 args: arg_vals,
-                extra_ret: None,
             },
         );
-        let v = val.unwrap_or_else(|| self.emit_const_i64(0));
-        Ok(Some(LoweredVal::scalar(v, finfo.ret.clone())))
+        Ok(Some(match val {
+            Some(v) => LoweredVal::new(v, finfo.ret.clone()),
+            None => LoweredVal::unit(),
+        }))
     }
 
     fn lower_arena_alloc_call(
@@ -321,28 +263,37 @@ impl<'a> Lowerer<'a> {
         let Some(s) = self.checked.get_struct(id) else {
             return Ok(None);
         };
-        let total_slots: u8 = s
-            .fields
-            .iter()
-            .fold(0u8, |acc, f| acc.saturating_add(self.type_slots(&f.ty).max(1)))
-            .max(1);
+        let field_tys: Vec<SemType> =
+            s.fields.iter().map(|f| lower_type(&f.ty).unwrap_or(SemType::I64)).collect();
+        let mut fields = Vec::with_capacity(field_tys.len());
+        for (field_idx, fty) in field_tys.into_iter().enumerate() {
+            let fv = self
+                .func
+                .push_inst(
+                    self.cur_bb,
+                    Some(fty),
+                    SemOp::ArenaFieldGet {
+                        ptr: src_ptr,
+                        field_idx,
+                    },
+                )
+                .1
+                .unwrap();
+            fields.push(fv);
+        }
         let dst_ptr = self
             .func
             .push_inst(
                 self.cur_bb,
-                Some(IrType::ArenaPtr),
-                InstOp::ArenaAlloc {
-                    size_bytes: u16::from(total_slots) * 8,
-                    align_shift: 3,
+                Some(SemType::ArenaStruct(id)),
+                SemOp::ArenaMake {
+                    def: id,
+                    fields,
                 },
             )
             .1
             .unwrap();
-        for off in 0..total_slots {
-            let v = self.emit_mem_load(src_ptr, off, true, IrType::I64);
-            self.emit_mem_store(dst_ptr, off, true, v);
-        }
-        Ok(Some(LoweredVal::scalar(dst_ptr, Type::ArenaStruct(id))))
+        Ok(Some(LoweredVal::new(dst_ptr, Type::ArenaStruct(id))))
     }
 
     fn try_lower_len_call(
@@ -358,26 +309,30 @@ impl<'a> Lowerer<'a> {
                 value,
                 ..
             } = *self.module.arena.get(*arg)
-            && matches!(self.expr_type(value), Type::DynArray(_) | Type::Map(_, _))
         {
-            let Some(arr) = self.lower_scalar(value)? else {
-                return Ok(Some(None));
-            };
-            return Ok(Some(
-                self.func
-                    .push_inst(
-                        self.cur_bb,
-                        Some(IrType::I64),
-                        InstOp::ArrayLen {
-                            arr,
-                            slice_meta: None,
-                        },
-                    )
-                    .1
-                    .map(|v| LoweredVal::scalar(v, Type::I64)),
-            ));
+            let vty = self.expr_type(value);
+            if matches!(vty, Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)) {
+                let Some(container) = self.lower_scalar(value)? else {
+                    return Ok(Some(None));
+                };
+                let op = if matches!(vty, Type::Map(_, _)) {
+                    SemOp::MapLen {
+                        map: container,
+                    }
+                } else {
+                    SemOp::ArrLen {
+                        arr: container,
+                    }
+                };
+                return Ok(Some(
+                    self.func
+                        .push_inst(self.cur_bb, Some(SemType::I64), op)
+                        .1
+                        .map(|v| LoweredVal::new(v, Type::I64)),
+                ));
+            }
         }
-        // `s.len()` or `a.len()`
+        // `s.len()` or `a.len()` or `m.len()`
         if let AstNode::FieldAccess {
             object,
             field,
@@ -387,38 +342,34 @@ impl<'a> Lowerer<'a> {
         {
             let obj_ty = self.expr_type(object);
             if obj_ty == Type::Str {
-                let Some(lv) = self.lower_expr(object)? else {
+                let Some(s) = self.lower_scalar(object)? else {
                     return Ok(Some(None));
                 };
                 return Ok(Some(
                     self.func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(IrType::I64),
-                            InstOp::StrLen {
-                                src: [lv.slots[0], lv.slots[1]],
-                            },
-                        )
+                        .push_inst(self.cur_bb, Some(SemType::I64), SemOp::StrLen(s))
                         .1
-                        .map(|v| LoweredVal::scalar(v, Type::I64)),
+                        .map(|v| LoweredVal::new(v, Type::I64)),
                 ));
             }
-            if matches!(obj_ty, Type::DynArray(_) | Type::Map(_, _)) {
-                let Some(arr) = self.lower_scalar(object)? else {
+            if matches!(obj_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)) {
+                let Some(container) = self.lower_scalar(object)? else {
                     return Ok(Some(None));
+                };
+                let op = if matches!(obj_ty, Type::Map(_, _)) {
+                    SemOp::MapLen {
+                        map: container,
+                    }
+                } else {
+                    SemOp::ArrLen {
+                        arr: container,
+                    }
                 };
                 return Ok(Some(
                     self.func
-                        .push_inst(
-                            self.cur_bb,
-                            Some(IrType::I64),
-                            InstOp::ArrayLen {
-                                arr,
-                                slice_meta: None,
-                            },
-                        )
+                        .push_inst(self.cur_bb, Some(SemType::I64), op)
                         .1
-                        .map(|v| LoweredVal::scalar(v, Type::I64)),
+                        .map(|v| LoweredVal::new(v, Type::I64)),
                 ));
             }
         }
@@ -452,23 +403,22 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
             };
-            let Some(val) = self.lower_expr(value)? else {
+            let Some(val) = self.lower_scalar(value)? else {
                 return Ok(None);
             };
-            (format!("std.io.__{fn_name}_{suffix}"), val.slots)
+            (format!("std.io.__{fn_name}_{suffix}"), vec![val])
         } else {
             return Err(format!("wrong argument count for `std.io.{fn_name}`"));
         };
         self.func.push_inst(
             self.cur_bb,
             None,
-            InstOp::CallHost {
+            SemOp::CallHost {
                 name: host_name,
                 args: arg_vals,
-                extra_ret: None,
             },
         );
-        Ok(Some(LoweredVal::scalar(self.emit_const_i64(0), Type::Unit)))
+        Ok(Some(LoweredVal::unit()))
     }
 
     fn lower_builtin_math_call(
@@ -502,20 +452,19 @@ impl<'a> Lowerer<'a> {
                 arg_vals.push(v);
             }
         }
-        let ret_ir = if call_ty == Type::I64 {
-            IrType::I64
+        let ret_sem = if call_ty == Type::I64 {
+            SemType::I64
         } else {
-            IrType::F64
+            SemType::F64
         };
         let (_, val) = self.func.push_inst(
             self.cur_bb,
-            Some(ret_ir),
-            InstOp::CallHost {
+            Some(ret_sem),
+            SemOp::CallHost {
                 name: host_name,
                 args: arg_vals,
-                extra_ret: None,
             },
         );
-        Ok(val.map(|v| LoweredVal::scalar(v, call_ty)))
+        Ok(val.map(|v| LoweredVal::new(v, call_ty)))
     }
 }

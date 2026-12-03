@@ -542,18 +542,15 @@ fn expand_inst(
             kind,
         } => {
             let ir_ty = res_ty.map(|t| slot_ir_types(t, structs)[0]).unwrap_or(IrType::I64);
-            Ok(vec![
-                ir.push_inst(
-                    bb,
-                    Some(ir_ty),
-                    InstOp::Cast {
-                        val: val_map[val.0 as usize][0],
-                        kind: *kind,
-                    },
-                )
-                .1
-                .unwrap(),
-            ])
+            let op = if *kind == u8::MAX {
+                InstOp::Copy(val_map[val.0 as usize][0])
+            } else {
+                InstOp::Cast {
+                    val: val_map[val.0 as usize][0],
+                    kind: *kind,
+                }
+            };
+            Ok(vec![ir.push_inst(bb, Some(ir_ty), op).1.unwrap()])
         }
         SemOp::Cmp {
             op,
@@ -1619,7 +1616,7 @@ fn expand_inst(
             let Some(rty) = res_ty else {
                 ir.push_inst(
                     bb,
-                    None,
+                    Some(IrType::Unit),
                     InstOp::Call {
                         callee: *callee,
                         args: flat_args,
@@ -1634,7 +1631,7 @@ fn expand_inst(
             if ret_ir_tys.is_empty() {
                 ir.push_inst(
                     bb,
-                    None,
+                    Some(IrType::Unit),
                     InstOp::Call {
                         callee: *callee,
                         args: flat_args,
@@ -1729,6 +1726,13 @@ fn expand_inst(
         SemOp::DropVal(v) => {
             expand_drop(ir, bb, &sem.val_types[v.0 as usize], &val_map[v.0 as usize], structs);
             Ok(Vec::new())
+        }
+        SemOp::CtxPush(v) => {
+            ir.push_inst(bb, None, InstOp::CtxPush(val_map[v.0 as usize][0]));
+            Ok(Vec::new())
+        }
+        SemOp::CtxPop => {
+            Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::CtxPop).1.unwrap()])
         }
         SemOp::Nop => {
             ir.push_inst(bb, None, InstOp::Nop);

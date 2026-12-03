@@ -267,6 +267,10 @@ pub enum SemOp {
     RetainVal(ValId),
     DropVal(ValId),
 
+    // --- Context stack ---
+    CtxPush(ValId),
+    CtxPop,
+
     Nop,
 }
 
@@ -289,6 +293,7 @@ macro_rules! visit_sem_uses {
                 ..
             }
             | SemOp::FmtNew
+            | SemOp::CtxPop
             | SemOp::Nop => {}
             SemOp::Copy(v)
             | SemOp::AddI64Imm {
@@ -330,7 +335,8 @@ macro_rules! visit_sem_uses {
                 buf: v,
             }
             | SemOp::RetainVal(v)
-            | SemOp::DropVal(v) => ($f)(v),
+            | SemOp::DropVal(v)
+            | SemOp::CtxPush(v) => ($f)(v),
             SemOp::BinOp {
                 lhs: a,
                 rhs: b,

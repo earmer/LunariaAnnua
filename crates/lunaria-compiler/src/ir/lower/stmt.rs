@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use lunaria_syntax::{AstId, AstNode, AstRange, Symbol, UnaryOp};
 
-use super::opt_val::OptVal;
+use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
 use crate::checker::FieldAccessKind;
-use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
+use crate::ir::sem::{SemOp, SemTerminator, SemType};
+use crate::ir::{BlockId, CmpOp, ValId};
 use crate::types::{ModuleId, Type};
 
 impl<'a> Lowerer<'a> {
@@ -101,7 +102,10 @@ impl<'a> Lowerer<'a> {
             };
             lv
         } else {
-            LoweredVal::multi(self.emit_default_vals(&ty)?, ty)
+            match self.emit_default_val(&ty)? {
+                Some(v) => LoweredVal::new(v, ty),
+                None => LoweredVal::unit(),
+            }
         };
         self.env.insert(vname, val);
         Ok(true)
@@ -109,18 +113,18 @@ impl<'a> Lowerer<'a> {
 
     fn lower_return(&mut self, value: Option<AstId>) -> Result<bool, String> {
         let ret_ty = self.fn_ret_ty.clone();
-        let vals = if let Some(vid) = value {
+        let val = if let Some(vid) = value {
             let Some(lv) = self.lower_expr_as(vid, &ret_ty)? else {
                 return Ok(false);
             };
-            lv.slots
+            lv.val
         } else {
-            vec![self.emit_const_i64(0)]
+            None
         };
         self.func.set_term(
             self.cur_bb,
-            Terminator::Return {
-                vals,
+            SemTerminator::Return {
+                val,
             },
         );
         self.terminated = true;
@@ -139,9 +143,19 @@ impl<'a> Lowerer<'a> {
             let Some(opt_lv) = self.lower_expr(cond)? else {
                 return Ok(false);
             };
-            let (tag, payload_lv) = OptVal::unpack(opt_lv)?;
+            let Type::Optional(inner) = opt_lv.ty else {
+                return Ok(false);
+            };
+            let Some(opt_val) = opt_lv.val else {
+                return Ok(false);
+            };
+            let is_some = self
+                .func
+                .push_inst(self.cur_bb, Some(SemType::Bool), SemOp::OptIsSome(opt_val))
+                .1
+                .unwrap();
             let cap_name = self.module.interner.resolve(cap_sym).to_string();
-            (tag, Some((cap_name, payload_lv)))
+            (is_some, Some((cap_name, opt_val, *inner)))
         } else {
             let Some(cv) = self.lower_scalar(cond)? else {
                 return Ok(false);
@@ -154,7 +168,7 @@ impl<'a> Lowerer<'a> {
 
         self.func.set_term(
             self.cur_bb,
-            Terminator::Branch {
+            SemTerminator::Branch {
                 cond: cond_val,
                 then_bb,
                 then_args: Vec::new(),
@@ -166,7 +180,20 @@ impl<'a> Lowerer<'a> {
         // Lower then
         self.cur_bb = then_bb;
         self.terminated = false;
-        if let Some((cname, cval)) = cap_binding {
+        if let Some((cname, opt_val, inner_ty)) = cap_binding {
+            let Some(inner_sem) = lower_type(&inner_ty) else {
+                return Ok(false);
+            };
+            let unwrapped = self
+                .func
+                .push_inst(self.cur_bb, Some(inner_sem), SemOp::OptUnwrap(opt_val))
+                .1
+                .unwrap();
+            let cval = if inner_ty == Type::Unit {
+                LoweredVal::unit()
+            } else {
+                LoweredVal::new(unwrapped, inner_ty)
+            };
             self.env.insert(cname, cval);
         }
         if !self.lower_stmt(then_branch)? {
@@ -222,23 +249,19 @@ impl<'a> Lowerer<'a> {
         for k in mutated_keys {
             let tlv = &then_env[&k];
             let elv = &else_env[&k];
-            if tlv.slots.len() != elv.slots.len() {
-                return Ok(false);
-            }
-            let mut ps = Vec::with_capacity(tlv.slots.len());
-            for (&tv, &ev) in tlv.slots.iter().zip(elv.slots.iter()) {
-                let ty = self.func.val_types[tv.0 as usize];
-                ps.push(self.func.add_block_param(merge_bb, ty));
+            if let (Some(tv), Some(ev)) = (tlv.val, elv.val) {
+                let ty = self.func.val_types[tv.0 as usize].clone();
+                let p = self.func.add_block_param(merge_bb, ty);
                 then_args.push(tv);
                 else_args.push(ev);
+                merged_env.insert(k, LoweredVal::new(p, tlv.ty.clone()));
             }
-            merged_env.insert(k, LoweredVal::multi(ps, tlv.ty.clone()));
         }
 
         if !then_term {
             self.func.set_term(
                 then_end,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: merge_bb,
                     args: then_args,
                 },
@@ -247,7 +270,7 @@ impl<'a> Lowerer<'a> {
         if !else_term {
             self.func.set_term(
                 else_end,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: merge_bb,
                     args: else_args,
                 },
@@ -268,6 +291,7 @@ impl<'a> Lowerer<'a> {
         let Some(scr_val) = self.lower_scalar(scrutinee)? else {
             return Ok(false);
         };
+        let is_u64 = self.func.val_types[scr_val.0 as usize] == SemType::U64;
         let pre_env = self.env.clone();
         let merge_bb = self.func.new_block();
         let mut arm_ends: Vec<(BlockId, HashMap<String, LoweredVal>)> = Vec::new();
@@ -287,13 +311,17 @@ impl<'a> Lowerer<'a> {
             let next_bb = self.func.new_block();
             if let Some(tag) = tag_opt {
                 self.cur_bb = cur_test_bb;
-                let tv = self.emit_const_i64(tag);
+                let tv = if is_u64 {
+                    self.emit_const_u64(tag as u64)
+                } else {
+                    self.emit_const_i64(tag)
+                };
                 let eq = self
                     .func
                     .push_inst(
                         cur_test_bb,
-                        Some(IrType::Bool),
-                        InstOp::Cmp {
+                        Some(SemType::Bool),
+                        SemOp::Cmp {
                             op: CmpOp::Eq,
                             lhs: scr_val,
                             rhs: tv,
@@ -303,7 +331,7 @@ impl<'a> Lowerer<'a> {
                     .unwrap();
                 self.func.set_term(
                     cur_test_bb,
-                    Terminator::Branch {
+                    SemTerminator::Branch {
                         cond: eq,
                         then_bb: arm_bb,
                         then_args: Vec::new(),
@@ -314,7 +342,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.func.set_term(
                     cur_test_bb,
-                    Terminator::Jump {
+                    SemTerminator::Jump {
                         target: arm_bb,
                         args: Vec::new(),
                     },
@@ -455,24 +483,22 @@ impl<'a> Lowerer<'a> {
         let mut end_args: Vec<Vec<ValId>> = vec![Vec::new(); arm_ends.len()];
         for k in mutated_keys {
             let lv0 = &arm_ends[0].1[&k];
-            let mut ps = Vec::with_capacity(lv0.slots.len());
-            for &v0 in &lv0.slots {
-                let ty = self.func.val_types[v0.0 as usize];
-                ps.push(self.func.add_block_param(merge_bb, ty));
-            }
-            for (i, (_, e)) in arm_ends.iter().enumerate() {
-                let lv = &e[&k];
-                if lv.slots.len() != lv0.slots.len() {
-                    return Ok(false);
+            if let Some(v0) = lv0.val {
+                let ty = self.func.val_types[v0.0 as usize].clone();
+                let p = self.func.add_block_param(merge_bb, ty);
+                for (i, (_, e)) in arm_ends.iter().enumerate() {
+                    let Some(v) = e[&k].val else {
+                        return Ok(false);
+                    };
+                    end_args[i].push(v);
                 }
-                end_args[i].extend_from_slice(&lv.slots);
+                merged_env.insert(k, LoweredVal::new(p, lv0.ty.clone()));
             }
-            merged_env.insert(k, LoweredVal::multi(ps, lv0.ty.clone()));
         }
         for ((bb, _), args) in arm_ends.into_iter().zip(end_args) {
             self.func.set_term(
                 bb,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: merge_bb,
                     args,
                 },

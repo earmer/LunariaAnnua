@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use lunaria_syntax::{AstId, AstNode, BinOp, Symbol};
 
-use super::helpers::flatten_env_vars;
+use super::helpers::collect_env_vars;
 use super::types::lower_type;
 use super::{LoopInfo, LoweredVal, Lowerer};
-use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
+use crate::ir::sem::{SemOp, SemTerminator, SemType};
+use crate::ir::{BlockId, CmpOp, ValId};
 use crate::types::Type;
 
 enum ForHeader {
@@ -25,7 +26,6 @@ enum ForElemLoad {
         binding_name: String,
         elem_ty: Type,
         arr: ValId,
-        slice_meta: Option<ValId>,
     },
     Map {
         map: ValId,
@@ -46,15 +46,15 @@ impl<'a> Lowerer<'a> {
         let mut exit_env_vals = Vec::with_capacity(loop_vars.len());
         for k in loop_vars {
             let lv = &self.env[k];
-            let mut hps = Vec::with_capacity(lv.slots.len());
-            let mut eps = Vec::with_capacity(lv.slots.len());
-            for &v in &lv.slots {
-                let ty = self.func.val_types[v.0 as usize];
-                hps.push(self.func.add_block_param(header_bb, ty));
-                eps.push(self.func.add_block_param(exit_bb, ty));
+            if let Some(v) = lv.val {
+                let ty = self.func.val_types[v.0 as usize].clone();
+                let hp = self.func.add_block_param(header_bb, ty.clone());
+                let ep = self.func.add_block_param(exit_bb, ty);
+                header_env.insert(k.clone(), LoweredVal::new(hp, lv.ty.clone()));
+                exit_env_vals.push(LoweredVal::new(ep, lv.ty.clone()));
+            } else {
+                exit_env_vals.push(LoweredVal::unit());
             }
-            header_env.insert(k.clone(), LoweredVal::multi(hps, lv.ty.clone()));
-            exit_env_vals.push(LoweredVal::multi(eps, lv.ty.clone()));
         }
         exit_env_vals
     }
@@ -75,22 +75,21 @@ impl<'a> Lowerer<'a> {
 
         self.func.set_term(
             self.cur_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: preheader_bb,
                 args: Vec::new(),
             },
         );
 
-        let init_args = flatten_env_vars(&self.env, &loop_vars);
+        let init_args = collect_env_vars(&self.env, &loop_vars);
         self.func.set_term(
             preheader_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: header_bb,
                 args: init_args,
             },
         );
 
-        // Bind block params at header_bb (flattening multi-slot LoweredVal into scalar params).
         let mut header_env = self.env.clone();
         let exit_env_vals =
             self.bind_loop_header_and_exit_params(header_bb, exit_bb, &loop_vars, &mut header_env);
@@ -101,10 +100,10 @@ impl<'a> Lowerer<'a> {
         let Some(cond_val) = self.lower_scalar(cond)? else {
             return Ok(false);
         };
-        let exit_args = flatten_env_vars(&self.env, &loop_vars);
+        let exit_args = collect_env_vars(&self.env, &loop_vars);
         self.func.set_term(
             self.cur_bb,
-            Terminator::Branch {
+            SemTerminator::Branch {
                 cond: cond_val,
                 then_bb: body_bb,
                 then_args: Vec::new(),
@@ -126,10 +125,10 @@ impl<'a> Lowerer<'a> {
         self.loops.pop();
 
         if !self.terminated {
-            let back_args = flatten_env_vars(&self.env, &loop_vars);
+            let back_args = collect_env_vars(&self.env, &loop_vars);
             self.func.set_term(
                 self.cur_bb,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: header_bb,
                     args: back_args,
                 },
@@ -211,29 +210,20 @@ impl<'a> Lowerer<'a> {
                 }),
             );
         }
-        let (elem_ty, arr_val, slice_meta) = match iter_ty {
-            Type::DynArray(elem) => {
-                let Some(a) = self.lower_scalar(iter)? else {
-                    return Ok(false);
-                };
-                (*elem, a, None)
-            }
-            Type::Slice(elem) => {
-                let Some(lv) = self.lower_expr(iter)? else {
-                    return Ok(false);
-                };
-                (*elem, lv.slots[0], Some(lv.slots[1]))
-            }
+        let elem_ty = match iter_ty {
+            Type::DynArray(elem) | Type::Slice(elem) => *elem,
             _ => return Ok(false),
+        };
+        let Some(arr_val) = self.lower_scalar(iter)? else {
+            return Ok(false);
         };
         let end_val = self
             .func
             .push_inst(
                 self.cur_bb,
-                Some(IrType::I64),
-                InstOp::ArrayLen {
+                Some(SemType::I64),
+                SemOp::ArrLen {
                     arr: arr_val,
-                    slice_meta,
                 },
             )
             .1
@@ -251,7 +241,6 @@ impl<'a> Lowerer<'a> {
                 binding_name: bname,
                 elem_ty,
                 arr: arr_val,
-                slice_meta,
             }),
         )
     }
@@ -278,25 +267,25 @@ impl<'a> Lowerer<'a> {
 
         self.func.set_term(
             self.cur_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: preheader_bb,
                 args: Vec::new(),
             },
         );
 
         let mut init_args = vec![start_val];
-        init_args.extend(flatten_env_vars(&self.env, &loop_vars));
+        init_args.extend(collect_env_vars(&self.env, &loop_vars));
         self.func.set_term(
             preheader_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: header_bb,
                 args: init_args,
             },
         );
 
-        let iv_param = self.func.add_block_param(header_bb, IrType::I64);
+        let iv_param = self.func.add_block_param(header_bb, SemType::I64);
         let mut header_env = self.env.clone();
-        header_env.insert(iv_name.clone(), LoweredVal::scalar(iv_param, Type::I64));
+        header_env.insert(iv_name.clone(), LoweredVal::new(iv_param, Type::I64));
         let exit_env_vals =
             self.bind_loop_header_and_exit_params(header_bb, exit_bb, &loop_vars, &mut header_env);
 
@@ -312,8 +301,8 @@ impl<'a> Lowerer<'a> {
                     .func
                     .push_inst(
                         header_bb,
-                        Some(IrType::Bool),
-                        InstOp::Cmp {
+                        Some(SemType::Bool),
+                        SemOp::Cmp {
                             op: cmp_op,
                             lhs: iv_param,
                             rhs: end_val,
@@ -330,8 +319,8 @@ impl<'a> Lowerer<'a> {
                     .func
                     .push_inst(
                         header_bb,
-                        Some(IrType::I64),
-                        InstOp::MapNext {
+                        Some(SemType::I64),
+                        SemOp::MapNext {
                             map,
                             cursor: iv_param,
                         },
@@ -343,8 +332,8 @@ impl<'a> Lowerer<'a> {
                     .func
                     .push_inst(
                         header_bb,
-                        Some(IrType::Bool),
-                        InstOp::Cmp {
+                        Some(SemType::Bool),
+                        SemOp::Cmp {
                             op: CmpOp::Ne,
                             lhs: slot,
                             rhs: neg1,
@@ -355,10 +344,10 @@ impl<'a> Lowerer<'a> {
                 (slot, cond)
             }
         };
-        let exit_args = flatten_env_vars(&self.env, &loop_vars);
+        let exit_args = collect_env_vars(&self.env, &loop_vars);
         self.func.set_term(
             header_bb,
-            Terminator::Branch {
+            SemTerminator::Branch {
                 cond: cond_val,
                 then_bb: body_bb,
                 then_args: Vec::new(),
@@ -406,8 +395,8 @@ impl<'a> Lowerer<'a> {
     fn add_loop_step_params(&mut self, step_bb: BlockId, loop_vars: &[String]) -> Vec<ValId> {
         let mut step_params = Vec::with_capacity(loop_vars.len());
         for k in loop_vars {
-            for &v in &self.env[k].slots {
-                let ty = self.func.val_types[v.0 as usize];
+            if let Some(v) = self.env[k].val {
+                let ty = self.func.val_types[v.0 as usize].clone();
                 step_params.push(self.func.add_block_param(step_bb, ty));
             }
         }
@@ -429,10 +418,10 @@ impl<'a> Lowerer<'a> {
         exit_env_vals: Vec<LoweredVal>,
     ) {
         if !self.terminated {
-            let step_args = flatten_env_vars(&self.env, &loop_vars);
+            let step_args = collect_env_vars(&self.env, &loop_vars);
             self.func.set_term(
                 self.cur_bb,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: step_bb,
                     args: step_args,
                 },
@@ -442,8 +431,8 @@ impl<'a> Lowerer<'a> {
             .func
             .push_inst(
                 step_bb,
-                Some(IrType::I64),
-                InstOp::AddI64Imm {
+                Some(SemType::I64),
+                SemOp::AddI64Imm {
                     lhs: iv_param,
                     imm: 1,
                 },
@@ -454,7 +443,7 @@ impl<'a> Lowerer<'a> {
         back_args.extend(step_params);
         self.func.set_term(
             step_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: header_bb,
                 args: back_args,
             },
@@ -489,36 +478,21 @@ impl<'a> Lowerer<'a> {
                 binding_name,
                 elem_ty,
                 arr,
-                slice_meta,
             } => {
-                let slots = self.type_slots(&elem_ty).max(1);
-                if slots == 1 && slice_meta.is_none() {
-                    let et = lower_type(self.checked, &elem_ty).unwrap_or(IrType::I64);
-                    let v = self
-                        .func
-                        .push_inst(
-                            body_bb,
-                            Some(et),
-                            InstOp::ArrGet1 {
-                                arr,
-                                idx: slot_val,
-                            },
-                        )
-                        .1
-                        .unwrap();
-                    self.env.insert(binding_name.clone(), LoweredVal::scalar(v, elem_ty));
-                } else {
-                    let elem_slot_tys = self.slot_ir_types(&elem_ty);
-                    let vs = self.emit_array_load(
+                let et = lower_type(&elem_ty)?;
+                let v = self
+                    .func
+                    .push_inst(
                         body_bb,
-                        arr,
-                        slice_meta,
-                        slot_val,
-                        0,
-                        &elem_slot_tys,
-                    )?;
-                    self.env.insert(binding_name.clone(), LoweredVal::multi(vs, elem_ty));
-                }
+                        Some(et),
+                        SemOp::ArrGet {
+                            arr,
+                            idx: slot_val,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                self.env.insert(binding_name.clone(), LoweredVal::new(v, elem_ty));
                 Some((Some(binding_name), None))
             }
             ForElemLoad::Map {
@@ -527,15 +501,35 @@ impl<'a> Lowerer<'a> {
                 key_ty,
                 val_binding,
             } => {
-                let key_w = self.type_slots(&key_ty).max(1);
-                let key_slot_tys = self.slot_ir_types(&key_ty);
-                let kvs = self.emit_array_load(body_bb, map, None, slot_val, 0, &key_slot_tys)?;
-                self.env.insert(key_name.clone(), LoweredVal::multi(kvs, key_ty));
+                let kt = lower_type(&key_ty)?;
+                let kv = self
+                    .func
+                    .push_inst(
+                        body_bb,
+                        Some(kt),
+                        SemOp::MapEntryKey {
+                            map,
+                            entry_idx: slot_val,
+                        },
+                    )
+                    .1
+                    .unwrap();
+                self.env.insert(key_name.clone(), LoweredVal::new(kv, key_ty));
                 let val_name = if let Some((vname, val_ty)) = val_binding {
-                    let val_slot_tys = self.slot_ir_types(&val_ty);
-                    let vvs =
-                        self.emit_array_load(body_bb, map, None, slot_val, key_w, &val_slot_tys)?;
-                    self.env.insert(vname.clone(), LoweredVal::multi(vvs, val_ty));
+                    let vt = lower_type(&val_ty)?;
+                    let vv = self
+                        .func
+                        .push_inst(
+                            body_bb,
+                            Some(vt),
+                            SemOp::MapEntryVal {
+                                map,
+                                entry_idx: slot_val,
+                            },
+                        )
+                        .1
+                        .unwrap();
+                    self.env.insert(vname.clone(), LoweredVal::new(vv, val_ty));
                     Some(vname)
                 } else {
                     None
@@ -549,10 +543,10 @@ impl<'a> Lowerer<'a> {
         let Some(lp) = self.loops.last() else {
             return Ok(false);
         };
-        let args = flatten_env_vars(&self.env, &lp.loop_vars);
+        let args = collect_env_vars(&self.env, &lp.loop_vars);
         self.func.set_term(
             self.cur_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: lp.exit_bb,
                 args,
             },
@@ -565,10 +559,10 @@ impl<'a> Lowerer<'a> {
         let Some(lp) = self.loops.last() else {
             return Ok(false);
         };
-        let args = flatten_env_vars(&self.env, &lp.loop_vars);
+        let args = collect_env_vars(&self.env, &lp.loop_vars);
         self.func.set_term(
             self.cur_bb,
-            Terminator::Jump {
+            SemTerminator::Jump {
                 target: lp.header_bb,
                 args,
             },
