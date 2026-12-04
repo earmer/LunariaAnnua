@@ -837,3 +837,59 @@ end
 "#;
     assert_eq!(run_source(src), 127);
 }
+
+#[test]
+fn register_pressure_245_to_260_exact_within_bounds_and_clean_error_on_overflow() {
+    // 245 live scalars + StrConcat (needs 6 temp slots -> 251 <= 255) must compile and run accurately.
+    let mut ok_src = String::from("pub fn main() -> i64\n");
+    for i in 0..240 {
+        ok_src.push_str(&format!("    let v{i}: i64 = 1\n"));
+    }
+    ok_src.push_str("    let s = \"hello_world_\" + \"lunaria_245\"\n");
+    ok_src.push_str("    var sum: i64 = s.len()\n");
+    for i in 0..240 {
+        ok_src.push_str(&format!("    sum += v{i}\n"));
+    }
+    ok_src.push_str("    return sum\nend\n");
+    assert_eq!(run_source(&ok_src), 240 + 23);
+
+    // 256 live values + ArrayPush must return a clean CompileError (register overflow) rather than silently wrapping.
+    let mut ovf_src = String::from("pub fn main() -> i64\n    var arr: [..]i64 = []\n");
+    for i in 0..256 {
+        ovf_src.push_str(&format!("    let v{i}: i64 = -({i} + 1)\n"));
+    }
+    ovf_src.push_str("    arr.push(v0)\n    var sum: i64 = 0\n");
+    for i in 0..256 {
+        ovf_src.push_str(&format!("    sum += v{i}\n"));
+    }
+    ovf_src.push_str("    return sum + arr[0]\nend\n");
+    assert!(
+        lunaria_compiler::compile_source("reg_overflow_256", &ovf_src).is_err(),
+        "exceeding 255 registers must return a clean CompileError"
+    );
+}
+
+#[test]
+fn nested_loop_coalescing_preserves_shared_registers() {
+    let src = r#"
+pub fn main() -> i64
+    var outer_sum: i64 = 0
+    var i: i64 = 0
+    while i < 5 do
+        var j: i64 = 0
+        var inner_acc: i64 = i * 10
+        while j < 4 do
+            let tmp = inner_acc + j
+            inner_acc = tmp + 1
+            j += 1
+        end
+        outer_sum += inner_acc + i
+        i += 1
+    end
+    return outer_sum
+end
+"#;
+    // For i in 0..5: inner_acc starts at 10*i, each of 4 iters adds j+1 -> +10 -> 10*i + 10.
+    // outer_sum += (10*i + 10) + i = 11*i + 10. Sum_{i=0..4} (11*i + 10) = 11*10 + 50 = 160.
+    assert_eq!(run_source(src), 160);
+}

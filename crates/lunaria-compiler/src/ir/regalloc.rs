@@ -53,7 +53,10 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
     let mut fixed = vec![None; num_vals];
     let mut param_reg: u8 = 0;
     for &(v, ty, _) in &func.params {
-        let slots = ty.slots().max(1);
+        let slots = ty.slots();
+        if slots == 0 {
+            continue;
+        }
         fixed[v.0 as usize] = Some(param_reg);
         param_reg = param_reg
             .checked_add(slots)
@@ -223,23 +226,25 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
     // Build sorted intervals.
     let mut intervals = Vec::with_capacity(num_vals);
     for i in 0..num_vals {
-        if start[i] != u32::MAX {
+        let slots = func.val_types[i].slots();
+        if slots > 0 && start[i] != u32::MAX {
             intervals.push(Interval {
                 val: ValId(i as u32),
                 start: start[i],
                 end: end[i],
-                slots: func.val_types[i].slots().max(1),
+                slots,
                 fixed_reg: fixed[i],
             });
         }
     }
     intervals.sort_by_key(|iv| (iv.start, iv.val.0));
 
-    // Linear-scan allocation with a 256-slot occupancy + owner table (P0-3: never clobber a third live value).
+    // Linear-scan allocation with per-register active holder sets so coalesced
+    // shared registers are only freed once all sharing ValIds have expired.
     let mut val_regs = vec![0u8; num_vals];
     let mut active: Vec<(u32 /* end */, u8 /* reg */, u8 /* slots */, ValId)> = Vec::new();
     let mut in_use = [false; 256];
-    let mut reg_owner: [Option<ValId>; 256] = [None; 256];
+    let mut reg_holders: [Vec<ValId>; 256] = std::array::from_fn(|_| Vec::new());
     let mut max_reg: u8 = param_reg;
 
     for iv in intervals {
@@ -248,9 +253,9 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
             if a_end < iv.start {
                 for s in 0..a_slots {
                     let idx = (a_reg + s) as usize;
-                    if reg_owner[idx] == Some(a_val) {
+                    reg_holders[idx].retain(|&v| v != a_val);
+                    if reg_holders[idx].is_empty() {
                         in_use[idx] = false;
-                        reg_owner[idx] = None;
                     }
                 }
                 false
@@ -267,7 +272,9 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
             && {
                 let hr = val_regs[hval.0 as usize] as usize;
                 !in_use[hr]
-                    || (reg_owner[hr] == Some(hval) && last_real_use[hval.0 as usize] <= iv.start)
+                    || (reg_holders[hr].len() == 1
+                        && reg_holders[hr][0] == hval
+                        && last_real_use[hval.0 as usize] <= iv.start)
             }
         {
             val_regs[hval.0 as usize]
@@ -279,10 +286,12 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         for s in 0..iv.slots {
             let idx = (reg + s) as usize;
             in_use[idx] = true;
-            reg_owner[idx] = Some(iv.val);
+            reg_holders[idx].push(iv.val);
         }
         val_regs[iv.val.0 as usize] = reg;
-        let top = reg.saturating_add(iv.slots);
+        let top = reg
+            .checked_add(iv.slots)
+            .ok_or_else(|| "register overflow: function exceeds 255 registers".to_string())?;
         if top > max_reg {
             max_reg = top;
         }

@@ -185,11 +185,21 @@ impl Instruction {
         Self::ad(op, a, d as u16)
     }
 
+    /// Encodes an `E(i24)` instruction, returning an error if `offset` is outside `[I24_MIN, I24_MAX]`.
+    pub const fn try_e(op: Opcode, offset: i32) -> Result<Self, &'static str> {
+        if offset < I24_MIN || offset > I24_MAX {
+            return Err("i24 offset out of range");
+        }
+        let word = (op as u32) | (((offset as u32) & 0x00FF_FFFF) << 8);
+        Ok(Self(word))
+    }
+
     /// Encodes an `E(i24)` instruction. Panics if `offset` is outside `[I24_MIN, I24_MAX]`.
     pub const fn e(op: Opcode, offset: i32) -> Self {
-        assert!(offset >= I24_MIN && offset <= I24_MAX, "i24 offset out of range");
-        let word = (op as u32) | (((offset as u32) & 0x00FF_FFFF) << 8);
-        Self(word)
+        match Self::try_e(op, offset) {
+            Ok(insn) => insn,
+            Err(msg) => panic!("{}", msg),
+        }
     }
 
     pub const fn raw(self) -> u32 {

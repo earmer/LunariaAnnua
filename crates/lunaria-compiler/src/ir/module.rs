@@ -184,7 +184,7 @@ pub fn generate_module_spanned_with_options(
         opt::finalize_flat_ir(&mut ir_func);
         let ra = regalloc::allocate_regs(&ir_func)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
-        let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots().max(1)).sum();
+        let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots()).sum();
         let mut emit_ctx = emit::EmitContext {
             code: &mut code,
             constants: &mut constants,

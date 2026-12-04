@@ -116,6 +116,38 @@ enum PatchKind {
     },
 }
 
+struct FrameLayout {
+    base: u8,
+    cursor: u8,
+    max_frame: u8,
+}
+
+impl FrameLayout {
+    fn new(base: u8) -> Self {
+        Self {
+            base,
+            cursor: base,
+            max_frame: base,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = self.base;
+    }
+
+    fn alloc_temp(&mut self, n: u8) -> Result<u8, String> {
+        let start = self.cursor;
+        let end = start
+            .checked_add(n)
+            .ok_or_else(|| "register overflow: temporary slots exceed 255 registers".to_string())?;
+        self.cursor = end;
+        if end > self.max_frame {
+            self.max_frame = end;
+        }
+        Ok(start)
+    }
+}
+
 /// Emits 32-bit bytecode for `func` using `ra`, returning `max_stack_size`.
 pub fn emit_function(
     ctx: &mut EmitContext<'_>,
@@ -125,7 +157,7 @@ pub fn emit_function(
     let reg = |v: ValId| ra.val_regs[v.0 as usize];
     let mut block_pcs = vec![0usize; func.blocks.len()];
     let mut patches: Vec<PatchKind> = Vec::new();
-    let mut max_stack = ra.max_stack_size;
+    let mut frame = FrameLayout::new(ra.max_stack_size);
 
     for (rpo_pos, &bb) in ra.rpo.iter().enumerate() {
         block_pcs[bb.0 as usize] = ctx.code.len();
@@ -133,6 +165,7 @@ pub fn emit_function(
         let block = &func.blocks[bb.0 as usize];
 
         for &iid in &block.insts {
+            frame.reset();
             let inst = &func.insts[iid.0 as usize];
             if !matches!(inst.op, InstOp::Nop)
                 && let (Some(dbg), Some((file_id, line))) = (
@@ -140,7 +173,9 @@ pub fn emit_function(
                     func.inst_locs.get(iid.0 as usize).copied().flatten(),
                 )
             {
-                dbg.push_line(ctx.code.len() as u32, file_id, line);
+                let pc_u32 = u32::try_from(ctx.code.len())
+                    .map_err(|_| "bytecode length exceeds u32::MAX".to_string())?;
+                dbg.push_line(pc_u32, file_id, line);
             }
             let dst = inst.result.map(reg).unwrap_or(0);
             match &inst.op {
@@ -154,9 +189,11 @@ pub fn emit_function(
                     ctx.emit(Instruction::ad_signed(Opcode::LoadImm, dst, i16::from(*b)));
                 }
                 InstOp::Copy(v) => {
-                    let s = reg(*v);
-                    if dst != s {
-                        ctx.abc(Opcode::Mov, dst, s, 0);
+                    if func.val_types[v.0 as usize].slots() > 0 {
+                        let s = reg(*v);
+                        if dst != s {
+                            ctx.abc(Opcode::Mov, dst, s, 0);
+                        }
                     }
                 }
                 InstOp::AddI64Imm {
@@ -179,8 +216,7 @@ pub fn emit_function(
                     val,
                     is_float,
                 } => {
-                    let tmp = max_stack;
-                    max_stack = max_stack.saturating_add(1);
+                    let tmp = frame.alloc_temp(1)?;
                     if *is_float {
                         ctx.emit_int(tmp, i64::MIN)?;
                         ctx.abc(Opcode::BitXor, dst, tmp, reg(*val));
@@ -190,14 +226,12 @@ pub fn emit_function(
                     }
                 }
                 InstOp::BitNot(v) => {
-                    let tmp = max_stack;
-                    max_stack = max_stack.saturating_add(1);
+                    let tmp = frame.alloc_temp(1)?;
                     ctx.emit(Instruction::ad_signed(Opcode::LoadImm, tmp, -1));
                     ctx.emit(Instruction::abc(Opcode::BitXor, dst, reg(*v), tmp));
                 }
                 InstOp::Not(v) => {
-                    let tmp = max_stack;
-                    max_stack = max_stack.saturating_add(1);
+                    let tmp = frame.alloc_temp(1)?;
                     ctx.emit(Instruction::ad_signed(Opcode::LoadImm, tmp, 0));
                     ctx.emit(Instruction::abc(Opcode::CmpEq, dst, reg(*v), tmp));
                 }
@@ -212,7 +246,7 @@ pub fn emit_function(
                     lhs,
                     rhs,
                 } => {
-                    emit_cmp(ctx, dst, *op, reg(*lhs), reg(*rhs), &mut max_stack);
+                    emit_cmp(ctx, dst, *op, reg(*lhs), reg(*rhs), &mut frame)?;
                 }
                 InstOp::ArrayNew {
                     elem_slots,
@@ -233,8 +267,7 @@ pub fn emit_function(
                     slice_meta,
                 } => {
                     if let Some(meta) = slice_meta {
-                        let tmp = ra.max_stack_size;
-                        max_stack = max_stack.max(tmp.saturating_add(2));
+                        let tmp = frame.alloc_temp(2)?;
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
                         ctx.abc(Opcode::ArrayLen, dst, tmp, 1);
@@ -249,23 +282,17 @@ pub fn emit_function(
                     offset,
                     extra_dsts,
                 } => {
-                    let width = (1 + extra_dsts.len()) as u8;
-                    let tmp_base = ra.max_stack_size;
+                    let width = u8::try_from(1 + extra_dsts.len())
+                        .map_err(|_| "ArrayLoad width exceeds u8::MAX".to_string())?;
                     let obj_reg = if let Some(meta) = slice_meta {
-                        let s = tmp_base;
+                        let s = frame.alloc_temp(2)?;
                         ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
                         s
                     } else {
                         reg(*arr)
                     };
-                    let out_base = tmp_base
-                        + if slice_meta.is_some() {
-                            2
-                        } else {
-                            0
-                        };
-                    max_stack = max_stack.max(out_base.saturating_add(width));
+                    let out_base = frame.alloc_temp(width)?;
                     ctx.abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx));
                     ctx.abc(Opcode::Nop, width, *offset, u8::from(slice_meta.is_some()));
                     ctx.abc(Opcode::Mov, dst, out_base, 0);
@@ -280,23 +307,17 @@ pub fn emit_function(
                     offset,
                     vals,
                 } => {
-                    let width = vals.len() as u8;
-                    let tmp_base = ra.max_stack_size;
+                    let width = u8::try_from(vals.len())
+                        .map_err(|_| "ArrayStore width exceeds u8::MAX".to_string())?;
                     let obj_reg = if let Some(meta) = slice_meta {
-                        let s = tmp_base;
+                        let s = frame.alloc_temp(2)?;
                         ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
                         s
                     } else {
                         reg(*arr)
                     };
-                    let val_base = tmp_base
-                        + if slice_meta.is_some() {
-                            2
-                        } else {
-                            0
-                        };
-                    max_stack = max_stack.max(val_base.saturating_add(width));
+                    let val_base = frame.alloc_temp(width)?;
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, val_base + i as u8, reg(v), 0));
                     }
@@ -311,34 +332,23 @@ pub fn emit_function(
                     flags,
                     out_meta,
                 } => {
-                    let tmp = ra.max_stack_size;
                     let obj_reg = if let Some(meta) = slice_meta {
+                        let tmp = frame.alloc_temp(2)?;
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
                         tmp
                     } else {
                         reg(*arr)
                     };
-                    let b_base = tmp
-                        + if slice_meta.is_some() {
-                            2
-                        } else {
-                            0
-                        };
                     let bounds_reg = if let (Some(l), Some(h)) = (lo, hi) {
+                        let b_base = frame.alloc_temp(2)?;
                         ctx.emit(Instruction::abc(Opcode::Mov, b_base, reg(*l), 0));
                         ctx.emit(Instruction::abc(Opcode::Mov, b_base + 1, reg(*h), 0));
                         b_base
                     } else {
                         0
                     };
-                    let out_base = b_base
-                        + if lo.is_some() {
-                            2
-                        } else {
-                            0
-                        };
-                    max_stack = max_stack.max(out_base.saturating_add(2));
+                    let out_base = frame.alloc_temp(2)?;
                     ctx.abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg);
                     ctx.abc(Opcode::Nop, *flags, 0, 0);
                     ctx.abc(Opcode::Mov, dst, out_base, 0);
@@ -362,8 +372,7 @@ pub fn emit_function(
                     key,
                     found_val,
                 } => {
-                    let pair = ra.max_stack_size;
-                    max_stack = max_stack.max(pair.saturating_add(2));
+                    let pair = frame.alloc_temp(2)?;
                     ctx.emit(Instruction::abc(Opcode::MapGet, pair, reg(*map), reg(*key)));
                     ctx.abc(Opcode::Mov, dst, pair, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*found_val), pair + 1, 0));
@@ -373,8 +382,9 @@ pub fn emit_function(
                     key_vals,
                     is_str,
                 } => {
-                    let k_base = ra.max_stack_size;
-                    max_stack = max_stack.max(k_base.saturating_add(key_vals.len() as u8));
+                    let kw = u8::try_from(key_vals.len())
+                        .map_err(|_| "MapFind key width exceeds u8::MAX".to_string())?;
+                    let k_base = frame.alloc_temp(kw)?;
                     for (i, &kv) in key_vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, k_base + i as u8, reg(kv), 0));
                     }
@@ -392,8 +402,7 @@ pub fn emit_function(
                     len_val,
                 } => {
                     let c = ctx.intern_string(text)?;
-                    let pair = ra.max_stack_size;
-                    max_stack = max_stack.max(pair.saturating_add(2));
+                    let pair = frame.alloc_temp(2)?;
                     ctx.emit(Instruction::ad(Opcode::LoadStr, pair, c));
                     ctx.abc(Opcode::Mov, dst, pair, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*len_val), pair + 1, 0));
@@ -402,8 +411,7 @@ pub fn emit_function(
                     lhs,
                     rhs,
                 } => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(4));
+                    let tmp = frame.alloc_temp(4)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(lhs[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(lhs[1]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(rhs[0]), 0));
@@ -411,15 +419,13 @@ pub fn emit_function(
                     ctx.abc(Opcode::CmpEqStr, dst, tmp, tmp + 2);
                 }
                 InstOp::StrRetain(s) => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    let tmp = frame.alloc_temp(2)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(s[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(s[1]), 0));
                     ctx.abc(Opcode::StrRetain, tmp, 0, 0);
                 }
                 InstOp::StrRelease(s) => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    let tmp = frame.alloc_temp(2)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(s[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(s[1]), 0));
                     ctx.abc(Opcode::StrRelease, tmp, 0, 0);
@@ -427,8 +433,7 @@ pub fn emit_function(
                 InstOp::StrLen {
                     src,
                 } => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(2));
+                    let tmp = frame.alloc_temp(2)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(src[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(src[1]), 0));
                     ctx.abc(Opcode::StrLen, dst, tmp, 0);
@@ -438,8 +443,7 @@ pub fn emit_function(
                     rhs,
                     hi_val,
                 } => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(6));
+                    let tmp = frame.alloc_temp(6)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(lhs[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(lhs[1]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(rhs[0]), 0));
@@ -454,8 +458,7 @@ pub fn emit_function(
                     end,
                     hi_val,
                 } => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(6));
+                    let tmp = frame.alloc_temp(6)?;
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(src[0]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(src[1]), 0));
                     ctx.emit(Instruction::abc(Opcode::Mov, tmp + 2, reg(*start), 0));
@@ -482,8 +485,7 @@ pub fn emit_function(
                     arc_mask,
                     str_mask,
                 } => {
-                    let s_reg = max_stack;
-                    max_stack = max_stack.saturating_add(1);
+                    let s_reg = frame.alloc_temp(1)?;
                     ctx.emit_int(s_reg, i64::from(*size_bytes))?;
                     emit_alloc_with_masks(ctx, Opcode::ArcAlloc, dst, s_reg, *arc_mask, *str_mask)?;
                 }
@@ -506,13 +508,9 @@ pub fn emit_function(
                     extra_rets,
                     ..
                 } => {
-                    let arg_base = ra.max_stack_size;
-                    let needed = arg_base
-                        .checked_add(args.len() as u8)
-                        .ok_or_else(|| "call arguments exceed 255 registers".to_string())?;
-                    if needed > max_stack {
-                        max_stack = needed;
-                    }
+                    let n_args = u8::try_from(args.len())
+                        .map_err(|_| "call arguments exceed 255 registers".to_string())?;
+                    let arg_base = frame.alloc_temp(n_args)?;
                     for (i, &a) in args.iter().enumerate() {
                         let d = arg_base + i as u8;
                         let s = reg(a);
@@ -520,8 +518,13 @@ pub fn emit_function(
                             ctx.abc(Opcode::Mov, d, s, 0);
                         }
                     }
-                    let vm_idx = ctx.fn_vm_index[callee] as u8;
-                    ctx.abc(Opcode::Call, arg_base, vm_idx, dst);
+                    let call_dst = match inst.result {
+                        Some(r) if func.val_types[r.0 as usize].slots() > 0 => reg(r),
+                        _ => frame.alloc_temp(1)?,
+                    };
+                    let vm_idx = u8::try_from(ctx.fn_vm_index[callee])
+                        .map_err(|_| "function index exceeds u8::MAX".to_string())?;
+                    ctx.abc(Opcode::Call, arg_base, vm_idx, call_dst);
                     for &er in extra_rets {
                         ctx.abc(Opcode::CtxPop, reg(er), 0, 0);
                     }
@@ -531,19 +534,14 @@ pub fn emit_function(
                     args,
                     extra_ret,
                 } => {
-                    let arg_base = ra.max_stack_size;
                     let ret_slots = if extra_ret.is_some() {
                         2
                     } else {
                         1
                     };
-                    let slots = args.len().max(ret_slots) as u8;
-                    let needed = arg_base
-                        .checked_add(slots)
-                        .ok_or_else(|| "host call arguments exceed 255 registers".to_string())?;
-                    if needed > max_stack {
-                        max_stack = needed;
-                    }
+                    let slots = u8::try_from(args.len().max(ret_slots))
+                        .map_err(|_| "host call arguments exceed 255 registers".to_string())?;
+                    let arg_base = frame.alloc_temp(slots)?;
                     for (i, &a) in args.iter().enumerate() {
                         let d = arg_base + i as u8;
                         let s = reg(a);
@@ -553,7 +551,9 @@ pub fn emit_function(
                     }
                     let hid = ctx.intern_host_import(name)?;
                     ctx.emit(Instruction::ad(Opcode::CallHost, arg_base, hid));
-                    if inst.result.is_some() && dst != arg_base {
+                    if inst.result.is_some_and(|r| func.val_types[r.0 as usize].slots() > 0)
+                        && dst != arg_base
+                    {
                         ctx.abc(Opcode::Mov, dst, arg_base, 0);
                     }
                     if let Some(er) = extra_ret {
@@ -573,9 +573,9 @@ pub fn emit_function(
                     arr,
                     vals,
                 } => {
-                    let base = max_stack;
-                    let w = vals.len() as u8;
-                    max_stack = max_stack.saturating_add(w);
+                    let w = u8::try_from(vals.len())
+                        .map_err(|_| "ArrayPush element width exceeds u8::MAX".to_string())?;
+                    let base = frame.alloc_temp(w)?;
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, base + i as u8, reg(v), 0));
                     }
@@ -596,6 +596,7 @@ pub fn emit_function(
         }
 
         // Emit terminator.
+        frame.reset();
         match &block.term {
             Terminator::Jump {
                 target,
@@ -603,11 +604,12 @@ pub fn emit_function(
             } => {
                 emit_block_arg_moves(
                     ctx,
+                    func,
                     &func.blocks[target.0 as usize].params,
                     args,
                     &reg,
-                    &mut max_stack,
-                );
+                    &mut frame,
+                )?;
                 if next_bb != Some(*target) {
                     let pc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
                     patches.push(PatchKind::JmpE {
@@ -637,11 +639,12 @@ pub fn emit_function(
                 }
                 emit_block_arg_moves(
                     ctx,
+                    func,
                     &func.blocks[then_bb.0 as usize].params,
                     then_args,
                     &reg,
-                    &mut max_stack,
-                );
+                    &mut frame,
+                )?;
                 if has_else_moves || next_bb != Some(*then_bb) {
                     let jpc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
                     patches.push(PatchKind::JmpE {
@@ -656,11 +659,12 @@ pub fn emit_function(
                     ctx.code[patch_pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond_reg, off);
                     emit_block_arg_moves(
                         ctx,
+                        func,
                         &func.blocks[else_bb.0 as usize].params,
                         else_args,
                         &reg,
-                        &mut max_stack,
-                    );
+                        &mut frame,
+                    )?;
                     if next_bb != Some(*else_bb) {
                         let jpc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
                         patches.push(PatchKind::JmpE {
@@ -673,10 +677,15 @@ pub fn emit_function(
             Terminator::Return {
                 vals,
             } => {
-                for &v in vals.iter().skip(1).rev() {
+                let non_unit: Vec<ValId> = vals
+                    .iter()
+                    .copied()
+                    .filter(|v| func.val_types[v.0 as usize].slots() > 0)
+                    .collect();
+                for &v in non_unit.iter().skip(1).rev() {
                     ctx.emit(Instruction::abc(Opcode::CtxPush, reg(v), 0, 0));
                 }
-                let r = vals.first().copied().map(reg).unwrap_or(0);
+                let r = non_unit.first().copied().map(reg).unwrap_or(0);
                 ctx.abc(Opcode::Ret, r, 0, 0);
             }
             Terminator::Unreachable => {}
@@ -691,13 +700,14 @@ pub fn emit_function(
                 target,
             } => {
                 let target_pc = block_pcs[target.0 as usize];
-                let off = (target_pc as isize - pc as isize) as i32;
+                let off = i32::try_from(target_pc as isize - pc as isize)
+                    .map_err(|_| "jump offset exceeds i24 range".to_string())?;
                 let op = if off < 0 {
                     Opcode::JmpBack
                 } else {
                     Opcode::Jmp
                 };
-                ctx.code[pc] = Instruction::e(op, off);
+                ctx.code[pc] = Instruction::try_e(op, off).map_err(|e| e.to_string())?;
             }
             PatchKind::JmpIfNotAd {
                 pc,
@@ -712,20 +722,22 @@ pub fn emit_function(
         }
     }
 
-    Ok(max_stack.max(1))
+    Ok(frame.max_frame.max(1))
 }
 
 /// Emits parallel register moves for block parameters, breaking cycles via a scratch register.
 fn emit_block_arg_moves(
     ctx: &mut EmitContext<'_>,
+    func: &IrFunc,
     params: &[ValId],
     args: &[ValId],
     reg: &impl Fn(ValId) -> u8,
-    max_stack: &mut u8,
-) {
+    frame: &mut FrameLayout,
+) -> Result<(), String> {
     let mut pending: Vec<(u8, u8)> = params
         .iter()
         .zip(args.iter())
+        .filter(|&(&p, _)| func.val_types[p.0 as usize].slots() > 0)
         .map(|(&p, &a)| (reg(p), reg(a)))
         .filter(|&(d, s)| d != s)
         .collect();
@@ -738,23 +750,29 @@ fn emit_block_arg_moves(
             ctx.abc(Opcode::Mov, d, s, 0);
         } else {
             // Cycle: break it with a scratch register.
-            let scratch = *max_stack;
-            *max_stack = max_stack.saturating_add(1);
+            let scratch = frame.alloc_temp(1)?;
             let (d, s) = pending[0];
             ctx.abc(Opcode::Mov, scratch, s, 0);
             pending[0] = (d, scratch);
         }
     }
+    Ok(())
 }
 
-fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max_stack: &mut u8) {
+fn emit_cmp(
+    ctx: &mut EmitContext<'_>,
+    dst: u8,
+    op: CmpOp,
+    lhs: u8,
+    rhs: u8,
+    frame: &mut FrameLayout,
+) -> Result<(), String> {
     match op {
         CmpOp::Eq => {
             ctx.abc(Opcode::CmpEq, dst, lhs, rhs);
         }
         CmpOp::Ne => {
-            let z = *max_stack;
-            *max_stack = max_stack.saturating_add(1);
+            let z = frame.alloc_temp(1)?;
             ctx.abc(Opcode::CmpEq, dst, lhs, rhs);
             ctx.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
             ctx.abc(Opcode::CmpEq, dst, dst, z);
@@ -781,8 +799,7 @@ fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max
             ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
         }
         CmpOp::NeF64 => {
-            let z = *max_stack;
-            *max_stack = max_stack.saturating_add(1);
+            let z = frame.alloc_temp(1)?;
             ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
             ctx.emit(Instruction::ad_signed(Opcode::LoadImm, z, 0));
             ctx.abc(Opcode::CmpEq, dst, dst, z);
@@ -794,6 +811,7 @@ fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max
             ctx.abc(Opcode::CmpLeF64, dst, lhs, rhs);
         }
     }
+    Ok(())
 }
 
 fn bin_opcode(op: BinOp, is_float: bool, is_unsigned: bool) -> Result<Opcode, String> {
