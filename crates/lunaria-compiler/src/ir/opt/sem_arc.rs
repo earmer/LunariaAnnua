@@ -64,9 +64,6 @@ fn collect_owned(func: &SemFunc, needs_arc: &[bool]) -> Vec<(ValId, BlockId)> {
                 | SemOp::StrSlice {
                     ..
                 }
-                | SemOp::FmtFinish {
-                    ..
-                }
                 | SemOp::Call {
                     ..
                 }

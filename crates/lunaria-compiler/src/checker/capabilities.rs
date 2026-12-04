@@ -8,45 +8,23 @@ use super::{FnId, FnInfo, StructInfo, TypeChecker};
 use crate::types::{StructKind, Type};
 
 impl<'a> TypeChecker<'a> {
-    /// Pass 3: Enforce Arena POD isolation rules on struct definitions.
+    /// Pass 3: Enforce non-recursive value struct layouts.
     pub(super) fn check_arena_pod_isolation(&mut self) {
         let structs_snapshot: Vec<StructInfo> = self.program.structs.clone();
         for s in &structs_snapshot {
-            for f in &s.fields {
-                if s.kind == StructKind::Value && self.has_recursive_layout(&f.ty, s.id) {
-                    self.err(
-                        s.id.module,
-                        "E3105",
-                        format!("struct `{}` embeds itself inline", s.name),
-                        f.span,
-                    );
-                }
-                let diag = match s.kind {
-                    StructKind::Arena if !self.arena_payload_is_pod(&f.ty) => Some((
-                        "E3101",
-                        format!(
-                            "arena struct `{}` field `{}` has ARC-managed type `{}`; arena structs must be POD",
-                            s.name, f.name, f.ty
-                        ),
-                    )),
-                    StructKind::Ref if self.contains_type(&f.ty, Type::is_arena_type) => Some((
-                        "E3102",
-                        format!(
-                            "ref struct `{}` field `{}` holds arena type `{}`; arena values must not escape into persistent ref structs",
-                            s.name, f.name, f.ty
-                        ),
-                    )),
-                    _ => None,
-                };
-                if let Some((code, msg)) = diag {
-                    self.err(s.id.module, code, msg, f.span);
+            if s.kind == StructKind::Value {
+                for f in &s.fields {
+                    if self.has_recursive_layout(&f.ty, s.id) {
+                        self.err(
+                            s.id.module,
+                            "E3105",
+                            format!("struct `{}` embeds itself inline", s.name),
+                            f.span,
+                        );
+                    }
                 }
             }
         }
-    }
-
-    pub(super) fn arena_payload_is_pod(&self, ty: &Type) -> bool {
-        !self.contains_type(ty, |field| !field.is_arena_pod() || matches!(field, Type::Slice(_)))
     }
 
     fn has_recursive_layout(&self, ty: &Type, id: crate::types::TypeDefId) -> bool {

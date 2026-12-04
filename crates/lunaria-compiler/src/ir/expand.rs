@@ -19,11 +19,9 @@ pub fn slot_ir_types(ty: &SemType, structs: &SemStructTable) -> Vec<IrType> {
         | SemType::Map {
             ..
         }
-        | SemType::RefStruct(_)
-        | SemType::FmtBuf => {
+        | SemType::RefStruct(_) => {
             vec![IrType::ArcHandle]
         }
-        SemType::ArenaStruct(_) => vec![IrType::ArenaPtr],
         SemType::Optional(inner) => {
             let mut out = vec![IrType::I64];
             let inner_slots = slot_ir_types(inner, structs);
@@ -90,13 +88,7 @@ pub fn drop_masks(ty: &SemType, structs: &SemStructTable) -> Result<(u64, u64), 
             shift_drop_masks(am, sm, 1)
                 .ok_or_else(|| "optional ARC/str payload exceeds 64-slot drop mask limit".into())
         }
-        SemType::Unit
-        | SemType::Bool
-        | SemType::I64
-        | SemType::U64
-        | SemType::F64
-        | SemType::FmtBuf
-        | SemType::ArenaStruct(_) => Ok((0, 0)),
+        SemType::Unit | SemType::Bool | SemType::I64 | SemType::U64 | SemType::F64 => Ok((0, 0)),
     }
 }
 
@@ -111,9 +103,7 @@ fn sem_to_ir_ret_ty(ty: &SemType, structs: &SemStructTable) -> IrType {
         | SemType::Map {
             ..
         }
-        | SemType::RefStruct(_)
-        | SemType::FmtBuf => IrType::ArcHandle,
-        SemType::ArenaStruct(_) => IrType::ArenaPtr,
+        | SemType::RefStruct(_) => IrType::ArcHandle,
         SemType::Str | SemType::Slice(_) => IrType::Struct {
             def: TypeDefId {
                 module: ModuleId(0),
@@ -187,13 +177,7 @@ fn emit_arc_op(
                 }
             }
         }
-        SemType::Unit
-        | SemType::Bool
-        | SemType::I64
-        | SemType::U64
-        | SemType::F64
-        | SemType::FmtBuf
-        | SemType::ArenaStruct(_) => {}
+        SemType::Unit | SemType::Bool | SemType::I64 | SemType::U64 | SemType::F64 => {}
     }
 }
 
@@ -809,92 +793,6 @@ fn expand_inst(
             }
             if let Some(old) = old_slots {
                 expand_drop(ir, bb, fty, &old, structs);
-            }
-            Ok(Vec::new())
-        }
-        SemOp::ArenaMake {
-            def,
-            fields,
-        } => {
-            let total_slots = slot_ir_types(&SemType::Struct(*def), structs).len();
-            let size_bytes = u16::try_from(total_slots.max(1) * 8)
-                .map_err(|_| "arena struct size exceeds u16::MAX".to_string())?;
-            let ptr = ir
-                .push_inst(
-                    bb,
-                    Some(IrType::ArenaPtr),
-                    InstOp::ArenaAlloc {
-                        size_bytes,
-                        align_shift: 3,
-                    },
-                )
-                .1
-                .unwrap();
-            let mut off = 0u8;
-            for &f_val in fields {
-                let f_slots = &val_map[f_val.0 as usize];
-                for (i, &s) in f_slots.iter().enumerate() {
-                    ir.push_inst(
-                        bb,
-                        None,
-                        InstOp::StoreArenaField {
-                            ptr,
-                            slot_off: off + i as u8,
-                            val: s,
-                        },
-                    );
-                }
-                off = off.saturating_add(f_slots.len() as u8);
-            }
-            Ok(vec![ptr])
-        }
-        SemOp::ArenaFieldGet {
-            ptr,
-            field_idx,
-        } => {
-            let SemType::ArenaStruct(def) = sem.val_types[ptr.0 as usize] else {
-                return Err("ArenaFieldGet on non-ArenaStruct".into());
-            };
-            let (off, fty) = struct_field_slot_range(structs, def, *field_idx)?;
-            let ptr_v = val_map[ptr.0 as usize][0];
-            let ir_tys = slot_ir_types(fty, structs);
-            Ok(ir_tys
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    ir.push_inst(
-                        bb,
-                        Some(t),
-                        InstOp::LoadArenaField {
-                            ptr: ptr_v,
-                            slot_off: off + i as u8,
-                        },
-                    )
-                    .1
-                    .unwrap()
-                })
-                .collect())
-        }
-        SemOp::ArenaFieldSet {
-            ptr,
-            field_idx,
-            val,
-        } => {
-            let SemType::ArenaStruct(def) = sem.val_types[ptr.0 as usize] else {
-                return Err("ArenaFieldSet on non-ArenaStruct".into());
-            };
-            let (off, _) = struct_field_slot_range(structs, def, *field_idx)?;
-            let ptr_v = val_map[ptr.0 as usize][0];
-            for (i, &s) in val_map[val.0 as usize].iter().enumerate() {
-                ir.push_inst(
-                    bb,
-                    None,
-                    InstOp::StoreArenaField {
-                        ptr: ptr_v,
-                        slot_off: off + i as u8,
-                        val: s,
-                    },
-                );
             }
             Ok(Vec::new())
         }
@@ -1582,47 +1480,6 @@ fn expand_inst(
             ir.val_defs[hi_val.0 as usize] = iid;
             Ok(vec![lo_val, hi_val])
         }
-        SemOp::FmtNew => {
-            Ok(vec![ir.push_inst(bb, Some(IrType::ArcHandle), InstOp::FmtNew).1.unwrap()])
-        }
-        SemOp::FmtPush {
-            buf,
-            val,
-            kind,
-            spec_packed,
-        } => {
-            let v_slots = &val_map[val.0 as usize];
-            let val_hi = (v_slots.len() > 1).then(|| v_slots[1]);
-            ir.push_inst(
-                bb,
-                None,
-                InstOp::FmtPush {
-                    buf: val_map[buf.0 as usize][0],
-                    val: v_slots[0],
-                    val_hi,
-                    kind: *kind,
-                    spec_packed: *spec_packed,
-                },
-            );
-            Ok(Vec::new())
-        }
-        SemOp::FmtFinish {
-            buf,
-        } => {
-            let hi_val = ir.new_val(IrType::StrHi, DEF_PARAM);
-            let (iid, Some(lo_val)) = ir.push_inst(
-                bb,
-                Some(IrType::StrLo),
-                InstOp::FmtFinish {
-                    buf: val_map[buf.0 as usize][0],
-                    hi_val,
-                },
-            ) else {
-                return Err("FmtFinish produced no value".into());
-            };
-            ir.val_defs[hi_val.0 as usize] = iid;
-            Ok(vec![lo_val, hi_val])
-        }
         SemOp::Call {
             callee,
             args,
@@ -1743,11 +1600,6 @@ fn expand_inst(
             expand_drop(ir, bb, &sem.val_types[v.0 as usize], &val_map[v.0 as usize], structs);
             Ok(Vec::new())
         }
-        SemOp::CtxPush(v) => {
-            ir.push_inst(bb, None, InstOp::CtxPush(val_map[v.0 as usize][0]));
-            Ok(Vec::new())
-        }
-        SemOp::CtxPop => Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::CtxPop).1.unwrap()]),
         SemOp::Nop => {
             ir.push_inst(bb, None, InstOp::Nop);
             Ok(Vec::new())

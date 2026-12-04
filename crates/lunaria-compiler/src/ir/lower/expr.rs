@@ -97,11 +97,7 @@ impl<'a> Lowerer<'a> {
                             .unwrap();
                         Ok(Some(LoweredVal::new(v, ty)))
                     }
-                    Type::Rid
-                    | Type::RefStruct(_)
-                    | Type::ArenaStruct(_)
-                    | Type::DynArray(_)
-                    | Type::Unknown => {
+                    Type::Rid | Type::RefStruct(_) | Type::DynArray(_) | Type::Unknown => {
                         let Some(sem_ty) = lower_type(&ty) else {
                             return Ok(None);
                         };
@@ -115,9 +111,6 @@ impl<'a> Lowerer<'a> {
                 let v = self.emit_load_str(text);
                 Ok(Some(LoweredVal::new(v, Type::Str)))
             }
-            AstNode::FormatStr {
-                parts,
-            } => self.lower_fmt_string(parts),
             AstNode::EnumShorthand {
                 name,
             } => self.lower_enum_shorthand(expr_id, name),
@@ -168,8 +161,7 @@ impl<'a> Lowerer<'a> {
                 ..
             } => match self.expr_type(expr_id) {
                 Type::Struct(_) => self.lower_struct_lit(expr_id, fields),
-                Type::RefStruct(id) => self.lower_allocated_struct(id, false, fields),
-                Type::ArenaStruct(id) => self.lower_allocated_struct(id, true, fields),
+                Type::RefStruct(id) => self.lower_allocated_struct(id, fields),
                 _ => Ok(None),
             },
             AstNode::MapLit {
@@ -187,22 +179,6 @@ impl<'a> Lowerer<'a> {
                 args,
                 trailing_block: None,
             } => self.lower_call(expr_id, callee, args),
-            AstNode::TrailingBlock {
-                expr,
-                block,
-            } => {
-                let Some(lv) = self.lower_expr(expr)? else {
-                    return Ok(None);
-                };
-                let val =
-                    lv.val.ok_or_else(|| "trailing block target cannot be unit".to_string())?;
-                self.func.push_inst(self.cur_bb, None, SemOp::CtxPush(val));
-                if !self.lower_stmt(block)? {
-                    return Ok(None);
-                }
-                self.func.push_inst(self.cur_bb, Some(SemType::I64), SemOp::CtxPop);
-                Ok(Some(lv))
-            }
             ref node => Err(format!("unsupported expression {node:?}")),
         }
     }
@@ -300,7 +276,7 @@ impl<'a> Lowerer<'a> {
                 let Some(field_sem_ty) = lower_type(&field_ty) else {
                     return Ok(None);
                 };
-                if let Some((base_ast, field_path, is_arena)) = self.resolve_mem_field(expr_id) {
+                if let Some((base_ast, field_path)) = self.resolve_mem_field(expr_id) {
                     let Some(obj) = self.lower_scalar(base_ast)? else {
                         return Ok(None);
                     };
@@ -309,7 +285,7 @@ impl<'a> Lowerer<'a> {
                         field_sem_ty.clone()
                     } else {
                         match self.expr_type(base_ast) {
-                            Type::RefStruct(id) | Type::ArenaStruct(id) => self
+                            Type::RefStruct(id) => self
                                 .checked
                                 .get_struct(id)
                                 .and_then(|s| s.fields.get(first_idx))
@@ -318,16 +294,9 @@ impl<'a> Lowerer<'a> {
                             _ => return Ok(None),
                         }
                     };
-                    let get_op = if is_arena {
-                        SemOp::ArenaFieldGet {
-                            ptr: obj,
-                            field_idx: first_idx,
-                        }
-                    } else {
-                        SemOp::RefFieldGet {
-                            obj,
-                            field_idx: first_idx,
-                        }
+                    let get_op = SemOp::RefFieldGet {
+                        obj,
+                        field_idx: first_idx,
                     };
                     let first_val = self
                         .func

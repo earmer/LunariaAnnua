@@ -333,36 +333,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let fty = resolve_struct_field(structs, *def, StructKind::Ref, *field_idx, &ctx)?;
             expect_type(val_ty(func, *val), fty, &ctx)?;
         }
-        SemOp::ArenaMake {
-            def,
-            fields,
-        } => {
-            check_struct_fields(func, structs, *def, StructKind::Arena, fields, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::ArenaStruct(*def), &ctx)?;
-        }
-        SemOp::ArenaFieldGet {
-            ptr,
-            field_idx,
-        } => {
-            let SemType::ArenaStruct(def) = val_ty(func, *ptr) else {
-                return Err(format!("{ctx}: ArenaFieldGet ptr must be ArenaStruct"));
-            };
-            let fty = resolve_struct_field(structs, *def, StructKind::Arena, *field_idx, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, fty, &ctx)?;
-        }
-        SemOp::ArenaFieldSet {
-            ptr,
-            field_idx,
-            val,
-        } => {
-            let SemType::ArenaStruct(def) = val_ty(func, *ptr) else {
-                return Err(format!("{ctx}: ArenaFieldSet ptr must be ArenaStruct"));
-            };
-            let fty = resolve_struct_field(structs, *def, StructKind::Arena, *field_idx, &ctx)?;
-            expect_type(val_ty(func, *val), fty, &ctx)?;
-        }
         SemOp::ArrNew {
             elem_ty,
         } => {
@@ -569,23 +539,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(rty, &SemType::Str, &ctx)?;
         }
-        SemOp::FmtNew => {
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::FmtBuf, &ctx)?;
-        }
-        SemOp::FmtPush {
-            buf,
-            ..
-        } => {
-            expect_type(val_ty(func, *buf), &SemType::FmtBuf, &ctx)?;
-        }
-        SemOp::FmtFinish {
-            buf,
-        } => {
-            expect_type(val_ty(func, *buf), &SemType::FmtBuf, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::Str, &ctx)?;
-        }
         SemOp::Call {
             ..
         }
@@ -598,15 +551,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             if !vty.needs_arc(structs) {
                 return Err(format!("{ctx}: RetainVal/DropVal on non-ARC type `{vty:?}`"));
             }
-        }
-        SemOp::CtxPush(v) => {
-            if matches!(val_ty(func, *v), SemType::Unit) {
-                return Err(format!("{ctx}: CtxPush target cannot be Unit"));
-            }
-        }
-        SemOp::CtxPop => {
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::I64, &ctx)?;
         }
     }
 

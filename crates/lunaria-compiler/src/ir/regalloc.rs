@@ -84,11 +84,7 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 record_def(res, pos, &mut start, &mut end);
             }
             match &inst.op {
-                InstOp::ArrHdr {
-                    len_val,
-                    ..
-                }
-                | InstOp::LoadStr {
+                InstOp::LoadStr {
                     len_val,
                     ..
                 }
@@ -97,10 +93,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     ..
                 }
                 | InstOp::StrSlice {
-                    hi_val: len_val,
-                    ..
-                }
-                | InstOp::FmtFinish {
                     hi_val: len_val,
                     ..
                 } => record_def(*len_val, pos, &mut start, &mut end),
@@ -159,19 +151,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     record_use(a, pos, &mut start, &mut end);
                 }
             }
-            Terminator::BranchCmp {
-                lhs,
-                rhs,
-                then_args,
-                else_args,
-                ..
-            } => {
-                record_use(*lhs, pos, &mut start, &mut end);
-                record_use(*rhs, pos, &mut start, &mut end);
-                for &a in then_args.iter().chain(else_args.iter()) {
-                    record_use(a, pos, &mut start, &mut end);
-                }
-            }
             Terminator::Return {
                 vals,
             } => {
@@ -209,11 +188,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 ..
             } => check_backedge(*target),
             Terminator::Branch {
-                then_bb,
-                else_bb,
-                ..
-            }
-            | Terminator::BranchCmp {
                 then_bb,
                 else_bb,
                 ..

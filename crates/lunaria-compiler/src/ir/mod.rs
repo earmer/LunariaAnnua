@@ -1,14 +1,11 @@
 //! Minimal function-level flat SSA IR (`Vec`-backed, freed per function).
 //!
 //! Pipeline:
-//! 1. `lower`: AST + `CheckedProgram` -> `IrFunc` (Braun-style SSA with block params)
-//! 2. `opt`:
-//!    - Pass 1: SROA + in-place array-element forwarding
-//!    - Pass 2: Array Header LICM (`ArrHdr` hoisted to loop preheader)
-//!    - Pass 3: Redundant Bounds-Check Hoisting/Elimination (dominated, IV, bitmask)
-//!    - Pass 4: Compile-Time ARC Elision (borrow-by-default `Retain`/`Release`)
-//! 3. `regalloc`: Linear-scan register allocation over RPO live intervals (`0..255`)
-//! 4. `emit`: Lowering to 32-bit fixed-width Lunaria bytecode
+//! 1. `lower`: AST + `CheckedProgram` -> `SemFunc` (Braun-style SSA with block params)
+//! 2. `opt::pass_sem_arc`: Semantic Compile-Time ARC Elision (borrow-by-default)
+//! 3. `expand`: Slot expansion `SemFunc` -> `IrFunc`
+//! 4. `regalloc`: Linear-scan register allocation over RPO live intervals (`0..255`)
+//! 5. `emit`: Lowering to 32-bit fixed-width Lunaria bytecode
 
 pub mod emit;
 pub mod expand;
@@ -92,8 +89,6 @@ pub enum IrType {
     /// Low/high slots of a 2-slot `str` value (`[ptr_or_inline, tag_len]`).
     StrLo,
     StrHi,
-    /// FrameArena POD pointer (`arena struct`).
-    ArenaPtr,
     /// Multi-slot value struct (before SROA).
     Struct {
         def: TypeDefId,
@@ -276,31 +271,6 @@ pub enum InstOp {
         end: ValId,
         hi_val: ValId,
     },
-    FmtNew,
-    FmtPush {
-        buf: ValId,
-        val: ValId,
-        val_hi: Option<ValId>,
-        kind: u8,
-        spec_packed: u32,
-    },
-    FmtFinish {
-        buf: ValId,
-        hi_val: ValId,
-    },
-    CtxPush(ValId),
-    CtxPop,
-    /// Extracts `(data_ptr, len)` from an array header (0 FFI).
-    /// Produces `data_ptr` as `inst.result`, and writes `len` to `len_val`.
-    ArrHdr {
-        arr: ValId,
-        len_val: ValId,
-    },
-    /// Traps OOB if `(u64)idx >= (u64)len`.
-    BoundsCheck {
-        idx: ValId,
-        len: ValId,
-    },
     /// Checked 1-slot scalar array load (`i64`/`f64`).
     ArrGet1 {
         arr: ValId,
@@ -312,61 +282,8 @@ pub enum InstOp {
         idx: ValId,
         val: ValId,
     },
-    /// Unchecked 1-slot scalar array load using hoisted `data_ptr`.
-    ArrGet1Raw {
-        data_ptr: ValId,
-        idx: ValId,
-    },
-    /// Unchecked 1-slot scalar array store using hoisted `data_ptr`.
-    ArrSet1Raw {
-        data_ptr: ValId,
-        idx: ValId,
-        val: ValId,
-    },
-    /// Checked element address: `ptr = hdr->data + idx * stride_slots * 8`.
-    ElemAddr {
-        arr: ValId,
-        idx: ValId,
-        stride_slots: u8,
-    },
-    /// Unchecked element address using hoisted `data_ptr`.
-    ElemAddrRaw {
-        data_ptr: ValId,
-        idx: ValId,
-        stride_slots: u8,
-    },
-    /// In-place field load from a `Ptr` (`((u64*)ptr)[slot_off]`).
-    LoadOff {
-        ptr: ValId,
-        slot_off: u8,
-    },
-    /// In-place field store to a `Ptr` (`((u64*)ptr)[slot_off] = val`).
-    StoreOff {
-        ptr: ValId,
-        slot_off: u8,
-        val: ValId,
-    },
-    /// In-place multi-slot copy (`memcpy(dst_ptr, src_ptr, n_slots * 8)`).
-    CopySlots {
-        dst_ptr: ValId,
-        src_ptr: ValId,
-        n_slots: u8,
-    },
 
-    // --- Arena & Ref Structs ---
-    ArenaAlloc {
-        size_bytes: u16,
-        align_shift: u8,
-    },
-    LoadArenaField {
-        ptr: ValId,
-        slot_off: u8,
-    },
-    StoreArenaField {
-        ptr: ValId,
-        slot_off: u8,
-        val: ValId,
-    },
+    // --- Ref Structs ---
     ArcAlloc {
         size_bytes: u16,
         arc_mask: u64,
@@ -422,16 +339,6 @@ pub enum Terminator {
     /// Conditional branch on `cond` (nonzero -> `then_bb`, zero -> `else_bb`).
     Branch {
         cond: ValId,
-        then_bb: BlockId,
-        then_args: Vec<ValId>,
-        else_bb: BlockId,
-        else_args: Vec<ValId>,
-    },
-    /// Fused compare-and-branch (`lhs <op> rhs` -> `then_bb`, else `else_bb`).
-    BranchCmp {
-        op: CmpOp,
-        lhs: ValId,
-        rhs: ValId,
         then_bb: BlockId,
         then_args: Vec<ValId>,
         else_bb: BlockId,
@@ -574,11 +481,6 @@ impl IrFunc {
                     then_bb,
                     else_bb,
                     ..
-                }
-                | Terminator::BranchCmp {
-                    then_bb,
-                    else_bb,
-                    ..
                 } => {
                     dfs(f, *else_bb, visited, post);
                     dfs(f, *then_bb, visited, post);
@@ -611,10 +513,6 @@ macro_rules! visit_inst_uses {
             | InstOp::LoadStr {
                 ..
             }
-            | InstOp::CtxPop
-            | InstOp::ArenaAlloc {
-                ..
-            }
             | InstOp::ArcAlloc {
                 ..
             }
@@ -638,23 +536,10 @@ macro_rules! visit_inst_uses {
                 base: v,
                 ..
             }
-            | InstOp::ArrHdr {
-                arr: v,
-                ..
-            }
-            | InstOp::LoadOff {
-                ptr: v,
-                ..
-            }
-            | InstOp::LoadArenaField {
-                ptr: v,
-                ..
-            }
             | InstOp::LoadField {
                 obj: v,
                 ..
             }
-            | InstOp::CtxPush(v)
             | InstOp::Retain(v)
             | InstOp::Release(v) => ($f)(v),
             InstOp::ArrayLen {
@@ -767,42 +652,9 @@ macro_rules! visit_inst_uses {
                 rhs,
                 ..
             }
-            | InstOp::BoundsCheck {
-                idx: lhs,
-                len: rhs,
-            }
             | InstOp::ArrGet1 {
                 arr: lhs,
                 idx: rhs,
-            }
-            | InstOp::ArrGet1Raw {
-                data_ptr: lhs,
-                idx: rhs,
-            }
-            | InstOp::ElemAddr {
-                arr: lhs,
-                idx: rhs,
-                ..
-            }
-            | InstOp::ElemAddrRaw {
-                data_ptr: lhs,
-                idx: rhs,
-                ..
-            }
-            | InstOp::CopySlots {
-                dst_ptr: lhs,
-                src_ptr: rhs,
-                ..
-            }
-            | InstOp::StoreOff {
-                ptr: lhs,
-                val: rhs,
-                ..
-            }
-            | InstOp::StoreArenaField {
-                ptr: lhs,
-                val: rhs,
-                ..
             }
             | InstOp::StoreField {
                 obj: lhs,
@@ -819,11 +671,6 @@ macro_rules! visit_inst_uses {
             }
             InstOp::ArrSet1 {
                 arr,
-                idx,
-                val,
-            }
-            | InstOp::ArrSet1Raw {
-                data_ptr: arr,
                 idx,
                 val,
             } => {
@@ -889,25 +736,6 @@ macro_rules! visit_inst_uses {
                 ($f)(start);
                 ($f)(end);
             }
-            InstOp::FmtNew => {}
-            InstOp::FmtPush {
-                buf,
-                val,
-                val_hi,
-                ..
-            } => {
-                ($f)(buf);
-                ($f)(val);
-                if let Some(h) = val_hi {
-                    ($f)(h);
-                }
-            }
-            InstOp::FmtFinish {
-                buf,
-                ..
-            } => {
-                ($f)(buf);
-            }
         }
     };
 }
@@ -933,11 +761,6 @@ impl Terminator {
                 ..
             } => (Some(*target), None),
             Self::Branch {
-                then_bb,
-                else_bb,
-                ..
-            }
-            | Self::BranchCmp {
                 then_bb,
                 else_bb,
                 ..
@@ -967,18 +790,6 @@ impl Terminator {
                 then_args.iter().copied().for_each(&mut f);
                 else_args.iter().copied().for_each(f);
             }
-            Self::BranchCmp {
-                lhs,
-                rhs,
-                then_args,
-                else_args,
-                ..
-            } => {
-                f(*lhs);
-                f(*rhs);
-                then_args.iter().copied().for_each(&mut f);
-                else_args.iter().copied().for_each(f);
-            }
             Self::Return {
                 vals,
             } => vals.iter().copied().for_each(f),
@@ -1000,18 +811,6 @@ impl Terminator {
                 ..
             } => {
                 f(cond);
-                then_args.iter_mut().for_each(&mut f);
-                else_args.iter_mut().for_each(f);
-            }
-            Self::BranchCmp {
-                lhs,
-                rhs,
-                then_args,
-                else_args,
-                ..
-            } => {
-                f(lhs);
-                f(rhs);
                 then_args.iter_mut().for_each(&mut f);
                 else_args.iter_mut().for_each(f);
             }

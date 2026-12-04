@@ -76,8 +76,8 @@ impl<'a> Lowerer<'a> {
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        if let Some((base_ast, field_path, is_arena)) = self.resolve_mem_field(target) {
-            return self.lower_assign_mem_field(target, base_ast, &field_path, is_arena, op, value);
+        if let Some((base_ast, field_path)) = self.resolve_mem_field(target) {
+            return self.lower_assign_mem_field(target, base_ast, &field_path, op, value);
         }
         if let Some(elem_field) = self.resolve_elem_field(target) {
             return self.lower_assign_elem_field(target, elem_field, op, value);
@@ -120,7 +120,6 @@ impl<'a> Lowerer<'a> {
         target: AstId,
         base_ast: AstId,
         field_path: &[usize],
-        is_arena: bool,
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
@@ -134,7 +133,7 @@ impl<'a> Lowerer<'a> {
         let (&first_idx, rest) = field_path.split_first().ok_or("empty mem field path")?;
         let base_ty = self.expr_type(base_ast);
         let first_field_sem_ty = match base_ty {
-            Type::RefStruct(id) | Type::ArenaStruct(id) => self
+            Type::RefStruct(id) => self
                 .checked
                 .get_struct(id)
                 .and_then(|s| s.fields.get(first_idx))
@@ -153,31 +152,17 @@ impl<'a> Lowerer<'a> {
                 let Some(rhs_raw) = self.lower_scalar(value)? else {
                     return Ok(false);
                 };
-                let get_op = if is_arena {
-                    SemOp::ArenaFieldGet {
-                        ptr: obj,
-                        field_idx: first_idx,
-                    }
-                } else {
-                    SemOp::RefFieldGet {
-                        obj,
-                        field_idx: first_idx,
-                    }
+                let get_op = SemOp::RefFieldGet {
+                    obj,
+                    field_idx: first_idx,
                 };
                 let lhs = self.func.push_inst(self.cur_bb, Some(sem_ty.clone()), get_op).1.unwrap();
                 self.emit_assign_binop(op, lhs, rhs_raw, &sem_ty)
             }
         } else {
-            let get_op = if is_arena {
-                SemOp::ArenaFieldGet {
-                    ptr: obj,
-                    field_idx: first_idx,
-                }
-            } else {
-                SemOp::RefFieldGet {
-                    obj,
-                    field_idx: first_idx,
-                }
+            let get_op = SemOp::RefFieldGet {
+                obj,
+                field_idx: first_idx,
             };
             let cur_struct = self
                 .func
@@ -199,18 +184,10 @@ impl<'a> Lowerer<'a> {
             self.emit_field_set_path(cur_struct, first_field_sem_ty, rest, new_field_val)?
         };
 
-        let set_op = if is_arena {
-            SemOp::ArenaFieldSet {
-                ptr: obj,
-                field_idx: first_idx,
-                val: val_to_store,
-            }
-        } else {
-            SemOp::RefFieldSet {
-                obj,
-                field_idx: first_idx,
-                val: val_to_store,
-            }
+        let set_op = SemOp::RefFieldSet {
+            obj,
+            field_idx: first_idx,
+            val: val_to_store,
         };
         self.func.push_inst(self.cur_bb, None, set_op);
         Ok(true)

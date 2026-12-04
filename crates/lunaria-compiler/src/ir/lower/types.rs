@@ -33,7 +33,6 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
         }),
         Type::Struct(id) => Some(SemType::Struct(*id)),
         Type::RefStruct(id) => Some(SemType::RefStruct(*id)),
-        Type::ArenaStruct(id) => Some(SemType::ArenaStruct(*id)),
         Type::Optional(inner) => Some(SemType::Optional(Box::new(lower_type(inner)?))),
         Type::Module(_) | Type::Error => None,
     }
@@ -41,8 +40,8 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
 
 /// Builds the [`SemStructTable`] for all structs in `checked`.
 ///
-/// `lower_type` maps `Struct`/`RefStruct`/`ArenaStruct` by `TypeDefId` without recursing,
-/// so self-referential `RefStruct`/`ArenaStruct` definitions are handled directly.
+/// `lower_type` maps `Struct`/`RefStruct` by `TypeDefId` without recursing,
+/// so self-referential `RefStruct` definitions are handled directly.
 pub fn build_struct_table(checked: &CheckedProgram) -> SemStructTable {
     let mut table = SemStructTable::new();
     for (&id, &idx) in &checked.struct_map {
@@ -73,7 +72,7 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn field_index(&self, ty: &Type, name: &str) -> Option<(TypeDefId, usize)> {
         let id = match ty {
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
+            Type::Struct(id) | Type::RefStruct(id) => *id,
             _ => return None,
         };
         let s = self.checked.get_struct(id)?;
@@ -154,9 +153,7 @@ impl<'a> Lowerer<'a> {
                     .1
                     .unwrap()
             }
-            Type::RefStruct(_) | Type::ArenaStruct(_) | Type::Slice(_) => {
-                self.emit_const_null(sem_ty)
-            }
+            Type::RefStruct(_) | Type::Slice(_) => self.emit_const_null(sem_ty),
             _ => self.emit_const_i64(0),
         };
         Ok(val)

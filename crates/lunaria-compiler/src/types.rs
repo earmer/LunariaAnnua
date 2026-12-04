@@ -20,8 +20,6 @@ pub enum StructKind {
     Value,
     /// ARC heap-managed `ref struct`.
     Ref,
-    /// Frame-arena POD `arena struct` (or `@arena struct`).
-    Arena,
 }
 
 /// Static type in the Lunaria type system.
@@ -39,7 +37,6 @@ pub enum Type {
     Rid,
     Struct(TypeDefId),
     RefStruct(TypeDefId),
-    ArenaStruct(TypeDefId),
     Enum(TypeDefId),
     Interface(TypeDefId),
     Optional(Box<Type>),
@@ -87,30 +84,13 @@ impl Type {
     ///
     /// Per `SPECIFICATION.md`:
     /// - `ref struct`, `[..]T`, `[K]V`, `str`, and closures are ARC-managed.
-    /// - Primitives, value `struct`, `arena struct`, `RID`, `weak ?T`, and `[]T` slices are not.
+    /// - Primitives, value `struct`, `RID`, `weak ?T`, and `[]T` slices are not.
     pub fn is_arc_managed(&self) -> bool {
         match self {
             Self::RefStruct(_) | Self::DynArray(_) | Self::Map(_, _) | Self::Str => true,
             Self::Optional(inner) | Self::Result(inner) => inner.is_arc_managed(),
             _ => false,
         }
-    }
-
-    /// Returns `true` if this type is a FrameArena-allocated struct.
-    pub fn is_arena_type(&self) -> bool {
-        match self {
-            Self::ArenaStruct(_) => true,
-            Self::Optional(inner) | Self::Result(inner) | Self::Slice(inner) => {
-                inner.is_arena_type()
-            }
-            _ => false,
-        }
-    }
-
-    /// Returns `true` if this type is eligible for `FrameArena` POD allocation
-    /// (must not be ARC-managed).
-    pub fn is_arena_pod(&self) -> bool {
-        !self.is_arc_managed()
     }
 }
 
@@ -132,7 +112,6 @@ impl fmt::Display for Type {
             Self::Rid => f.write_str("RID"),
             Self::Struct(id) => tag_fmt(f, "struct", *id),
             Self::RefStruct(id) => tag_fmt(f, "ref struct", *id),
-            Self::ArenaStruct(id) => tag_fmt(f, "arena struct", *id),
             Self::Enum(id) => tag_fmt(f, "enum", *id),
             Self::Interface(id) => tag_fmt(f, "interface", *id),
             Self::Optional(inner) => write!(f, "?{inner}"),

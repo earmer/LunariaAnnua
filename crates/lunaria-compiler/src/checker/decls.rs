@@ -3,8 +3,7 @@
 use lunaria_syntax::{AstId, AstNode, AstRange, CapabilityKind, Span};
 
 use super::{
-    ConstInfo, EnumInfo, FieldInfo, FnId, FnInfo, InterfaceInfo, ParamInfo, StructInfo,
-    TypeChecker, VariantInfo,
+    ConstInfo, EnumInfo, FieldInfo, FnId, FnInfo, ParamInfo, StructInfo, TypeChecker, VariantInfo,
 };
 use crate::resolver::LoadedModule;
 use crate::types::{ModuleId, StructKind, Type, TypeDefId};
@@ -30,12 +29,9 @@ impl<'a> TypeChecker<'a> {
                     AstNode::StructDecl {
                         is_ref,
                         name,
-                        caps,
                         ..
                     } => {
-                        let ty = if has_arena_cap(m, caps) {
-                            Type::ArenaStruct(id)
-                        } else if is_ref {
+                        let ty = if is_ref {
                             Type::RefStruct(id)
                         } else {
                             Type::Struct(id)
@@ -47,9 +43,8 @@ impl<'a> TypeChecker<'a> {
                         ..
                     } => Some((name, Type::Enum(id))),
                     AstNode::InterfaceDecl {
-                        name,
                         ..
-                    } => Some((name, Type::Interface(id))),
+                    } => None,
                     _ => None,
                 };
                 if let Some((name, ty)) = entry {
@@ -80,7 +75,15 @@ impl<'a> TypeChecker<'a> {
                     } => self.collect_enum_decl(mod_id, item_id),
                     AstNode::InterfaceDecl {
                         ..
-                    } => self.collect_interface_decl(mod_id, item_id),
+                    } => {
+                        let span = self.module(mod_id).arena.span(item_id);
+                        self.err(
+                            mod_id,
+                            "E3900",
+                            "unsupported syntax: `interface` declarations",
+                            span,
+                        );
+                    }
                     AstNode::FnDecl {
                         ..
                     } => self.collect_fn_decl(mod_id, item_id),
@@ -98,7 +101,7 @@ impl<'a> TypeChecker<'a> {
         let span = m.arena.span(item_id);
         let AstNode::StructDecl {
             is_pub,
-            is_ref,
+            is_ref: _,
             name,
             caps,
             fields,
@@ -113,14 +116,13 @@ impl<'a> TypeChecker<'a> {
         let (id, kind) = match ty {
             Type::Struct(id) => (id, StructKind::Value),
             Type::RefStruct(id) => (id, StructKind::Ref),
-            Type::ArenaStruct(id) => (id, StructKind::Arena),
             _ => return,
         };
-        if is_ref && has_arena_cap(m, caps) {
+        if has_arena_cap(m, caps) {
             self.err(
                 mod_id,
-                "E3100",
-                format!("struct `{name_str}` cannot be both `ref` and `@arena`"),
+                "E3900",
+                format!("unsupported `@arena` capability on struct `{name_str}`"),
                 span,
             );
         }
@@ -132,16 +134,25 @@ impl<'a> TypeChecker<'a> {
                     is_pub: f_pub,
                     name: fname,
                     ty: fty_id,
-                    ..
+                    default,
                 } = *self.module(mod_id).arena.get(fid)
                 else {
                     return None;
                 };
+                let fspan = self.module(mod_id).arena.span(fid);
+                if default.is_some() {
+                    self.err(
+                        mod_id,
+                        "E3900",
+                        "unsupported syntax: default struct field values",
+                        fspan,
+                    );
+                }
                 Some(FieldInfo {
                     name: self.sym(mod_id, fname),
                     is_pub: f_pub,
                     ty: self.resolve_type(mod_id, fty_id),
-                    span: self.module(mod_id).arena.span(fid),
+                    span: fspan,
                 })
             })
             .collect();
@@ -187,11 +198,14 @@ impl<'a> TypeChecker<'a> {
                     return None;
                 };
                 let p_ids = self.module(mod_id).arena.slice(payload).to_vec();
-                let payload = p_ids.into_iter().map(|p| self.resolve_type(mod_id, p)).collect();
+                if !p_ids.is_empty() {
+                    let vspan = self.module(mod_id).arena.span(vid);
+                    self.err(mod_id, "E3900", "unsupported syntax: enum variant payloads", vspan);
+                }
                 Some(VariantInfo {
                     name: self.sym(mod_id, vname),
                     tag: tag as u32,
-                    payload,
+                    payload: Vec::new(),
                 })
             })
             .collect();
@@ -206,47 +220,12 @@ impl<'a> TypeChecker<'a> {
         self.program.enum_map.insert(id, idx);
     }
 
-    fn collect_interface_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
-        let m = self.module(mod_id);
-        let AstNode::InterfaceDecl {
-            is_pub,
-            name,
-            methods,
-        } = *m.arena.get(item_id)
-        else {
-            return;
-        };
-        let name_str = self.sym(mod_id, name);
-        let Some(Type::Interface(id)) =
-            self.program.module_types.get(&(mod_id, name_str.clone())).cloned()
-        else {
-            return;
-        };
-        let methods = m
-            .arena
-            .slice(methods)
-            .iter()
-            .filter_map(|&mid| match *m.arena.get(mid) {
-                AstNode::InterfaceMethod {
-                    name: mname,
-                    ..
-                } => Some(self.sym(mod_id, mname)),
-                _ => None,
-            })
-            .collect();
-        self.program.interfaces.push(InterfaceInfo {
-            id,
-            name: name_str,
-            is_pub,
-            methods,
-        });
-    }
-
     fn collect_fn_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
         let m = self.module(mod_id);
         let span = m.arena.span(item_id);
         let AstNode::FnDecl {
             is_pub,
+            is_inline,
             receiver,
             name,
             caps,
@@ -269,6 +248,17 @@ impl<'a> TypeChecker<'a> {
                 _ => None,
             })
             .collect();
+        let has_inline_cap = caps.iter().any(|c| {
+            matches!(c, CapabilityKind::Custom(sym) if self.module(mod_id).interner.resolve(*sym) == "inline")
+        });
+        if is_inline || has_inline_cap {
+            self.err(
+                mod_id,
+                "E3900",
+                format!("unsupported syntax: inline function `{fn_name}`"),
+                span,
+            );
+        }
         let recv_ty = receiver.and_then(|rid| match *m.arena.get(rid) {
             AstNode::Param {
                 ty: Some(ty_id),
@@ -283,11 +273,20 @@ impl<'a> TypeChecker<'a> {
                 let AstNode::Param {
                     name: pname,
                     ty,
-                    ..
+                    default,
                 } = *self.module(mod_id).arena.get(pid)
                 else {
                     return None;
                 };
+                if default.is_some() {
+                    let pspan = self.module(mod_id).arena.span(pid);
+                    self.err(
+                        mod_id,
+                        "E3900",
+                        "unsupported syntax: default parameter values",
+                        pspan,
+                    );
+                }
                 Some(ParamInfo {
                     name: self.sym(mod_id, pname),
                     ty: ty.map_or(Type::Unknown, |tid| self.resolve_type(mod_id, tid)),
@@ -429,23 +428,26 @@ impl<'a> TypeChecker<'a> {
                 inner,
             } => Type::Optional(Box::new(self.resolve_type(mod_id, inner))),
             AstNode::TypeResult {
-                inner,
-            } => Type::Result(Box::new(self.resolve_type(mod_id, inner))),
+                ..
+            } => {
+                let span = m.arena.span(ty_id);
+                self.err(mod_id, "E3900", "unsupported type: result type `!T`", span);
+                Type::Error
+            }
             AstNode::TypeWeak {
-                inner,
-            } => Type::Weak(Box::new(self.resolve_type(mod_id, inner))),
+                ..
+            } => {
+                let span = m.arena.span(ty_id);
+                self.err(mod_id, "E3900", "unsupported type: `weak ?T`", span);
+                Type::Error
+            }
             AstNode::TypeFn {
-                params,
-                ret,
-            } => Type::Fn {
-                params: m
-                    .arena
-                    .slice(params)
-                    .iter()
-                    .map(|&pid| self.resolve_type(mod_id, pid))
-                    .collect(),
-                ret: Box::new(ret.map_or(Type::Unit, |rid| self.resolve_type(mod_id, rid))),
-            },
+                ..
+            } => {
+                let span = m.arena.span(ty_id);
+                self.err(mod_id, "E3900", "unsupported type: function type `fn(...)`", span);
+                Type::Error
+            }
             _ => Type::Unknown,
         }
     }

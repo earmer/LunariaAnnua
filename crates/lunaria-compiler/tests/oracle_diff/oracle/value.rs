@@ -109,7 +109,6 @@ impl Val {
 #[derive(Clone, Debug)]
 pub enum HeapObj {
     Struct {
-        type_id: TypeDefId,
         fields: Vec<Val>,
     },
     Array(Vec<Val>),
@@ -167,7 +166,7 @@ pub fn default_val(
         Type::Str => Ok(Val::Str(String::new())),
         Type::Enum(_) => Ok(Val::Enum(0)),
         Type::Optional(_) => Ok(Val::Opt(None)),
-        Type::RefStruct(_) | Type::ArenaStruct(_) => Ok(Val::RefStruct(None)),
+        Type::RefStruct(_) => Ok(Val::RefStruct(None)),
         Type::Slice(_) => Ok(Val::Slice {
             heap_id: None,
             start: 0,
@@ -225,7 +224,7 @@ pub fn coerce_val(
             let inner_val = coerce_val(val, src_ty, inner, checked, heap)?;
             Ok(Val::Opt(Some(Box::new(inner_val))))
         }
-        Type::RefStruct(_) | Type::ArenaStruct(_) => {
+        Type::RefStruct(_) => {
             if matches!(val, Val::Nil) {
                 Ok(Val::RefStruct(None))
             } else {

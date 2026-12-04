@@ -47,9 +47,9 @@ fn e2e_basics_and_collections_fixtures() {
 #[test]
 fn e2e_unsupported_fixture_constructs_are_compile_errors() {
     for (fixture, code, message) in [
-        ("02_structs_and_enums.luna", "E4001", "unsupported match pattern"),
-        ("04_errors_and_optionals.luna", "E4001", "unsupported call to `err`"),
-        ("05_closures_and_arc.luna", "E4001", "unsupported expression Closure"),
+        ("02_structs_and_enums.luna", "E3900", "unsupported"),
+        ("04_errors_and_optionals.luna", "E3900", "unsupported"),
+        ("05_closures_and_arc.luna", "E3900", "unsupported"),
         ("06_declarative_ui_and_capabilities.luna", "E2001", "unresolved import `std.ui`"),
     ] {
         let error = lunaria_compiler::compile_file(&fixtures_dir().join(fixture))
@@ -66,12 +66,6 @@ fn e2e_fixture_06_negative_capability_tests_rejected() {
             "no_alloc_violation",
             "E3201",
             "@no_alloc\nfn bad_drag_alloc() -> [..]i64\n    return [1, 2, 3]\nend\n",
-        ),
-        ("arena_holds_arc", "E3101", "@arena\nstruct BadArenaNode\n    items: [..]i64\nend\n"),
-        (
-            "arena_escape_to_ref",
-            "E3102",
-            "@arena\nstruct TempNode\n    id: u32\nend\nref struct PersistentHolder\n    leaked: TempNode\nend\n",
         ),
         (
             "readonly_append_mutation",
@@ -362,7 +356,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
         json: false,
     }));
     assert_eq!(code, 1);
-    assert!(err_human.contains("error[E4001]:"), "human={err_human}");
+    assert!(err_human.contains("error[E3900]:"), "human={err_human}");
     assert!(err_human.contains("helper_lower.luna:3:"), "human={err_human}");
     assert!(err_human.contains("3 |     let y = weak(x)"), "human={err_human}");
     assert!(err_human.contains('^'), "human={err_human}");
@@ -376,7 +370,7 @@ fn e2e_multi_file_diagnostics_spans_and_human_vs_json_output() {
     assert_eq!(code_j, 1);
     let err_json: serde_json::Value = serde_json::from_str(&err_json_str).expect("valid json");
     let item = &err_json["items"][0];
-    assert_eq!(item["code"], "E4001");
+    assert_eq!(item["code"], "E3900");
     assert!(item["file"].as_str().unwrap().ends_with("helper_lower.luna"));
     assert_eq!(item["line"], 3);
 

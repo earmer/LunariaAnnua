@@ -73,38 +73,9 @@ end
 }
 
 #[test]
-fn arena_pod_and_escape_rules() {
-    assert_compile_err_code(
-        "arena_arc",
-        "@arena\nstruct BadArenaNode\n    items: [..]i64\nend\n",
-        "E3101",
-    );
-    assert_compile_err_code(
-        "arena_escape",
-        "@arena\nstruct TempNode\n    id: u64\nend\nref struct PersistentHolder\n    leaked: TempNode\nend\n",
-        "E3102",
-    );
-    assert_compile_err_code(
-        "arena_alloc_ref",
-        "ref struct HeapObj\n    v: i64\nend\nfn bad()\n    let o = HeapObj{ v = 1 }\n    let _ = arena_alloc(o)\nend\n",
-        "E3103",
-    );
-}
-
-#[test]
-fn collection_defaults_and_nested_arena_payloads_rejected() {
+fn collection_defaults_and_recursive_struct_rejected() {
     for (code, src) in [
         ("E3201", "@no_alloc\npub fn main() -> i64\n var a: [..]i64\n return a.len\nend"),
-        ("E3101", "struct Box\n a: [..]i64\nend\narena struct Draw\n box: Box\nend"),
-        ("E3101", "arena struct Draw\n view: []i64\nend"),
-        (
-            "E3102",
-            "arena struct Draw\n n: i64\nend\nstruct Box\n a: Draw\nend\nref struct Persistent\n box: Box\nend",
-        ),
-        (
-            "E3103",
-            "struct Box\n a: [..]i64\nend\npub fn main()\n let _ = arena_alloc(Box{ a = [1] })\nend",
-        ),
         ("E3105", "struct Box\n next: ?Box\nend"),
     ] {
         assert_compile_err_code("allocation_rules", src, code);
@@ -196,22 +167,6 @@ fn host_fn_invalid_param_and_arity_rejected() {
         "@host\nfn ping(x: i64) -> i64\n return 0\nend\npub fn main() -> i64\n return ping(1, 2)\nend\n",
         "E3002",
     );
-}
-
-#[test]
-fn fstring_compile_time_spec_validation_rejects_invalid() {
-    for (idx, src) in [
-        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:.2}\"\nend\n",
-        "pub fn main() -> str\n    let x = 3.14\n    return f\"{x:x}\"\nend\n",
-        "pub fn main() -> str\n    let n = 42\n    return f\"{n:#}\"\nend\n",
-        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:05}\"\nend\n",
-        "struct Pt\n    x: i64\nend\npub fn main() -> str\n    let p = Pt { x = 1 }\n    return f\"{p}\"\nend\n",
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert_compile_err_code(&format!("fstring_invalid_spec_{idx}"), src, "E3014");
-    }
 }
 
 #[test]

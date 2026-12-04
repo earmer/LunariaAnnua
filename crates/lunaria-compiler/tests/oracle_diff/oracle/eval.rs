@@ -6,7 +6,6 @@ use lunaria_syntax::{
     AssignOp, AstArena, AstId, AstNode, AstRange, BinOp, Interner, Symbol, UnaryOp,
 };
 
-use super::fmt::format_val;
 use super::value::{HeapObj, OracleOutcome, TrapKind, Val, coerce_val, default_val, vals_equal};
 
 const DEFAULT_MAX_STEPS: usize = 1_000_000;
@@ -973,7 +972,7 @@ impl<'a> Interpreter<'a> {
             AstNode::BoolLit(b) => Ok(Val::Bool(b)),
             AstNode::NilLit => Ok(match self.expr_ty(id) {
                 Some(Type::Optional(_)) => Val::Opt(None),
-                Some(Type::RefStruct(_) | Type::ArenaStruct(_)) => Val::RefStruct(None),
+                Some(Type::RefStruct(_)) => Val::RefStruct(None),
                 _ => Val::Nil,
             }),
             AstNode::Ident(sym) => {
@@ -997,9 +996,6 @@ impl<'a> Interpreter<'a> {
                     .ok_or_else(|| EvalError::Unsupported(format!("unknown .{vname}")))?;
                 Ok(Val::Enum(tag as i64))
             }
-            AstNode::FormatStr {
-                parts,
-            } => self.eval_format_str(parts, scopes),
             AstNode::Unary {
                 op,
                 operand,
@@ -1057,28 +1053,6 @@ impl<'a> Interpreter<'a> {
             } => Err(EvalError::Unsupported("if/match expression outside [CORE]".into())),
             other => Err(EvalError::Unsupported(format!("expr outside [CORE]: {other:?}"))),
         }
-    }
-
-    fn eval_format_str(
-        &mut self,
-        parts: AstRange,
-        scopes: &mut ScopeStack,
-    ) -> Result<Val, EvalError> {
-        let mut out = String::new();
-        for part_id in self.arena.slice(parts).to_vec() {
-            match self.arena.get(part_id).clone() {
-                AstNode::StrLit(sym) => out.push_str(self.sym(sym)),
-                AstNode::FormatPart {
-                    expr,
-                    spec,
-                } => {
-                    let v = self.eval_expr(expr, scopes)?;
-                    out.push_str(&format_val(&v, &spec).map_err(EvalError::Unsupported)?);
-                }
-                other => return Err(EvalError::Unsupported(format!("bad format part: {other:?}"))),
-            }
-        }
-        Ok(Val::Str(out))
     }
 
     fn eval_binary(
@@ -1153,7 +1127,7 @@ impl<'a> Interpreter<'a> {
         scopes: &mut ScopeStack,
     ) -> Result<Val, EvalError> {
         let type_id = match self.expr_ty(id).cloned() {
-            Some(Type::Struct(tid) | Type::RefStruct(tid) | Type::ArenaStruct(tid)) => tid,
+            Some(Type::Struct(tid) | Type::RefStruct(tid)) => tid,
             other => return Err(EvalError::Unsupported(format!("bad struct lit type: {other:?}"))),
         };
         let mut provided = HashMap::new();
@@ -1187,10 +1161,9 @@ impl<'a> Interpreter<'a> {
                 type_id,
                 fields: out_fields,
             }),
-            StructKind::Ref | StructKind::Arena => {
+            StructKind::Ref => {
                 let hid = self.heap.len();
                 self.heap.push(HeapObj::Struct {
-                    type_id,
                     fields: out_fields,
                 });
                 Ok(Val::RefStruct(Some(hid)))
@@ -1493,9 +1466,6 @@ impl<'a> Interpreter<'a> {
                     let v = self.eval_expr(single_call_arg(self.arena, &arg_ids)?, scopes)?;
                     self.collection_len(&v).map(Val::I64)
                 }
-                "arena_alloc" => {
-                    self.eval_arena_alloc(single_call_arg(self.arena, &arg_ids)?, scopes)
-                }
                 other => Err(EvalError::Unsupported(format!("call outside [CORE]: {other}"))),
             },
             AstNode::FieldAccess {
@@ -1561,72 +1531,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn eval_arena_alloc(
-        &mut self,
-        arg_expr: AstId,
-        scopes: &mut ScopeStack,
-    ) -> Result<Val, EvalError> {
-        if let AstNode::Ident(sym) = *self.arena.get(arg_expr) {
-            let name = self.sym(sym);
-            let is_val =
-                scopes.iter().any(|s| s.contains_key(name)) || self.globals.contains_key(name);
-            if !is_val {
-                if let Some(Type::ArenaStruct(tid) | Type::Struct(tid)) =
-                    self.checked.module_types.get(&(self.module_id, name.to_string())).cloned()
-                {
-                    let info = self
-                        .checked
-                        .get_struct(tid)
-                        .ok_or_else(|| EvalError::Unsupported("missing struct".into()))?
-                        .clone();
-                    let mut fields = Vec::with_capacity(info.fields.len());
-                    for f in &info.fields {
-                        fields.push(
-                            default_val(&f.ty, self.checked, &mut self.heap)
-                                .map_err(EvalError::Unsupported)?,
-                        );
-                    }
-                    let hid = self.heap.len();
-                    self.heap.push(HeapObj::Struct {
-                        type_id: tid,
-                        fields,
-                    });
-                    return Ok(Val::RefStruct(Some(hid)));
-                }
-            }
-        }
-        match self.eval_expr(arg_expr, scopes)? {
-            Val::Struct {
-                type_id,
-                fields,
-            } => {
-                let hid = self.heap.len();
-                self.heap.push(HeapObj::Struct {
-                    type_id,
-                    fields,
-                });
-                Ok(Val::RefStruct(Some(hid)))
-            }
-            Val::RefStruct(Some(old_id)) => {
-                let cloned = match &self.heap[old_id] {
-                    HeapObj::Struct {
-                        type_id,
-                        fields,
-                    } => HeapObj::Struct {
-                        type_id: *type_id,
-                        fields: fields.clone(),
-                    },
-                    _ => return Err(EvalError::Unsupported("expected struct on heap".into())),
-                };
-                let hid = self.heap.len();
-                self.heap.push(cloned);
-                Ok(Val::RefStruct(Some(hid)))
-            }
-            Val::RefStruct(None) => Err(EvalError::Trap(TrapKind::TrapNull)),
-            other => Err(EvalError::Unsupported(format!("arena_alloc on {other:?}"))),
-        }
-    }
-
     fn collection_len(&self, val: &Val) -> Result<i64, EvalError> {
         match val {
             Val::Str(s) => Ok(s.len() as i64),
@@ -1651,7 +1555,7 @@ impl<'a> Interpreter<'a> {
 
     fn field_index(&self, struct_ty: &Type, field: &str) -> Result<usize, EvalError> {
         let tid = match struct_ty {
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
+            Type::Struct(id) | Type::RefStruct(id) => *id,
             _ => return Err(EvalError::Unsupported("expected struct type".into())),
         };
         self.checked

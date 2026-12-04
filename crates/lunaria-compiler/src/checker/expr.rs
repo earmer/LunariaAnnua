@@ -1,6 +1,6 @@
 //! Expression and call-site type checking.
 
-use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, FormatSpec, Span, UnaryOp};
+use lunaria_syntax::{AstId, AstNode, AstRange, BinOp, Span, UnaryOp};
 
 use super::{FnId, TypeChecker};
 use crate::types::Type;
@@ -29,22 +29,10 @@ impl<'a> TypeChecker<'a> {
                 Type::Str
             }
             AstNode::FormatStr {
-                parts,
+                ..
             } => {
-                self.mark_current_alloc();
-                for pid in m.arena.slice(parts).to_vec() {
-                    let pnode = self.module(mod_id).arena.get(pid).clone();
-                    let pspan = self.module(mod_id).arena.span(pid);
-                    if let AstNode::FormatPart {
-                        expr,
-                        spec,
-                    } = pnode
-                    {
-                        let ety = self.check_expr(expr, None);
-                        self.validate_format_spec(mod_id, &ety, spec, pspan);
-                    }
-                }
-                Type::Str
+                self.err(mod_id, "E3900", "unsupported syntax: format strings `f\"...\"`", span);
+                Type::Error
             }
             AstNode::BoolLit(_) => Type::Bool,
             AstNode::NilLit
@@ -364,14 +352,17 @@ impl<'a> TypeChecker<'a> {
                 callee,
                 args,
                 trailing_block,
-            } => self.check_call(expr_id, callee, args, trailing_block, span),
-            AstNode::TrailingBlock {
-                expr,
-                block,
             } => {
-                let ty = self.check_expr(expr, expected);
-                self.check_stmt(block);
-                ty
+                if trailing_block.is_some() {
+                    self.err(mod_id, "E3900", "unsupported syntax: trailing blocks", span);
+                }
+                self.check_call(expr_id, callee, args, span)
+            }
+            AstNode::TrailingBlock {
+                ..
+            } => {
+                self.err(mod_id, "E3900", "unsupported syntax: trailing blocks", span);
+                Type::Error
             }
             AstNode::If {
                 cond,
@@ -411,7 +402,13 @@ impl<'a> TypeChecker<'a> {
                         self.with_scope(|this| {
                             this.bind_pattern(pattern, &sty);
                             if let Some(g) = guard {
-                                let _ = this.check_expr(g, Some(&Type::Bool));
+                                let gspan = this.module(mod_id).arena.span(g);
+                                this.err(
+                                    mod_id,
+                                    "E3900",
+                                    "unsupported syntax: match arm guards",
+                                    gspan,
+                                );
                             }
                             this.check_stmt(body);
                         });
@@ -420,53 +417,22 @@ impl<'a> TypeChecker<'a> {
                 Type::Unit
             }
             AstNode::Closure {
-                params,
-                ret_type,
-                body,
+                ..
             } => {
-                let param_ids = m.arena.slice(params).to_vec();
-                self.with_scope(|this| {
-                    let mut ptys = Vec::new();
-                    for pid in param_ids {
-                        if let AstNode::Param {
-                            name,
-                            ty,
-                            ..
-                        } = *this.module(mod_id).arena.get(pid)
-                        {
-                            let pty = ty.map_or(Type::I64, |tid| this.resolve_type(mod_id, tid));
-                            let pname = this.sym(mod_id, name);
-                            this.define_var(pname, pty.clone());
-                            ptys.push(pty);
-                        }
-                    }
-                    let rty = ret_type.map_or(Type::Unknown, |tid| this.resolve_type(mod_id, tid));
-                    let prev_ret = std::mem::replace(&mut this.current_ret, rty.clone());
-                    this.check_stmt(body);
-                    this.current_ret = prev_ret;
-                    Type::Fn {
-                        params: ptys,
-                        ret: Box::new(rty),
-                    }
-                })
+                self.err(mod_id, "E3900", "unsupported syntax: closures", span);
+                Type::Error
             }
             AstNode::Try {
-                expr,
-            } => unwrap_result(self.check_expr(expr, None)),
-            AstNode::Catch {
-                expr,
-                binding,
-                handler,
+                ..
             } => {
-                let ety = self.check_expr(expr, expected);
-                self.with_scope(|this| {
-                    if let Some(bsym) = binding {
-                        let bname = this.sym(mod_id, bsym);
-                        this.define_var(bname, Type::BuiltinNamed("Error".to_string()));
-                    }
-                    this.check_stmt(handler);
-                });
-                unwrap_result(ety)
+                self.err(mod_id, "E3900", "unsupported syntax: `try` expressions", span);
+                Type::Error
+            }
+            AstNode::Catch {
+                ..
+            } => {
+                self.err(mod_id, "E3900", "unsupported syntax: `catch` expressions", span);
+                Type::Error
             }
             _ => Type::Unknown,
         };
@@ -476,22 +442,12 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
-    fn check_call(
-        &mut self,
-        call_id: AstId,
-        callee: AstId,
-        args: AstRange,
-        trailing_block: Option<AstId>,
-        span: Span,
-    ) -> Type {
+    fn check_call(&mut self, call_id: AstId, callee: AstId, args: AstRange, span: Span) -> Type {
         let mod_id = self.current_module;
         let m = self.module(mod_id);
         let arg_ids: Vec<AstId> = m.arena.slice(args).to_vec();
 
         if let Some(ty) = self.check_builtin_call(callee, &arg_ids, span) {
-            if let Some(tb) = trailing_block {
-                self.check_stmt(tb);
-            }
             return ty;
         }
 
@@ -524,9 +480,6 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
-                if let Some(tb) = trailing_block {
-                    self.check_stmt(tb);
-                }
                 return Type::Str;
             }
             let builtin = match (receiver, name.as_str()) {
@@ -552,9 +505,6 @@ impl<'a> TypeChecker<'a> {
                     {
                         self.check_expr(value, arg_ty.as_deref());
                     }
-                }
-                if let Some(tb) = trailing_block {
-                    self.check_stmt(tb);
                 }
                 return ret;
             }
@@ -607,9 +557,6 @@ impl<'a> TypeChecker<'a> {
                     );
                     return Type::F64;
                 }
-                if let Some(tb) = trailing_block {
-                    self.check_stmt(tb);
-                }
                 return first;
             }
             if target_mod.is_builtin
@@ -619,9 +566,6 @@ impl<'a> TypeChecker<'a> {
                 self.program.call_targets.insert((mod_id, call_id), fid);
                 self.record_call_edge(fid);
                 if f.name == "println" && arg_ids.is_empty() {
-                    if let Some(tb) = trailing_block {
-                        self.check_stmt(tb);
-                    }
                     return Type::Unit;
                 }
                 if arg_ids.len() != 1 {
@@ -660,9 +604,6 @@ impl<'a> TypeChecker<'a> {
                             span,
                         );
                     }
-                }
-                if let Some(tb) = trailing_block {
-                    self.check_stmt(tb);
                 }
                 return Type::Unit;
             }
@@ -752,9 +693,6 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        if let Some(tb) = trailing_block {
-            self.check_stmt(tb);
-        }
         ret_ty
     }
 
@@ -799,38 +737,17 @@ impl<'a> TypeChecker<'a> {
                 }
                 Some(Type::I64)
             }
-            "arena_alloc" => Some(match arg_ids.first().copied().and_then(arg_val) {
-                Some(val) => {
-                    let vty = self.check_expr(val, None);
-                    if !self.arena_payload_is_pod(&vty) {
-                        self.err(
-                            mod_id,
-                            "E3103",
-                            format!(
-                                "cannot allocate non-POD ARC-managed type `{vty}` in FrameArena"
-                            ),
-                            span,
-                        );
-                    }
-                    vty
-                }
-                None => Type::Unit,
-            }),
+            "arena_alloc" => {
+                self.err(mod_id, "E3900", "unsupported builtin: `arena_alloc`", span);
+                Some(Type::Error)
+            }
             "weak" => {
-                let inner = arg_ids
-                    .first()
-                    .copied()
-                    .and_then(arg_val)
-                    .map_or(Type::Unknown, |v| self.check_expr(v, None));
-                Some(Type::Weak(Box::new(inner)))
+                self.err(mod_id, "E3900", "unsupported builtin: `weak`", span);
+                Some(Type::Error)
             }
             "err" => {
-                for &aid in arg_ids {
-                    if let Some(val) = arg_val(aid) {
-                        let _ = self.check_expr(val, Some(&Type::Str));
-                    }
-                }
-                Some(self.current_ret.clone())
+                self.err(mod_id, "E3900", "unsupported builtin: `err`", span);
+                Some(Type::Error)
             }
             _ => {
                 if name.starts_with("host_") {
@@ -863,69 +780,5 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         }
-    }
-
-    fn validate_format_spec(
-        &mut self,
-        mod_id: crate::ModuleId,
-        ty: &Type,
-        spec: FormatSpec,
-        span: Span,
-    ) {
-        if *ty == Type::Unknown {
-            return;
-        }
-        let is_int = ty.is_int();
-        let is_float = ty.is_float();
-        let is_str = *ty == Type::Str;
-        let is_bool = *ty == Type::Bool;
-        if !(is_int || is_float || is_str || is_bool) {
-            self.err(
-                mod_id,
-                "E3014",
-                format!("cannot format value of type `{ty}` in format string"),
-                span,
-            );
-            return;
-        }
-        if spec.kind.is_some() && !is_int {
-            self.err(
-                mod_id,
-                "E3014",
-                format!("integer base format specifier is not valid for type `{ty}`"),
-                span,
-            );
-        }
-        if spec.alternate && !(is_int && spec.kind.is_some()) {
-            self.err(
-                mod_id,
-                "E3014",
-                "alternate format flag `#` requires an integer base specifier (`x`, `X`, `b`, or `o`)",
-                span,
-            );
-        }
-        if spec.precision.is_some() && !is_float {
-            self.err(
-                mod_id,
-                "E3014",
-                format!("float precision specifier `.N` is not valid for type `{ty}`"),
-                span,
-            );
-        }
-        if spec.zero_pad && !(is_int || is_float) {
-            self.err(
-                mod_id,
-                "E3014",
-                format!("zero-pad flag `0` is not valid for type `{ty}`"),
-                span,
-            );
-        }
-    }
-}
-
-fn unwrap_result(ty: Type) -> Type {
-    match ty {
-        Type::Result(inner) => *inner,
-        other => other,
     }
 }

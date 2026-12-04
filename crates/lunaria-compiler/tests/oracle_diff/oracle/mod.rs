@@ -1,5 +1,4 @@
 pub mod eval;
-pub mod fmt;
 pub mod value;
 
 use std::collections::HashSet;
@@ -22,7 +21,7 @@ pub struct VmExec {
     pub arc_live: usize,
 }
 
-/// Non-panicking 3-way differential outcome (`Oracle` vs `optimize: false` vs `optimize: true`).
+/// Non-panicking 2-way differential outcome (`Oracle` vs `VM`).
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum DiffOutcome {
@@ -36,29 +35,20 @@ pub enum DiffOutcome {
     },
     Unsupported(String),
     OracleCompileError(String),
-    VmCompileError {
-        optimize: bool,
-        error: String,
-    },
+    VmCompileError(String),
     ArcLeak {
-        optimize: bool,
         live_count: usize,
     },
     Mismatch {
         oracle: OracleOutcome,
-        no_opt: VmExec,
-        opt: VmExec,
+        vm: VmExec,
         detail: String,
     },
 }
 
 /// Compiles and executes `src` on the VM without panicking.
-pub fn run_vm(src: &str, optimize: bool) -> Result<VmExec, String> {
-    let options = CompileOptions {
-        optimize,
-        ..CompileOptions::default()
-    };
-    let out = compile_source_with_options("test", src, options)
+pub fn run_vm(src: &str) -> Result<VmExec, String> {
+    let out = compile_source_with_options("test", src, CompileOptions::default())
         .map_err(|e| e.to_json().unwrap_or_else(|_| "compile error".to_string()))?;
     if out.bytecode.len() < 4 || out.bytecode[0..4] != LBC_MAGIC.to_be_bytes() {
         return Err("invalid LBC magic header".to_string());
@@ -75,7 +65,7 @@ pub fn run_vm(src: &str, optimize: bool) -> Result<VmExec, String> {
     })
 }
 
-/// Runs the 3-way differential comparison (`Oracle` == `optimize: false` == `optimize: true`)
+/// Runs the 2-way differential comparison (`Oracle` == `VM`)
 /// without panicking, suitable for both unit tests and fuzz/reduction loops.
 pub fn diff_three_way(src: &str) -> DiffOutcome {
     let (oracle_outcome, ret_ty) = run_oracle_with_ret_type(src);
@@ -85,65 +75,39 @@ pub fn diff_three_way(src: &str) -> DiffOutcome {
         OracleOutcome::Ok(_) | OracleOutcome::Trap(_) => {}
     }
 
-    let no_opt = match run_vm(src, false) {
+    let vm = match run_vm(src) {
         Ok(res) => res,
-        Err(error) => {
-            return DiffOutcome::VmCompileError {
-                optimize: false,
-                error,
-            };
-        }
-    };
-    let opt = match run_vm(src, true) {
-        Ok(res) => res,
-        Err(error) => {
-            return DiffOutcome::VmCompileError {
-                optimize: true,
-                error,
-            };
-        }
+        Err(error) => return DiffOutcome::VmCompileError(error),
     };
 
-    if no_opt.status != VmStatus::Yielded && no_opt.arc_live != 0 {
+    if vm.status != VmStatus::Yielded && vm.arc_live != 0 {
         return DiffOutcome::ArcLeak {
-            optimize: false,
-            live_count: no_opt.arc_live,
-        };
-    }
-    if opt.status != VmStatus::Yielded && opt.arc_live != 0 {
-        return DiffOutcome::ArcLeak {
-            optimize: true,
-            live_count: opt.arc_live,
+            live_count: vm.arc_live,
         };
     }
 
     match &oracle_outcome {
         OracleOutcome::Ok(val) => {
-            if no_opt.status != VmStatus::Ok || opt.status != VmStatus::Ok {
+            if vm.status != VmStatus::Ok {
                 return DiffOutcome::Mismatch {
                     oracle: oracle_outcome,
-                    no_opt,
-                    opt,
+                    vm,
                     detail: "oracle succeeded while VM trapped".to_string(),
                 };
             }
-            compare_ok_values(val, ret_ty.as_ref(), oracle_outcome.clone(), no_opt, opt)
+            compare_ok_values(val, ret_ty.as_ref(), oracle_outcome.clone(), vm)
         }
         OracleOutcome::Trap(trap) => {
-            if !vm_status_matches_trap(no_opt.status, *trap)
-                || !vm_status_matches_trap(opt.status, *trap)
-                || no_opt.status != opt.status
-            {
+            if !vm_status_matches_trap(vm.status, *trap) {
                 return DiffOutcome::Mismatch {
                     detail: format!("trap mismatch (oracle={trap:?})"),
                     oracle: oracle_outcome,
-                    no_opt,
-                    opt,
+                    vm,
                 };
             }
             DiffOutcome::AgreeTrap {
                 oracle: *trap,
-                vm: no_opt.status,
+                vm: vm.status,
             }
         }
         OracleOutcome::Unsupported(_) | OracleOutcome::CompileError(_) => unreachable!(),
@@ -154,8 +118,7 @@ fn compare_ok_values(
     val: &Val,
     ret_ty: Option<&Type>,
     oracle: OracleOutcome,
-    no_opt: VmExec,
-    opt: VmExec,
+    vm: VmExec,
 ) -> DiffOutcome {
     match ret_ty {
         Some(Type::F64 | Type::F32) => {
@@ -163,33 +126,29 @@ fn compare_ok_values(
                 return DiffOutcome::Mismatch {
                     detail: format!("expected float return value, got {val:?}"),
                     oracle,
-                    no_opt,
-                    opt,
+                    vm,
                 };
             };
-            let got_no_opt = f64::from_bits(no_opt.r0);
-            let got_opt = f64::from_bits(opt.r0);
+            let got = f64::from_bits(vm.r0);
             let matches = if expected.is_nan() {
-                got_no_opt.is_nan() && got_opt.is_nan()
+                got.is_nan()
             } else {
-                no_opt.r0 == expected.to_bits() && opt.r0 == expected.to_bits()
+                vm.r0 == expected.to_bits()
             };
             if matches {
                 DiffOutcome::AgreeOk {
                     val: val.clone(),
-                    bits: no_opt.r0,
+                    bits: vm.r0,
                 }
             } else {
                 DiffOutcome::Mismatch {
                     detail: format!(
-                        "float mismatch: oracle={expected} ({:#x}), no_opt={got_no_opt} ({:#x}), opt={got_opt} ({:#x})",
+                        "float mismatch: oracle={expected} ({:#x}), vm={got} ({:#x})",
                         expected.to_bits(),
-                        no_opt.r0,
-                        opt.r0
+                        vm.r0,
                     ),
                     oracle,
-                    no_opt,
-                    opt,
+                    vm,
                 }
             }
         }
@@ -203,8 +162,7 @@ fn compare_ok_values(
                 DiffOutcome::Mismatch {
                     detail: format!("expected unit return value, got {val:?}"),
                     oracle,
-                    no_opt,
-                    opt,
+                    vm,
                 }
             }
         }
@@ -213,11 +171,10 @@ fn compare_ok_values(
                 return DiffOutcome::Mismatch {
                     detail: format!("non-scalar return {val:?}"),
                     oracle,
-                    no_opt,
-                    opt,
+                    vm,
                 };
             };
-            if no_opt.r0 == expected_bits && opt.r0 == expected_bits {
+            if vm.r0 == expected_bits {
                 DiffOutcome::AgreeOk {
                     val: val.clone(),
                     bits: expected_bits,
@@ -225,12 +182,11 @@ fn compare_ok_values(
             } else {
                 DiffOutcome::Mismatch {
                     detail: format!(
-                        "value mismatch: oracle={expected_bits} ({val:?}), no_opt={}, opt={}",
-                        no_opt.r0, opt.r0
+                        "value mismatch: oracle={expected_bits} ({val:?}), vm={}",
+                        vm.r0
                     ),
                     oracle,
-                    no_opt,
-                    opt,
+                    vm,
                 }
             }
         }

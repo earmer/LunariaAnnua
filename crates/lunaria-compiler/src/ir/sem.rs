@@ -32,7 +32,6 @@ pub enum SemType {
     U64,
     F64,
     Str,
-    FmtBuf,
     DynArray(Box<SemType>),
     Slice(Box<SemType>),
     Map {
@@ -40,7 +39,6 @@ pub enum SemType {
         val: Box<SemType>,
     },
     RefStruct(TypeDefId),
-    ArenaStruct(TypeDefId),
     Struct(TypeDefId),
     Optional(Box<SemType>),
 }
@@ -60,13 +58,7 @@ impl SemType {
             Self::Struct(def) => {
                 structs.get(def).is_some_and(|s| s.fields.iter().any(|f| f.needs_arc(structs)))
             }
-            Self::Unit
-            | Self::Bool
-            | Self::I64
-            | Self::U64
-            | Self::F64
-            | Self::FmtBuf
-            | Self::ArenaStruct(_) => false,
+            Self::Unit | Self::Bool | Self::I64 | Self::U64 | Self::F64 => false,
         }
     }
 }
@@ -111,7 +103,7 @@ pub enum SemOp {
     OptIsSome(ValId),
     OptUnwrap(ValId),
 
-    // --- Value, Ref, and Arena Structs ---
+    // --- Value and Ref Structs ---
     StructMake {
         def: TypeDefId,
         fields: Vec<ValId>,
@@ -135,19 +127,6 @@ pub enum SemOp {
     },
     RefFieldSet {
         obj: ValId,
-        field_idx: usize,
-        val: ValId,
-    },
-    ArenaMake {
-        def: TypeDefId,
-        fields: Vec<ValId>,
-    },
-    ArenaFieldGet {
-        ptr: ValId,
-        field_idx: usize,
-    },
-    ArenaFieldSet {
-        ptr: ValId,
         field_idx: usize,
         val: ValId,
     },
@@ -242,16 +221,6 @@ pub enum SemOp {
         start: ValId,
         end: ValId,
     },
-    FmtNew,
-    FmtPush {
-        buf: ValId,
-        val: ValId,
-        kind: u8,
-        spec_packed: u32,
-    },
-    FmtFinish {
-        buf: ValId,
-    },
 
     // --- Calls ---
     Call {
@@ -266,10 +235,6 @@ pub enum SemOp {
     // --- Semantic ARC ---
     RetainVal(ValId),
     DropVal(ValId),
-
-    // --- Context stack ---
-    CtxPush(ValId),
-    CtxPop,
 
     Nop,
 }
@@ -292,8 +257,6 @@ macro_rules! visit_sem_uses {
             | SemOp::LoadStr {
                 ..
             }
-            | SemOp::FmtNew
-            | SemOp::CtxPop
             | SemOp::Nop => {}
             SemOp::Copy(v)
             | SemOp::AddI64Imm {
@@ -320,10 +283,6 @@ macro_rules! visit_sem_uses {
                 obj: v,
                 ..
             }
-            | SemOp::ArenaFieldGet {
-                ptr: v,
-                ..
-            }
             | SemOp::ArrLen {
                 arr: v,
             }
@@ -331,12 +290,8 @@ macro_rules! visit_sem_uses {
                 map: v,
             }
             | SemOp::StrLen(v)
-            | SemOp::FmtFinish {
-                buf: v,
-            }
             | SemOp::RetainVal(v)
-            | SemOp::DropVal(v)
-            | SemOp::CtxPush(v) => ($f)(v),
+            | SemOp::DropVal(v) => ($f)(v),
             SemOp::BinOp {
                 lhs: a,
                 rhs: b,
@@ -354,11 +309,6 @@ macro_rules! visit_sem_uses {
             }
             | SemOp::RefFieldSet {
                 obj: a,
-                val: b,
-                ..
-            }
-            | SemOp::ArenaFieldSet {
-                ptr: a,
                 val: b,
                 ..
             }
@@ -402,11 +352,6 @@ macro_rules! visit_sem_uses {
             | SemOp::StrConcat {
                 lhs: a,
                 rhs: b,
-            }
-            | SemOp::FmtPush {
-                buf: a,
-                val: b,
-                ..
             } => {
                 ($f)(a);
                 ($f)(b);
@@ -455,10 +400,6 @@ macro_rules! visit_sem_uses {
                 ..
             }
             | SemOp::RefMake {
-                fields: vs,
-                ..
-            }
-            | SemOp::ArenaMake {
                 fields: vs,
                 ..
             }

@@ -119,21 +119,7 @@ end
 }
 
 #[test]
-fn trailing_do_block_and_i64_wrapping() {
-    let trailing_src = r#"
-fn two() -> i64
-    return 2
-end
-pub fn main() -> i64
-    var x = 10
-    let value = x + (two() do
-        x = 99
-    end)
-    return value + x
-end
-"#;
-    assert_eq!(run_source(trailing_src), 111);
-
+fn i64_wrapping_arithmetic() {
     let wrap_src = r#"
 pub fn main() -> i64
     var x = 9223372036854775807
@@ -247,9 +233,6 @@ ref struct Boxed
     p: Pair
     value: i64
 end
-arena struct Draw
-    p: Pair
-end
 fn update(b: Boxed)
     b.p.x += 5
     b.value %= 4
@@ -262,12 +245,10 @@ pub fn main() -> i64
     let b = Boxed{ p = a.p, value = 11 }
     let alias = b
     update(alias)
-    var d = Draw{ p = Pair{ x = 3, y = 7 } }
-    d.p.x -= 1
-    return copy.p.y * 10000 + a.p.y * 1000 + a.tag * 100 + b.p.x * 10 + b.value + d.p.x
+    return copy.p.y * 10000 + a.p.y * 1000 + a.tag * 100 + b.p.x * 10 + b.value
 end
 "#;
-    assert_eq!(run_source(src), 24565);
+    assert_eq!(run_source(src), 24563);
 }
 
 #[test]
@@ -490,17 +471,8 @@ end
 }
 
 #[test]
-fn str_len_concat_slice_and_fstring_formatting() {
+fn str_len_concat_and_slice() {
     let src = r#"
-struct Pt
-    x: i64
-    y: i64
-end
-
-fn double(n: i64) -> i64
-    return n * 2
-end
-
 pub fn main() -> i64
     let a = "hello"
     let b = ", lunaria world!"
@@ -514,17 +486,6 @@ pub fn main() -> i64
 
     let plain = "{a} + {b}"
     if plain != "{a} + {b}" then return 6 end
-
-    let p = Pt { x = 10, y = 20 }
-    let s1 = f"sum={p.x + p.y}, dbl={double(7)}, braces={{ok}}"
-    if s1 != "sum=30, dbl=14, braces={ok}" then return 7 end
-
-    let s2 = f"{42:05}|{-7:04}|{255:x}|{255:#X}|{10:#b}|{63:#o}"
-    if s2 != "00042|-007|ff|0XFF|0b1010|0o77" then return 8 end
-
-    let pi = 3.1415926
-    let s3 = f"{pi:.2}|{"hi":>5}|{"hi":*<5}|{"hi":_^6}|{true}"
-    if s3 != "3.14|   hi|hi***|__hi__|true" then return 9 end
 
     return 42
 end

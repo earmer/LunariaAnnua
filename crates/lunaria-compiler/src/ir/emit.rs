@@ -114,17 +114,6 @@ enum PatchKind {
         cond: u8,
         target: BlockId,
     },
-    JmpUnlessAux {
-        aux_pc: usize,
-        target: BlockId,
-    },
-    JmpUnlessImm {
-        pc: usize,
-        op: Opcode,
-        a: u8,
-        imm: u8,
-        target: BlockId,
-    },
 }
 
 /// Emits 32-bit bytecode for `func` using `ra`, returning `max_stack_size`.
@@ -475,55 +464,6 @@ pub fn emit_function(
                     ctx.abc(Opcode::Mov, dst, tmp + 4, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 5, 0));
                 }
-                InstOp::FmtNew => {
-                    ctx.abc(Opcode::FmtNew, dst, 0, 0);
-                }
-                InstOp::FmtPush {
-                    buf,
-                    val,
-                    val_hi,
-                    kind,
-                    spec_packed,
-                } => {
-                    if let Some(hi) = val_hi {
-                        let tmp = ra.max_stack_size;
-                        max_stack = max_stack.max(tmp.saturating_add(2));
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*val), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*hi), 0));
-                        ctx.abc(Opcode::FmtPush, reg(*buf), tmp, *kind);
-                    } else {
-                        ctx.abc(Opcode::FmtPush, reg(*buf), reg(*val), *kind);
-                    }
-                    ctx.emit(Instruction(*spec_packed));
-                }
-                InstOp::FmtFinish {
-                    buf,
-                    hi_val,
-                } => {
-                    let tmp = ra.max_stack_size;
-                    max_stack = max_stack.max(tmp.saturating_add(2));
-                    ctx.abc(Opcode::FmtFinish, tmp, reg(*buf), 0);
-                    ctx.abc(Opcode::Mov, dst, tmp, 0);
-                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 1, 0));
-                }
-                InstOp::CtxPush(v) => {
-                    ctx.emit(Instruction::abc(Opcode::CtxPush, reg(*v), 0, 0));
-                }
-                InstOp::CtxPop => {
-                    ctx.abc(Opcode::CtxPop, dst, 0, 0);
-                }
-                InstOp::ArrHdr {
-                    arr,
-                    len_val,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrHdr, dst, reg(*arr), reg(*len_val)));
-                }
-                InstOp::BoundsCheck {
-                    idx,
-                    len,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::BoundsCheck, reg(*idx), reg(*len), 0));
-                }
                 InstOp::ArrGet1 {
                     arr,
                     idx,
@@ -536,104 +476,6 @@ pub fn emit_function(
                     val,
                 } => {
                     ctx.emit(Instruction::abc(Opcode::ArrSet1, reg(*val), reg(*arr), reg(*idx)));
-                }
-                InstOp::ArrGet1Raw {
-                    data_ptr,
-                    idx,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrGet1Raw, dst, reg(*data_ptr), reg(*idx)));
-                }
-                InstOp::ArrSet1Raw {
-                    data_ptr,
-                    idx,
-                    val,
-                } => {
-                    ctx.emit(Instruction::abc(
-                        Opcode::ArrSet1Raw,
-                        reg(*val),
-                        reg(*data_ptr),
-                        reg(*idx),
-                    ));
-                }
-                InstOp::ElemAddr {
-                    arr,
-                    idx,
-                    ..
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::ElemAddr, dst, reg(*arr), reg(*idx)));
-                }
-                InstOp::ElemAddrRaw {
-                    data_ptr,
-                    idx,
-                    stride_slots,
-                } => match *stride_slots {
-                    1 => {
-                        ctx.emit(Instruction::abc(Opcode::PtrAdd8, dst, reg(*data_ptr), reg(*idx)));
-                    }
-                    2 => {
-                        ctx.emit(Instruction::abc(
-                            Opcode::PtrAdd16,
-                            dst,
-                            reg(*data_ptr),
-                            reg(*idx),
-                        ));
-                    }
-                    n => {
-                        ctx.emit(Instruction::abc(
-                            Opcode::PtrAddScaled,
-                            dst,
-                            reg(*data_ptr),
-                            reg(*idx),
-                        ));
-                        ctx.abc(Opcode::Nop, n, 0, 0);
-                    }
-                },
-                InstOp::LoadOff {
-                    ptr,
-                    slot_off,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::LoadOff, dst, reg(*ptr), *slot_off));
-                }
-                InstOp::StoreOff {
-                    ptr,
-                    slot_off,
-                    val,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::StoreOff, reg(*val), reg(*ptr), *slot_off));
-                }
-                InstOp::CopySlots {
-                    dst_ptr,
-                    src_ptr,
-                    n_slots,
-                } => {
-                    ctx.emit(Instruction::abc(
-                        Opcode::CopySlots,
-                        reg(*dst_ptr),
-                        reg(*src_ptr),
-                        *n_slots,
-                    ));
-                }
-                InstOp::ArenaAlloc {
-                    size_bytes,
-                    align_shift,
-                } => {
-                    let s_reg = ra.max_stack_size;
-                    max_stack = max_stack.max(s_reg.saturating_add(1));
-                    ctx.emit_int(s_reg, i64::from(*size_bytes))?;
-                    ctx.abc(Opcode::ArenaAlloc, dst, s_reg, *align_shift);
-                }
-                InstOp::LoadArenaField {
-                    ptr,
-                    slot_off,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::LoadOff, dst, reg(*ptr), *slot_off));
-                }
-                InstOp::StoreArenaField {
-                    ptr,
-                    slot_off,
-                    val,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::StoreOff, reg(*val), reg(*ptr), *slot_off));
                 }
                 InstOp::ArcAlloc {
                     size_bytes,
@@ -766,51 +608,7 @@ pub fn emit_function(
                     &reg,
                     &mut max_stack,
                 );
-                // Emit single-instruction `LoopIfLtI64` / `LoopIfLeI64` / `LoopIfGtI64` when
-                // `target` is an instruction-free loop header with a `BranchCmp` back to `then_bb`.
-                let mut fused_loop = false;
-                let t_block = &func.blocks[target.0 as usize];
-                if t_block
-                    .insts
-                    .iter()
-                    .all(|&id| matches!(func.insts[id.0 as usize].op, InstOp::Nop))
-                    && let Terminator::BranchCmp {
-                        op,
-                        lhs,
-                        rhs,
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                    } = &t_block.term
-                    && then_args.is_empty()
-                    && block_pcs[then_bb.0 as usize] > 0
-                    && block_pcs[then_bb.0 as usize] <= ctx.code.len()
-                {
-                    let loop_op = fused_branch(*op).and_then(|f| f.loop_if);
-                    if let Some(lop) = loop_op
-                        && let Ok(dist) =
-                            u8::try_from(ctx.code.len() - block_pcs[then_bb.0 as usize])
-                    {
-                        ctx.emit(Instruction::abc(lop, reg(*lhs), reg(*rhs), dist));
-                        emit_block_arg_moves(
-                            ctx,
-                            &func.blocks[else_bb.0 as usize].params,
-                            else_args,
-                            &reg,
-                            &mut max_stack,
-                        );
-                        if next_bb != Some(*else_bb) {
-                            let jpc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
-                            patches.push(PatchKind::JmpE {
-                                pc: jpc,
-                                target: *else_bb,
-                            });
-                        }
-                        fused_loop = true;
-                    }
-                }
-                if !fused_loop && next_bb != Some(*target) {
+                if next_bb != Some(*target) {
                     let pc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
                     patches.push(PatchKind::JmpE {
                         pc,
@@ -872,115 +670,6 @@ pub fn emit_function(
                     }
                 }
             }
-            Terminator::BranchCmp {
-                op: cmp_op,
-                lhs,
-                rhs,
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-            } => {
-                let has_else_moves = !else_args.is_empty();
-                let mut else_trampoline_patch: Option<usize> = None;
-                let else_in_u8_range =
-                    ra.rpo.iter().position(|&b| b == *else_bb).is_some_and(|else_rpo| {
-                        else_rpo > rpo_pos && {
-                            let est: usize = ra.rpo[rpo_pos + 1..else_rpo]
-                                .iter()
-                                .map(|&b| func.blocks[b.0 as usize].insts.len() * 3 + 6)
-                                .sum();
-                            est + 6 <= 240
-                        }
-                    });
-                let imm_branch = if !has_else_moves
-                    && else_in_u8_range
-                    && let Some(def_iid) = (func.val_defs[rhs.0 as usize] != super::DEF_PARAM)
-                        .then(|| func.val_defs[rhs.0 as usize])
-                    && let InstOp::ConstI64(k) = func.insts[def_iid.0 as usize].op
-                {
-                    match cmp_op {
-                        CmpOp::LtI64 => i8::try_from(k)
-                            .ok()
-                            .map(|im| (Opcode::JmpUnlessLtI64Imm, reg(*lhs), im as u8)),
-                        CmpOp::LeI64 => k
-                            .checked_add(1)
-                            .and_then(|k1| i8::try_from(k1).ok())
-                            .map(|im| (Opcode::JmpUnlessLtI64Imm, reg(*lhs), im as u8)),
-                        CmpOp::Eq => i8::try_from(k)
-                            .ok()
-                            .map(|im| (Opcode::JmpUnlessEqImm, reg(*lhs), im as u8)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                if let Some((op, a, imm)) = imm_branch {
-                    let pc = ctx.abc(op, a, imm, 0);
-                    patches.push(PatchKind::JmpUnlessImm {
-                        pc,
-                        op,
-                        a,
-                        imm,
-                        target: *else_bb,
-                    });
-                } else {
-                    let Some(FusedBranch {
-                        unless: op,
-                        ..
-                    }) = fused_branch(*cmp_op)
-                    else {
-                        return Err(format!("non-fusible BranchCmp op: {cmp_op:?}"));
-                    };
-                    ctx.abc(op, reg(*lhs), reg(*rhs), 0);
-                    let aux_pc = ctx.emit(Instruction::ad_signed(Opcode::Nop, 0, 0));
-                    if has_else_moves {
-                        else_trampoline_patch = Some(aux_pc);
-                    } else {
-                        patches.push(PatchKind::JmpUnlessAux {
-                            aux_pc,
-                            target: *else_bb,
-                        });
-                    }
-                }
-
-                emit_block_arg_moves(
-                    ctx,
-                    &func.blocks[then_bb.0 as usize].params,
-                    then_args,
-                    &reg,
-                    &mut max_stack,
-                );
-                if has_else_moves || next_bb != Some(*then_bb) {
-                    let jpc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
-                    patches.push(PatchKind::JmpE {
-                        pc: jpc,
-                        target: *then_bb,
-                    });
-                }
-
-                if let Some(patch_pc) = else_trampoline_patch {
-                    let tramp_pc = ctx.code.len();
-                    let off = i16::try_from(tramp_pc as isize - patch_pc as isize)
-                        .map_err(|_| "branch exceeds i16 range".to_string())?;
-                    ctx.code[patch_pc] = Instruction::ad_signed(Opcode::Nop, 0, off);
-                    emit_block_arg_moves(
-                        ctx,
-                        &func.blocks[else_bb.0 as usize].params,
-                        else_args,
-                        &reg,
-                        &mut max_stack,
-                    );
-                    if next_bb != Some(*else_bb) {
-                        let jpc = ctx.emit(Instruction::e(Opcode::Jmp, 0));
-                        patches.push(PatchKind::JmpE {
-                            pc: jpc,
-                            target: *else_bb,
-                        });
-                    }
-                }
-            }
             Terminator::Return {
                 vals,
             } => {
@@ -1020,27 +709,6 @@ pub fn emit_function(
                     .map_err(|_| "branch exceeds i16 range".to_string())?;
                 ctx.code[pc] = Instruction::ad_signed(Opcode::JmpIfNot, cond, off);
             }
-            PatchKind::JmpUnlessAux {
-                aux_pc,
-                target,
-            } => {
-                let target_pc = block_pcs[target.0 as usize];
-                let off = i16::try_from(target_pc as isize - aux_pc as isize)
-                    .map_err(|_| "branch exceeds i16 range".to_string())?;
-                ctx.code[aux_pc] = Instruction::ad_signed(Opcode::Nop, 0, off);
-            }
-            PatchKind::JmpUnlessImm {
-                pc,
-                op,
-                a,
-                imm,
-                target,
-            } => {
-                let target_pc = block_pcs[target.0 as usize];
-                let off = u8::try_from(target_pc.saturating_sub(pc))
-                    .map_err(|_| "short imm branch exceeds u8 range".to_string())?;
-                ctx.code[pc] = Instruction::abc(op, a, imm, off);
-            }
         }
     }
 
@@ -1077,44 +745,6 @@ fn emit_block_arg_moves(
             pending[0] = (d, scratch);
         }
     }
-}
-
-/// Fused compare-and-branch encodings. One table serves both
-/// `Terminator::BranchCmp` (`unless`) and the instruction-free loop-header form
-/// (`loop_if`), so the two emission paths cannot disagree on a comparison.
-struct FusedBranch {
-    unless: Opcode,
-    loop_if: Option<Opcode>,
-}
-
-fn fused_branch(op: CmpOp) -> Option<FusedBranch> {
-    Some(match op {
-        CmpOp::Eq => FusedBranch {
-            unless: Opcode::JmpUnlessEq,
-            loop_if: None,
-        },
-        CmpOp::Ne => FusedBranch {
-            unless: Opcode::JmpUnlessNe,
-            loop_if: None,
-        },
-        CmpOp::LtI64 => FusedBranch {
-            unless: Opcode::JmpUnlessLtI64,
-            loop_if: Some(Opcode::LoopIfLtI64),
-        },
-        CmpOp::LeI64 => FusedBranch {
-            unless: Opcode::JmpUnlessLeI64,
-            loop_if: Some(Opcode::LoopIfLeI64),
-        },
-        CmpOp::GtI64 => FusedBranch {
-            unless: Opcode::JmpUnlessGtI64,
-            loop_if: Some(Opcode::LoopIfGtI64),
-        },
-        CmpOp::GeI64 => FusedBranch {
-            unless: Opcode::JmpUnlessGeI64,
-            loop_if: None,
-        },
-        _ => return None,
-    })
 }
 
 fn emit_cmp(ctx: &mut EmitContext<'_>, dst: u8, op: CmpOp, lhs: u8, rhs: u8, max_stack: &mut u8) {

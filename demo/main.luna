@@ -16,10 +16,10 @@ end
 fn check(name: str, md: str, expected: str) -> i64
     let actual = md_to_html(md)
     if actual == expected then
-        io.println(f"[PASS] {name}")
+        io.println("[PASS] " + name)
         return 0
     else
-        io.println(f"[FAIL] {name}")
+        io.println("[FAIL] " + name)
         io.println("  expected: " + expected)
         io.println("  actual:   " + actual)
         return 1
@@ -88,7 +88,7 @@ pub fn main() -> i64
     if fails == 0 then
         io.println("ALL COMMONMARK TESTS PASSED")
     else
-        io.println(f"TOTAL FAILURES: {fails}")
+        io.println("TOTAL FAILURES")
     end
     return fails
 end

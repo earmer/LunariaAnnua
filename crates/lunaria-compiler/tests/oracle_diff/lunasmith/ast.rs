@@ -90,7 +90,6 @@ pub(super) enum GenExpr {
     Struct(GenType, Vec<(&'static str, Self)>),
     Array(Vec<Self>),
     Map(Vec<(Self, Self)>),
-    Format(Box<Self>),
 }
 
 impl GenExpr {
@@ -148,7 +147,6 @@ impl fmt::Display for GenExpr {
                 separated(f, entries, |f, (key, value)| write!(f, "{key} = {value}"))?;
                 f.write_str("}")
             }
-            Self::Format(value) => write!(f, "f\"{{{value}}}\""),
         }
     }
 }

@@ -15,22 +15,17 @@ fn assert_three_way(src: &str) {
         DiffOutcome::OracleCompileError(msg) => {
             panic!("oracle rejected valid source: {msg}\n{src}")
         }
-        DiffOutcome::VmCompileError {
-            optimize,
-            error,
-        } => {
-            panic!("compilation failed (optimize={optimize}): {error}\n{src}")
+        DiffOutcome::VmCompileError(error) => {
+            panic!("compilation failed: {error}\n{src}")
         }
         DiffOutcome::ArcLeak {
-            optimize,
             live_count,
-        } => panic!("ARC leak detected (optimize={optimize}, live={live_count}):\n{src}"),
+        } => panic!("ARC leak detected (live={live_count}):\n{src}"),
         DiffOutcome::Mismatch {
             oracle,
-            no_opt,
-            opt,
+            vm,
             detail,
-        } => panic!("{detail}\n  oracle={oracle:?}\n  no_opt={no_opt:?}\n  opt={opt:?}\n{src}"),
+        } => panic!("{detail}\n  oracle={oracle:?}\n  vm={vm:?}\n{src}"),
     }
 }
 
@@ -133,18 +128,11 @@ fn opt_equiv_short_circuit_nil_ref_field_access() {
 ref struct Node
     x: i64
 end
-@arena
-struct ArenaNode
-    x: i64
-end
 pub fn main() -> i64
     var r: Node = nil
-    var a: ArenaNode = nil
     var score: i64 = 0
     if r != nil and r.x == 1 then score += 100 end
     if r == nil or r.x == 1 then score += 10 end
-    if a != nil and a.x == 1 then score += 100 end
-    if a == nil or a.x == 1 then score += 1 end
     return score
 end
 "#,
@@ -448,46 +436,12 @@ fn strings_slice_traps() {
     );
 }
 
-#[test]
-fn fstring_formatting_specs() {
-    assert_three_way(
-        r#"
-pub fn main() -> i64
-    var score: i64 = 0
-    let n: i64 = 255
-    let neg: i64 = -42
-    let neg1: i64 = -1
-    let pi: f64 = 3.14159
-    let negf: f64 = -3.5
-    let z = 0.0
-    let nz = -0.0
-    let nan = z / z
-    let inf = 1.0 / z
-    let ninf = -1.0 / z
-    let s = "hi"
-    let b = true
-
-    if f"{{ {n} }}" == "{ 255 }" then score += 1 end
-    if f"{n:x}|{n:X}|{n:#x}|{n:#X}" == "ff|FF|0xff|0XFF" then score += 2 end
-    if f"{5:b}|{5:#b}|{9:o}|{9:#o}" == "101|0b101|11|0o11" then score += 4 end
-    if f"{neg1:x}" == "ffffffffffffffff" then score += 8 end
-    if f"{pi:.2}|{negf:08.2}|{nz:.2}" == "3.14|-0003.50|-0.00" then score += 16 end
-    if f"{neg:05}|{n:#06x}|{neg:>5}|{neg:<5}|{neg:^5}" == "-0042|0x00ff|  -42|-42  | -42 " then score += 32 end
-    if f"{s:*>5}|{s:_<5}|{s:.^5}|{b:>6}" == "***hi|hi___|..hi.|  true" then score += 64 end
-    if f"{nan}|{inf}|{ninf}|{42:é>5}|{1:0>5}" == "NaN|inf|-inf|   42|00001" then score += 128 end
-    if f"{inf:06}|{nan:05}" == "000inf|00NaN" and f"{7:300}".len == 255 then score += 256 end
-    return score
-end
-"#,
-    );
-}
-
 // =========================================================================
-// 5. Value vs Reference semantics, Arena, Slices, Optionals, Defaults
+// 5. Value vs Reference semantics, Slices, Optionals, Defaults
 // =========================================================================
 
 #[test]
-fn mem_value_vs_ref_and_arena_alloc() {
+fn mem_value_vs_ref() {
     assert_three_way(
         r#"
 struct ValPt
@@ -504,11 +458,6 @@ struct Bag
     inn: Inner
 end
 ref struct RefPt
-    x: i64
-    y: i64
-end
-@arena
-struct ArenaPt
     x: i64
     y: i64
 end
@@ -539,13 +488,6 @@ pub fn main() -> i64
     r2.x = 50
     let r3 = r1.bump(7)
     if r1.x == 57 and r2.x == 57 and r3 == 57 then score += 2 end
-
-    let a1 = ArenaPt{ x = 7, y = 8 }
-    let a2 = arena_alloc(a1)
-    a2.x = 77
-    if a1.x == 7 and a2.x == 77 then score += 4 end
-    a1.y = 88
-    if a2.y == 8 then score += 8 end
 
     var b1 = Bag{ n = 1, arr = [10], inn = Inner{ x = 2, y = 3 } }
     var b2 = b1
@@ -756,8 +698,12 @@ struct S
     a: i64
 end
 fn make_s(tag: i64) -> S
+    var s = "dyn_heap_string_3_12345678901234567890"
+    if tag == 2 then
+        s = "dyn_heap_string_2_12345678901234567890"
+    end
     return S{
-        label = f"dyn_heap_string_{tag}_12345678901234567890",
+        label = s,
         items = [tag, tag + 1],
         a = tag * 10 + 7,
     }
@@ -767,7 +713,7 @@ pub fn main() -> i64
 
     var ms: [str]S = {}
     ms["k"] = S{
-        label = f"map_str_{1}_12345678901234567890",
+        label = "map_str_" + "1_12345678901234567890",
         items = [10, 20],
         a = 42,
     }
@@ -778,7 +724,7 @@ pub fn main() -> i64
 
     var mi: [i64]S = {}
     mi[5] = S{
-        label = f"int_map_{5}_12345678901234567890",
+        label = "int_map_" + "5_12345678901234567890",
         items = [30],
         a = 99,
     }
@@ -1149,21 +1095,21 @@ pub fn main() -> i64
     let r = RefS{
         x = 5,
         arr = [10, 20],
-        pts = [ValS{ label = f"elem_{0}_12345678901234567890", x = 1, y = 2 }],
+        pts = [ValS{ label = "elem_" + "0_12345678901234567890", x = 1, y = 2 }],
     }
     r.arr[step(log, 1, 1)] += step(log, 2, 3)
     r.pts[step(log, 3, 0)].x = step(log, 4, 41)
     r.pts[0].y += 5
 
     var mi: [i64]ValS = {
-        7 = ValS{ label = f"int_{7}_12345678901234567890", x = 10, y = 20 },
+        7 = ValS{ label = "int_" + "7_12345678901234567890", x = 10, y = 20 },
     }
     mi[7].x = 1
     mi[8].x = 2
     mi[8].y += 6
 
     var ms: [str]ValS = {
-        "k" = ValS{ label = f"str_{9}_12345678901234567890", x = 30, y = 40 },
+        "k" = ValS{ label = "str_" + "9_12345678901234567890", x = 30, y = 40 },
     }
     ms["k"].x = 3
     ms["miss"].x = 4

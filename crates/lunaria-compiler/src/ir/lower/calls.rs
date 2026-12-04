@@ -9,7 +9,7 @@ use super::{LoweredVal, Lowerer};
 use crate::checker::FnInfo;
 use crate::ir::ValId;
 use crate::ir::sem::{SemOp, SemType};
-use crate::types::{Type, TypeDefId};
+use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
     fn resolve_ordered_call_args(&self, finfo: &FnInfo, args: AstRange) -> Option<Vec<AstId>> {
@@ -141,12 +141,6 @@ impl<'a> Lowerer<'a> {
             return self.lower_host_call(&finfo, host_name, callee, &ordered_args);
         }
 
-        if self.optimize
-            && let Some(lv) = self.try_inline_leaf_call(&finfo, callee, &ordered_args)?
-        {
-            return Ok(Some(lv));
-        }
-
         let Some(ret_ty) = lower_type(&finfo.ret) else {
             return Ok(None);
         };
@@ -202,18 +196,6 @@ impl<'a> Lowerer<'a> {
             return Ok(Some(Some(LoweredVal::unit())));
         }
 
-        if let AstNode::Ident(sym) = *self.module.arena.get(callee)
-            && self.module.interner.resolve(sym) == "arena_alloc"
-            && let [arg] = self.module.arena.slice(args)
-            && let AstNode::CallArg {
-                value,
-                ..
-            } = *self.module.arena.get(*arg)
-            && let Type::ArenaStruct(id) = self.expr_type(value)
-        {
-            return Ok(Some(self.lower_arena_alloc_call(id, value)?));
-        }
-
         self.try_lower_len_call(callee, args)
     }
 
@@ -243,57 +225,6 @@ impl<'a> Lowerer<'a> {
             Some(v) => LoweredVal::new(v, finfo.ret.clone()),
             None => LoweredVal::unit(),
         }))
-    }
-
-    fn lower_arena_alloc_call(
-        &mut self,
-        id: TypeDefId,
-        value: AstId,
-    ) -> Result<Option<LoweredVal>, String> {
-        if let AstNode::StructLit {
-            fields,
-            ..
-        } = *self.module.arena.get(value)
-        {
-            return self.lower_allocated_struct(id, true, fields);
-        }
-        let Some(src_ptr) = self.lower_scalar(value)? else {
-            return Ok(None);
-        };
-        let Some(s) = self.checked.get_struct(id) else {
-            return Ok(None);
-        };
-        let field_tys: Vec<SemType> =
-            s.fields.iter().map(|f| lower_type(&f.ty).unwrap_or(SemType::I64)).collect();
-        let mut fields = Vec::with_capacity(field_tys.len());
-        for (field_idx, fty) in field_tys.into_iter().enumerate() {
-            let fv = self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(fty),
-                    SemOp::ArenaFieldGet {
-                        ptr: src_ptr,
-                        field_idx,
-                    },
-                )
-                .1
-                .unwrap();
-            fields.push(fv);
-        }
-        let dst_ptr = self
-            .func
-            .push_inst(
-                self.cur_bb,
-                Some(SemType::ArenaStruct(id)),
-                SemOp::ArenaMake {
-                    def: id,
-                    fields,
-                },
-            )
-            .1
-            .unwrap();
-        Ok(Some(LoweredVal::new(dst_ptr, Type::ArenaStruct(id))))
     }
 
     fn try_lower_len_call(

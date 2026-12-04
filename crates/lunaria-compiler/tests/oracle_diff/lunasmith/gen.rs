@@ -222,9 +222,8 @@ impl Generator {
                     self.expr(Bool, next).binary(op, self.expr(Bool, next))
                 }
             },
-            Str => match self.rng.pick(4) {
-                0 => E::Format(std::boxed::Box::new(self.expr(I64, next))),
-                1 if let Some(v) = self.local(|v| v.ty == OptStr) => {
+            Str => match self.rng.pick(3) {
+                0 if let Some(v) = self.local(|v| v.ty == OptStr) => {
                     v.value().binary("??", string("luna"))
                 }
                 _ => self.expr(Str, next).binary("+", self.expr(Str, next)),
@@ -455,8 +454,7 @@ impl Generator {
         body.push(self.bind(ty, true, E::Map(vec![(key.clone(), string(STRINGS[4]))])));
         let map = self.scopes.last().unwrap().last().unwrap().value();
         let index = self.name();
-        let new = string("heap string prefix ")
-            .binary("+", E::Format(std::boxed::Box::new(E::atom(&index))));
+        let new = string("heap string prefix ").binary("+", string("1"));
         body.push(S::For(
             vec![index],
             range(0, false, 3),

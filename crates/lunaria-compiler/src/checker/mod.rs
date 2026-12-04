@@ -264,7 +264,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(super) fn check_type_visibility(&mut self, mod_id: ModuleId, ty: &Type, span: Span) {
         let (target_mod, is_pub, kind, name) = match *ty {
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => {
+            Type::Struct(id) | Type::RefStruct(id) => {
                 if let Some(info) = self.program.get_struct(id) {
                     (id.module, info.is_pub, "struct", info.name.clone())
                 } else {
@@ -300,7 +300,7 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) {
         let id = match *struct_ty {
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => id,
+            Type::Struct(id) | Type::RefStruct(id) => id,
             _ => return,
         };
         if id.module == mod_id {
@@ -317,33 +317,6 @@ impl<'a> TypeChecker<'a> {
                 span,
             );
         }
-    }
-
-    pub(super) fn contains_type(&self, ty: &Type, predicate: fn(&Type) -> bool) -> bool {
-        let mut pending = vec![ty];
-        let mut visited = std::collections::HashSet::new();
-        while let Some(ty) = pending.pop() {
-            if predicate(ty) {
-                return true;
-            }
-            match ty {
-                Type::Struct(id) if visited.insert(*id) => {
-                    if let Some(info) = self.program.get_struct(*id) {
-                        pending.extend(info.fields.iter().map(|field| &field.ty));
-                    }
-                }
-                Type::Optional(inner)
-                | Type::Result(inner)
-                | Type::DynArray(inner)
-                | Type::Slice(inner) => pending.push(inner),
-                Type::Map(key, value) => {
-                    pending.push(key);
-                    pending.push(value);
-                }
-                _ => {}
-            }
-        }
-        false
     }
 
     pub(super) fn mark_current_alloc(&mut self) {
@@ -399,7 +372,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(super) fn lookup_struct_field_type(&self, ty: &Type, field_name: &str) -> Option<Type> {
         let id = match ty {
-            Type::Struct(id) | Type::RefStruct(id) | Type::ArenaStruct(id) => *id,
+            Type::Struct(id) | Type::RefStruct(id) => *id,
             _ => return None,
         };
         let s = self.program.get_struct(id)?;

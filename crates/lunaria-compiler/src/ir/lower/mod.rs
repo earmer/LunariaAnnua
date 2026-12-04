@@ -10,7 +10,6 @@ mod calls;
 mod collections;
 mod expr;
 mod helpers;
-mod inline;
 mod loops;
 mod maps;
 mod stmt;
@@ -76,7 +75,6 @@ pub(super) struct Lowerer<'a> {
     pub(super) env: HashMap<String, LoweredVal>,
     pub(super) terminated: bool,
     pub(super) loops: Vec<LoopInfo>,
-    pub(super) optimize: bool,
 }
 
 /// Lowers `fn_id` to `SemFunc`, or returns `Ok(None)` if it uses a construct
@@ -86,20 +84,6 @@ pub fn lower_function(
     checked: &CheckedProgram,
     fn_id: FnId,
     file_id: Option<u32>,
-) -> Result<Option<SemFunc>, LowerError> {
-    lower_function_with_optimize(graph, checked, fn_id, file_id, true)
-}
-
-/// Lowers `fn_id` with explicit control over AST-level optimizations.
-///
-/// When `optimize == false`, leaf-call inlining is skipped; the resulting IR
-/// still goes through the mandatory semantic ARC/expansion/regalloc/emit pipeline.
-pub fn lower_function_with_optimize(
-    graph: &ModuleGraph,
-    checked: &CheckedProgram,
-    fn_id: FnId,
-    file_id: Option<u32>,
-    optimize: bool,
 ) -> Result<Option<SemFunc>, LowerError> {
     if !checked.structs.is_empty() {
         let structs = build_struct_table(checked);
@@ -165,7 +149,6 @@ pub fn lower_function_with_optimize(
         env,
         terminated: false,
         loops: Vec::new(),
-        optimize,
     };
     lowerer.set_span(f.span);
 

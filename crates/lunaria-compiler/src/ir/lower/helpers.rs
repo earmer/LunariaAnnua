@@ -314,10 +314,10 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Resolves a chain of `FieldAccess` on a `RefStruct` or `ArenaStruct` into
-    /// `(base_obj_ast, field_path, is_arena)` where `field_path[0]` is the field on the
-    /// ref/arena struct and any trailing indices traverse nested value structs.
-    pub(super) fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, Vec<usize>, bool)> {
+    /// Resolves a chain of `FieldAccess` on a `RefStruct` into
+    /// `(base_obj_ast, field_path)` where `field_path[0]` is the field on the
+    /// ref struct and any trailing indices traverse nested value structs.
+    pub(super) fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
             field,
@@ -328,12 +328,12 @@ impl<'a> Lowerer<'a> {
         let fname = self.module.interner.resolve(field);
         let obj_ty = self.expr_type(object);
         let (_, idx) = self.field_index(&obj_ty, fname)?;
-        if matches!(obj_ty, Type::RefStruct(_) | Type::ArenaStruct(_)) {
-            return Some((object, vec![idx], matches!(obj_ty, Type::ArenaStruct(_))));
+        if matches!(obj_ty, Type::RefStruct(_)) {
+            return Some((object, vec![idx]));
         }
-        if let Some((base, mut path, is_arena)) = self.resolve_mem_field(object) {
+        if let Some((base, mut path)) = self.resolve_mem_field(object) {
             path.push(idx);
-            return Some((base, path, is_arena));
+            return Some((base, path));
         }
         None
     }

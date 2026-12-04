@@ -191,9 +191,9 @@ impl<'a> TypeChecker<'a> {
                 let _ = self.check_expr(expr, None);
             }
             AstNode::Break {
-                value: Some(v),
+                value: Some(_),
             } => {
-                let _ = self.check_expr(v, None);
+                self.err(mod_id, "E3900", "unsupported syntax: `break` with value", span);
             }
             AstNode::Break {
                 value: None,
@@ -264,7 +264,7 @@ impl<'a> TypeChecker<'a> {
                 object,
                 ..
             } => match self.program.expr_type(mod_id, object) {
-                Some(Type::RefStruct(_) | Type::ArenaStruct(_) | Type::Unknown) | None => true,
+                Some(Type::RefStruct(_) | Type::Unknown) | None => true,
                 Some(Type::Struct(_)) => self.is_assignable_target(object),
                 _ => false,
             },
