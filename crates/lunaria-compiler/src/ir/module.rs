@@ -148,7 +148,7 @@ pub fn generate_module_spanned_with_options(
     }
 
     // Compile each function body through the unified SSA IR pipeline.
-    let structs = lower::build_struct_table(checked);
+    let structs = lower::build_struct_table(checked)?;
     for i in 0..checked.functions.len() {
         let fn_id = FnId(i);
         let finfo = &checked.functions[i];

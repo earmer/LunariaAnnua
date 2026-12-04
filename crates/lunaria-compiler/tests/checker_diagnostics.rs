@@ -218,3 +218,37 @@ fn temporary_value_struct_field_assignment_rejected() {
         "E3005",
     );
 }
+
+#[test]
+fn phase3_immutability_type_checks_and_sandbox_host_rejected() {
+    assert_compile_err_code(
+        "let_reassign_rejected",
+        "pub fn main() -> i64\n    let x = 1\n    x = 2\n    return x\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "param_reassign_rejected",
+        "fn f(x: i64) -> i64\n    x = 2\n    return x\nend\npub fn main() -> i64\n    return f(1)\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "for_binding_reassign_rejected",
+        "pub fn main() -> i64\n    for i in 0..3 do\n        i = 9\n    end\n    return 0\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "str_plus_assign_rejected",
+        "pub fn main() -> i64\n    var s = \"a\"\n    s += \"b\"\n    return s.len\nend\n",
+        "E3013",
+    );
+    assert_compile_err_code(
+        "wrong_arg_type_rejected",
+        "fn add1(x: i64) -> i64\n    return x + 1\nend\npub fn main() -> i64\n    return add1(\"bad\")\nend\n",
+        "E3002",
+    );
+    assert_compile_err_code(
+        "sandbox_calling_host_rejected",
+        "@host\nfn host_ping() -> i64\n    return 0\nend\n@sandbox\npub fn main() -> i64\n    return host_ping()\nend\n",
+        "E3203",
+    );
+}

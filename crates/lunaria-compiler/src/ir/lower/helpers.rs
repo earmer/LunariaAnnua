@@ -1,15 +1,14 @@
 //! Acyclic IR emission primitives, field resolution, casts, and AST inspection helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, line_col_from_offset};
 
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::checker::{CheckedProgram, FnId};
+use crate::checker::{FieldTarget, IdentTarget, LocalId};
 use crate::ir::sem::{SemFunc, SemOp, SemType};
 use crate::ir::{CmpOp, DEF_PARAM, ValId};
-use crate::resolver::ModuleGraph;
 use crate::types::Type;
 
 pub(super) fn bind_param(func: &mut SemFunc, ty: &Type) -> Option<LoweredVal> {
@@ -20,32 +19,6 @@ pub(super) fn bind_param(func: &mut SemFunc, ty: &Type) -> Option<LoweredVal> {
     let v = func.new_val(sem_ty.clone(), DEF_PARAM);
     func.params.push((v, sem_ty, false));
     Some(LoweredVal::new(v, ty.clone()))
-}
-
-pub(super) fn host_import_name(
-    graph: &ModuleGraph,
-    checked: &CheckedProgram,
-    fid: FnId,
-) -> Option<String> {
-    let f = &checked.functions[fid.0];
-    let m = graph.get(f.module);
-    if f.caps.iter().any(|c| {
-        matches!(c, lunaria_syntax::CapabilityKind::Custom(sym) if m.interner.resolve(*sym) == "host")
-    }) {
-        return Some(f.name.clone());
-    }
-    if m.is_builtin
-        && matches!(
-            (m.name.as_str(), f.name.as_str()),
-            (
-                "std.math",
-                "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "pow" | "min" | "max",
-            ) | ("std.fs", "read_text" | "write_text" | "exists")
-        )
-    {
-        return Some(format!("{}.{}", m.name, f.name));
-    }
-    None
 }
 
 pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
@@ -129,13 +102,16 @@ pub(super) fn to_cmp_op(
     }
 }
 
-pub(super) fn collect_env_vars(env: &HashMap<String, LoweredVal>, vars: &[String]) -> Vec<ValId> {
+pub(super) fn collect_env_vars(
+    env: &BTreeMap<LocalId, LoweredVal>,
+    vars: &[LocalId],
+) -> Vec<ValId> {
     vars.iter().filter_map(|k| env[k].val).collect()
 }
 
 impl<'a> Lowerer<'a> {
     pub(super) fn expr_type(&self, id: AstId) -> Type {
-        self.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::I64)
+        self.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::Unknown)
     }
 
     pub(super) fn set_span(&mut self, span: Span) {
@@ -249,11 +225,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Collects names of outer variables assigned inside `ast_id`.
+    /// Collects `LocalId`s of outer variables assigned inside `ast_id`.
     ///
     /// Walks the shared AST child structure and stops at scope boundaries (closures and
     /// nested declarations): assignments there are not loop-carried in this frame.
-    pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut HashSet<String>) {
+    pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut BTreeSet<LocalId>) {
         let arena = &self.module.arena;
         match *arena.get(ast_id) {
             AstNode::Closure {
@@ -269,8 +245,27 @@ impl<'a> Lowerer<'a> {
                 target,
                 ..
             } => {
-                if let Some(sym) = arena.root_ident(target) {
-                    out.insert(self.module.interner.resolve(sym).to_string());
+                let mut cur = target;
+                loop {
+                    match *arena.get(cur) {
+                        AstNode::Ident(_) => {
+                            if let Some(IdentTarget::Local(lid)) =
+                                self.checked.ident_resolutions.get(&(self.mod_id, cur))
+                            {
+                                out.insert(*lid);
+                            }
+                            break;
+                        }
+                        AstNode::FieldAccess {
+                            object,
+                            ..
+                        }
+                        | AstNode::Index {
+                            object,
+                            ..
+                        } => cur = object,
+                        _ => break,
+                    }
                 }
             }
             _ => {}
@@ -280,28 +275,38 @@ impl<'a> Lowerer<'a> {
             .for_each_child(arena, &mut |child| self.collect_assigned_vars(child, out));
     }
 
-    /// Resolves a chain of `FieldAccess` on a local value struct into `(root_var_name, field_path)`.
+    /// Resolves a chain of `FieldAccess` on a local value struct into `(root_local_id, field_path)`.
     pub(super) fn resolve_local_struct_field(
         &self,
         expr_id: AstId,
-    ) -> Option<(String, Vec<usize>)> {
+    ) -> Option<(LocalId, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
-            field,
+            ..
         } = *self.module.arena.get(expr_id)
         else {
             return None;
         };
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        if !matches!(obj_ty, Type::Struct(_)) {
+        let Some(FieldTarget::StructField {
+            struct_ty,
+            field_idx,
+        }) = self.checked.field_targets.get(&(self.mod_id, expr_id))
+        else {
+            return None;
+        };
+        if !matches!(struct_ty, Type::Struct(_)) {
             return None;
         }
-        let (_, idx) = self.field_index(&obj_ty, fname)?;
+        let idx = *field_idx as usize;
         match *self.module.arena.get(object) {
-            AstNode::Ident(sym) => {
-                let name = self.module.interner.resolve(sym).to_string();
-                self.env.contains_key(&name).then_some((name, vec![idx]))
+            AstNode::Ident(_) => {
+                if let Some(IdentTarget::Local(lid)) =
+                    self.checked.ident_resolutions.get(&(self.mod_id, object))
+                {
+                    self.env.contains_key(lid).then_some((*lid, vec![idx]))
+                } else {
+                    None
+                }
             }
             AstNode::FieldAccess {
                 ..
@@ -320,15 +325,20 @@ impl<'a> Lowerer<'a> {
     pub(super) fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
-            field,
+            ..
         } = *self.module.arena.get(expr_id)
         else {
             return None;
         };
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        let (_, idx) = self.field_index(&obj_ty, fname)?;
-        if matches!(obj_ty, Type::RefStruct(_)) {
+        let Some(FieldTarget::StructField {
+            struct_ty,
+            field_idx,
+        }) = self.checked.field_targets.get(&(self.mod_id, expr_id))
+        else {
+            return None;
+        };
+        let idx = *field_idx as usize;
+        if matches!(struct_ty, Type::RefStruct(_)) {
             return Some((object, vec![idx]));
         }
         if let Some((base, mut path)) = self.resolve_mem_field(object) {

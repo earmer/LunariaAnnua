@@ -3,37 +3,29 @@
 
 use lunaria_syntax::{AstId, AstNode, AstRange};
 
-use super::helpers::host_import_name;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::checker::FnInfo;
+use crate::checker::{BuiltinCall, FnInfo, ResolvedCall};
 use crate::ir::ValId;
 use crate::ir::sem::{SemOp, SemType};
 use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
-    fn resolve_ordered_call_args(&self, finfo: &FnInfo, args: AstRange) -> Option<Vec<AstId>> {
-        let mut ordered = vec![None; finfo.params.len()];
-        for (i, &aid) in self.module.arena.slice(args).iter().enumerate() {
+    fn reorder_call_args(&self, arg_order: &[usize], args: AstRange) -> Option<Vec<AstId>> {
+        let slice = self.module.arena.slice(args);
+        let mut ordered = Vec::with_capacity(arg_order.len());
+        for &idx in arg_order {
+            let &aid = slice.get(idx)?;
             let AstNode::CallArg {
-                name,
                 value,
+                ..
             } = *self.module.arena.get(aid)
             else {
                 return None;
             };
-            let pos = if let Some(nsym) = name {
-                let nstr = self.module.interner.resolve(nsym);
-                finfo.params.iter().position(|p| p.name == nstr)?
-            } else {
-                i
-            };
-            if pos >= ordered.len() || ordered[pos].is_some() {
-                return None;
-            }
-            ordered[pos] = Some(value);
+            ordered.push(value);
         }
-        ordered.into_iter().collect()
+        Some(ordered)
     }
 
     pub(super) fn lower_call_args(
@@ -76,38 +68,8 @@ impl<'a> Lowerer<'a> {
         callee: AstId,
         args: AstRange,
     ) -> Result<Option<LoweredVal>, String> {
-        // `s.slice(start, end)` -> str
-        if let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(callee)
-            && self.module.interner.resolve(field) == "slice"
-            && self.expr_type(object) == Type::Str
-        {
-            return self.lower_str_slice_call(object, args);
-        }
-
-        // `m.get(k)` -> Optional<V>
-        if let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(callee)
-            && self.module.interner.resolve(field) == "get"
-            && let Type::Map(key_ty, val_ty) = self.expr_type(object)
-            && let [arg] = self.module.arena.slice(args)
-            && let AstNode::CallArg {
-                value: key_ast,
-                ..
-            } = *self.module.arena.get(*arg)
-        {
-            return self.lower_map_get_call(object, key_ast, &key_ty, &val_ty);
-        }
-
-        if let Some(res) = self.try_lower_builtin_method_call(callee, args)? {
-            return Ok(res);
-        }
-
-        let Some(&target_fn) = self.checked.call_targets.get(&(self.mod_id, expr_id)) else {
+        let Some(resolved) = self.checked.resolved_calls.get(&(self.mod_id, expr_id)).cloned()
+        else {
             let target = match self.module.arena.get(callee) {
                 AstNode::Ident(name)
                 | AstNode::FieldAccess {
@@ -118,85 +80,137 @@ impl<'a> Lowerer<'a> {
             };
             return Err(format!("unsupported call to `{target}`"));
         };
-        let finfo = self.checked.functions[target_fn.0].clone();
-        let target_mod = self.graph.get(finfo.module);
-        if target_mod.is_builtin
-            && target_mod.name == "std.io"
-            && matches!(finfo.name.as_str(), "print" | "println")
-        {
-            return self.lower_builtin_io_call(&finfo.name, args);
+
+        match resolved {
+            ResolvedCall::Builtin(BuiltinCall::StrSlice) => {
+                let AstNode::FieldAccess {
+                    object,
+                    ..
+                } = *self.module.arena.get(callee)
+                else {
+                    return Ok(None);
+                };
+                self.lower_str_slice_call(object, args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::MapGet) => {
+                let AstNode::FieldAccess {
+                    object,
+                    ..
+                } = *self.module.arena.get(callee)
+                else {
+                    return Ok(None);
+                };
+                let Type::Map(key_ty, val_ty) = self.expr_type(object) else {
+                    return Ok(None);
+                };
+                let [arg] = self.module.arena.slice(args) else {
+                    return Ok(None);
+                };
+                let AstNode::CallArg {
+                    value: key_ast,
+                    ..
+                } = *self.module.arena.get(*arg)
+                else {
+                    return Ok(None);
+                };
+                self.lower_map_get_call(object, key_ast, &key_ty, &val_ty)
+            }
+            ResolvedCall::Builtin(BuiltinCall::ArrayPush) => {
+                let AstNode::FieldAccess {
+                    object,
+                    ..
+                } = *self.module.arena.get(callee)
+                else {
+                    return Ok(None);
+                };
+                let Type::DynArray(elem) = self.expr_type(object) else {
+                    return Ok(None);
+                };
+                let [arg] = self.module.arena.slice(args) else {
+                    return Ok(None);
+                };
+                let AstNode::CallArg {
+                    value,
+                    ..
+                } = *self.module.arena.get(*arg)
+                else {
+                    return Ok(None);
+                };
+                let Some(arr) = self.lower_scalar(object)? else {
+                    return Ok(None);
+                };
+                let Some(val) = self.lower_expr_as(value, &elem)?.and_then(|v| v.val) else {
+                    return Ok(None);
+                };
+                self.func.push_inst(
+                    self.cur_bb,
+                    None,
+                    SemOp::ArrPush {
+                        arr,
+                        val,
+                    },
+                );
+                Ok(Some(LoweredVal::unit()))
+            }
+            ResolvedCall::Builtin(BuiltinCall::Len) => self.lower_len_call(callee, args),
+            ResolvedCall::Builtin(BuiltinCall::IoPrint) => {
+                self.lower_builtin_io_call("print", args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::IoPrintln) => {
+                self.lower_builtin_io_call("println", args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::MathAbs) => {
+                self.lower_builtin_math_call(expr_id, "abs", args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::MathMin) => {
+                self.lower_builtin_math_call(expr_id, "min", args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::MathMax) => {
+                self.lower_builtin_math_call(expr_id, "max", args)
+            }
+            ResolvedCall::Builtin(BuiltinCall::MathClamp) => {
+                self.lower_builtin_math_call(expr_id, "clamp", args)
+            }
+            ResolvedCall::HostFn {
+                fn_id,
+                host_name,
+                arg_order,
+            } => {
+                let finfo = self.checked.functions[fn_id.0].clone();
+                let Some(ordered_args) = self.reorder_call_args(&arg_order, args) else {
+                    return Ok(None);
+                };
+                self.lower_host_call(&finfo, host_name, callee, &ordered_args)
+            }
+            ResolvedCall::UserFn {
+                fn_id,
+                arg_order,
+            } => {
+                let finfo = self.checked.functions[fn_id.0].clone();
+                let Some(ordered_args) = self.reorder_call_args(&arg_order, args) else {
+                    return Ok(None);
+                };
+                let Some(ret_ty) = lower_type(&finfo.ret) else {
+                    return Ok(None);
+                };
+                let Some(arg_vals) = self.lower_call_args(&finfo, callee, &ordered_args)? else {
+                    return Ok(None);
+                };
+                let res_ty = (ret_ty != SemType::Unit).then_some(ret_ty);
+                let (_, val) = self.func.push_inst(
+                    self.cur_bb,
+                    res_ty,
+                    SemOp::Call {
+                        callee: finfo.id,
+                        args: arg_vals,
+                    },
+                );
+                Ok(Some(match val {
+                    Some(v) => LoweredVal::new(v, finfo.ret),
+                    None => LoweredVal::unit(),
+                }))
+            }
         }
-        if target_mod.is_builtin
-            && target_mod.name == "std.math"
-            && matches!(finfo.name.as_str(), "abs" | "min" | "max" | "clamp")
-        {
-            return self.lower_builtin_math_call(expr_id, &finfo.name, args);
-        }
-
-        let Some(ordered_args) = self.resolve_ordered_call_args(&finfo, args) else {
-            return Ok(None);
-        };
-
-        if let Some(host_name) = host_import_name(self.graph, self.checked, target_fn) {
-            return self.lower_host_call(&finfo, host_name, callee, &ordered_args);
-        }
-
-        let Some(ret_ty) = lower_type(&finfo.ret) else {
-            return Ok(None);
-        };
-        let Some(arg_vals) = self.lower_call_args(&finfo, callee, &ordered_args)? else {
-            return Ok(None);
-        };
-        let res_ty = (ret_ty != SemType::Unit).then_some(ret_ty);
-        let (_, val) = self.func.push_inst(
-            self.cur_bb,
-            res_ty,
-            SemOp::Call {
-                callee: finfo.id,
-                args: arg_vals,
-            },
-        );
-        Ok(Some(match val {
-            Some(v) => LoweredVal::new(v, finfo.ret),
-            None => LoweredVal::unit(),
-        }))
-    }
-
-    fn try_lower_builtin_method_call(
-        &mut self,
-        callee: AstId,
-        args: AstRange,
-    ) -> Result<Option<Option<LoweredVal>>, String> {
-        if let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(callee)
-            && self.module.interner.resolve(field) == "push"
-            && let Type::DynArray(elem) = self.expr_type(object)
-            && let [arg] = self.module.arena.slice(args)
-            && let AstNode::CallArg {
-                value,
-                ..
-            } = *self.module.arena.get(*arg)
-        {
-            let Some(arr) = self.lower_scalar(object)? else {
-                return Ok(Some(None));
-            };
-            let Some(val) = self.lower_expr_as(value, &elem)?.and_then(|v| v.val) else {
-                return Ok(Some(None));
-            };
-            self.func.push_inst(
-                self.cur_bb,
-                None,
-                SemOp::ArrPush {
-                    arr,
-                    val,
-                },
-            );
-            return Ok(Some(Some(LoweredVal::unit())));
-        }
-
-        self.try_lower_len_call(callee, args)
     }
 
     fn lower_host_call(
@@ -227,84 +241,46 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
-    fn try_lower_len_call(
+    fn lower_len_call(
         &mut self,
         callee: AstId,
         args: AstRange,
-    ) -> Result<Option<Option<LoweredVal>>, String> {
-        // `len(a)`
-        if let AstNode::Ident(sym) = *self.module.arena.get(callee)
-            && self.module.interner.resolve(sym) == "len"
-            && let [arg] = self.module.arena.slice(args)
+    ) -> Result<Option<LoweredVal>, String> {
+        let target_ast = if let AstNode::FieldAccess {
+            object,
+            ..
+        } = *self.module.arena.get(callee)
+        {
+            object
+        } else if let [arg] = self.module.arena.slice(args)
             && let AstNode::CallArg {
                 value,
                 ..
             } = *self.module.arena.get(*arg)
         {
-            let vty = self.expr_type(value);
-            if matches!(vty, Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)) {
-                let Some(container) = self.lower_scalar(value)? else {
-                    return Ok(Some(None));
-                };
-                let op = if matches!(vty, Type::Map(_, _)) {
-                    SemOp::MapLen {
-                        map: container,
-                    }
-                } else {
-                    SemOp::ArrLen {
-                        arr: container,
-                    }
-                };
-                return Ok(Some(
-                    self.func
-                        .push_inst(self.cur_bb, Some(SemType::I64), op)
-                        .1
-                        .map(|v| LoweredVal::new(v, Type::I64)),
-                ));
-            }
-        }
-        // `s.len()` or `a.len()` or `m.len()`
-        if let AstNode::FieldAccess {
-            object,
-            field,
-        } = *self.module.arena.get(callee)
-            && self.module.interner.resolve(field) == "len"
-            && args.is_empty()
-        {
-            let obj_ty = self.expr_type(object);
-            if obj_ty == Type::Str {
-                let Some(s) = self.lower_scalar(object)? else {
-                    return Ok(Some(None));
-                };
-                return Ok(Some(
-                    self.func
-                        .push_inst(self.cur_bb, Some(SemType::I64), SemOp::StrLen(s))
-                        .1
-                        .map(|v| LoweredVal::new(v, Type::I64)),
-                ));
-            }
-            if matches!(obj_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _)) {
-                let Some(container) = self.lower_scalar(object)? else {
-                    return Ok(Some(None));
-                };
-                let op = if matches!(obj_ty, Type::Map(_, _)) {
-                    SemOp::MapLen {
-                        map: container,
-                    }
-                } else {
-                    SemOp::ArrLen {
-                        arr: container,
-                    }
-                };
-                return Ok(Some(
-                    self.func
-                        .push_inst(self.cur_bb, Some(SemType::I64), op)
-                        .1
-                        .map(|v| LoweredVal::new(v, Type::I64)),
-                ));
-            }
-        }
-        Ok(None)
+            value
+        } else {
+            return Ok(None);
+        };
+        let target_ty = self.expr_type(target_ast);
+        let Some(target_val) = self.lower_scalar(target_ast)? else {
+            return Ok(None);
+        };
+        let op = match target_ty {
+            Type::Str => SemOp::StrLen(target_val),
+            Type::Map(_, _) => SemOp::MapLen {
+                map: target_val,
+            },
+            Type::DynArray(_) | Type::Slice(_) => SemOp::ArrLen {
+                arr: target_val,
+            },
+            _ => return Ok(None),
+        };
+        Ok(self
+            .func
+            .push_inst(self.cur_bb, Some(SemType::I64), op)
+            .1
+            .map(|v| LoweredVal::new(v, Type::I64)))
     }
 
     fn lower_builtin_io_call(

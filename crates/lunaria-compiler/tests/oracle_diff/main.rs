@@ -462,8 +462,9 @@ ref struct RefPt
     y: i64
 end
 fn (self: ValPt) mutate_copy() -> i64
-    self.x += 50
-    return self.x
+    var q = self
+    q.x += 50
+    return q.x
 end
 fn (self: RefPt) bump(delta: i64) -> i64
     self.x += delta

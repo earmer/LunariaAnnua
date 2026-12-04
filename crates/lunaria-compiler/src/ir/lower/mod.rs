@@ -15,7 +15,7 @@ mod maps;
 mod stmt;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use lunaria_syntax::{AstNode, Span};
 
@@ -25,7 +25,7 @@ use self::types::lower_type;
 use super::expand::slot_ir_types;
 use super::sem::{SemFunc, SemTerminator, SemType};
 use super::{BlockId, LowerError, ValId};
-use crate::checker::{CheckedProgram, FnId};
+use crate::checker::{CheckedProgram, FnId, LocalId};
 use crate::resolver::{LoadedModule, ModuleGraph};
 use crate::types::{ModuleId, Type};
 
@@ -59,7 +59,7 @@ impl LoweredVal {
 pub(super) struct LoopInfo {
     pub(super) header_bb: BlockId,
     pub(super) exit_bb: BlockId,
-    pub(super) loop_vars: Vec<String>,
+    pub(super) loop_vars: Vec<LocalId>,
 }
 
 pub(super) struct Lowerer<'a> {
@@ -72,7 +72,7 @@ pub(super) struct Lowerer<'a> {
     pub(super) fn_ret_ty: Type,
     pub(super) func: SemFunc,
     pub(super) cur_bb: BlockId,
-    pub(super) env: HashMap<String, LoweredVal>,
+    pub(super) env: BTreeMap<LocalId, LoweredVal>,
     pub(super) terminated: bool,
     pub(super) loops: Vec<LoopInfo>,
 }
@@ -86,7 +86,7 @@ pub fn lower_function(
     file_id: Option<u32>,
 ) -> Result<Option<SemFunc>, LowerError> {
     if !checked.structs.is_empty() {
-        let structs = build_struct_table(checked);
+        let structs = build_struct_table(checked)?;
         for s in &checked.structs {
             let total = slot_ir_types(&SemType::Struct(s.id), &structs).len();
             if total > 255 {
@@ -102,6 +102,7 @@ pub fn lower_function(
     let module = graph.get(f.module);
     let AstNode::FnDecl {
         receiver,
+        params,
         body,
         ..
     } = *module.arena.get(f.ast_id)
@@ -116,24 +117,28 @@ pub fn lower_function(
     let mut func = SemFunc::new(fn_id, f.name.clone(), ret_ty);
     let entry = func.new_block();
 
-    let mut env: HashMap<String, LoweredVal> = HashMap::new();
+    let mut env: BTreeMap<LocalId, LoweredVal> = BTreeMap::new();
     if let Some(rid) = receiver
-        && let AstNode::Param {
-            name,
-            ..
-        } = *module.arena.get(rid)
         && let Some(rty) = &f.receiver_type
     {
+        let lid = *checked
+            .decl_locals
+            .get(&(f.module, rid))
+            .ok_or_else(|| LowerError::at(f.module, f.span, "missing LocalId for receiver"))?;
         let Some(ev) = bind_param(&mut func, rty) else {
             return Ok(None);
         };
-        env.insert(module.interner.resolve(name).to_string(), ev);
+        env.insert(lid, ev);
     }
-    for p in &f.params {
+    let param_ids = module.arena.slice(params);
+    for (p, &pid) in f.params.iter().zip(param_ids.iter()) {
+        let lid = *checked.decl_locals.get(&(f.module, pid)).ok_or_else(|| {
+            LowerError::at(f.module, f.span, format!("missing LocalId for parameter `{}`", p.name))
+        })?;
         let Some(ev) = bind_param(&mut func, &p.ty) else {
             return Ok(None);
         };
-        env.insert(p.name.clone(), ev);
+        env.insert(lid, ev);
     }
 
     let mut lowerer = Lowerer {

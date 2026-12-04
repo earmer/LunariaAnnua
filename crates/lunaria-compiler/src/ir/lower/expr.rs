@@ -5,10 +5,10 @@ use lunaria_syntax::{AstId, AstNode, BinOp, Symbol, UnaryOp};
 use super::helpers::to_cmp_op;
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::checker::FieldAccessKind;
+use crate::checker::{FieldTarget, IdentTarget};
 use crate::ir::sem::{SemOp, SemTerminator, SemType};
 use crate::ir::{CmpOp, ValId};
-use crate::types::Type;
+use crate::types::{ModuleId, Type};
 
 impl<'a> Lowerer<'a> {
     /// Lowers any expression and coerces it to `expected_ty` (e.g. `T -> ?T` and `nil -> ?T`).
@@ -114,17 +114,15 @@ impl<'a> Lowerer<'a> {
             AstNode::EnumShorthand {
                 name,
             } => self.lower_enum_shorthand(expr_id, name),
-            AstNode::Ident(sym) => {
-                let name = self.module.interner.resolve(sym);
-                if let Some(lv) = self.env.get(name) {
-                    return Ok(Some(lv.clone()));
+            AstNode::Ident(_) => {
+                match self.checked.ident_resolutions.get(&(self.mod_id, expr_id)).cloned() {
+                    Some(IdentTarget::Local(lid)) => Ok(self.env.get(&lid).cloned()),
+                    Some(IdentTarget::ModuleConst {
+                        module,
+                        name,
+                    }) => self.lower_module_const(module, &name),
+                    _ => Ok(None),
                 }
-                if let Some(cinfo) =
-                    self.checked.module_consts.get(&(self.mod_id, name.to_string()))
-                {
-                    return self.lower_expr(cinfo.init);
-                }
-                Ok(None)
             }
             AstNode::Cast {
                 expr,
@@ -229,50 +227,55 @@ impl<'a> Lowerer<'a> {
             .map(|v| LoweredVal::new(v, out_ty)))
     }
 
+    fn lower_module_const(
+        &mut self,
+        target_mod: ModuleId,
+        name: &str,
+    ) -> Result<Option<LoweredVal>, String> {
+        let Some(cinfo) = self.checked.module_consts.get(&(target_mod, name.to_string())) else {
+            return Ok(None);
+        };
+        let saved_mod = self.mod_id;
+        let saved_module = self.module;
+        let saved_env = std::mem::take(&mut self.env);
+        self.mod_id = target_mod;
+        self.module = self.graph.get(target_mod);
+        let res = self.lower_expr(cinfo.init);
+        self.env = saved_env;
+        self.mod_id = saved_mod;
+        self.module = saved_module;
+        res
+    }
+
     fn lower_field_access(
         &mut self,
         expr_id: AstId,
         object: AstId,
     ) -> Result<Option<LoweredVal>, String> {
-        let Some(kind) = self.checked.field_access_kind(self.mod_id, expr_id).cloned() else {
+        let Some(target) = self.checked.field_targets.get(&(self.mod_id, expr_id)).cloned() else {
             return Ok(None);
         };
         let field_ty = self.expr_type(expr_id);
-        match kind {
-            FieldAccessKind::EnumVariant {
+        match target {
+            FieldTarget::EnumVariant {
                 tag,
-                ..
             } => Ok(Some(LoweredVal::new(self.emit_const_i64(i64::from(tag)), field_ty))),
-            FieldAccessKind::ModuleConst {
+            FieldTarget::ModuleConst {
                 module: target_mod,
                 name,
-            } => {
-                let Some(cinfo) = self.checked.module_consts.get(&(target_mod, name)) else {
-                    return Ok(None);
-                };
-                let saved_mod = self.mod_id;
-                let saved_module = self.module;
-                self.mod_id = target_mod;
-                self.module = self.graph.get(target_mod);
-                let res = self.lower_expr(cinfo.init);
-                self.mod_id = saved_mod;
-                self.module = saved_module;
-                res
-            }
-            FieldAccessKind::BuiltinLen => {
+            } => self.lower_module_const(target_mod, &name),
+            FieldTarget::BuiltinLen => {
                 let obj_ty = self.expr_type(object);
                 Ok(self
                     .try_lower_len_field(object, &obj_ty)?
                     .flatten()
                     .map(|v| LoweredVal::new(v, Type::I64)))
             }
-            FieldAccessKind::StructField {
-                struct_ty,
-                field,
+            FieldTarget::StructField {
+                field_idx,
+                ..
             } => {
-                let Some((_, field_idx)) = self.field_index(&struct_ty, &field) else {
-                    return Ok(None);
-                };
+                let field_idx = field_idx as usize;
                 let Some(field_sem_ty) = lower_type(&field_ty) else {
                     return Ok(None);
                 };
@@ -310,8 +313,8 @@ impl<'a> Lowerer<'a> {
                     };
                     return Ok(Some(LoweredVal::new(val, field_ty)));
                 }
-                if let Some((oname, full_path)) = self.resolve_local_struct_field(expr_id)
-                    && let Some(lv) = self.env.get(&oname).cloned()
+                if let Some((olid, full_path)) = self.resolve_local_struct_field(expr_id)
+                    && let Some(lv) = self.env.get(&olid).cloned()
                     && let Some(base) = lv.val
                 {
                     let Some(base_sem_ty) = lower_type(&lv.ty) else {
@@ -534,8 +537,9 @@ impl<'a> Lowerer<'a> {
                 .map(|v| LoweredVal::new(v, res_ty)));
         }
         let res_ty = self.expr_type(expr_id);
-        let sem_ty =
-            lower_type(&res_ty).unwrap_or_else(|| self.func.val_types[l.0 as usize].clone());
+        let Some(sem_ty) = lower_type(&res_ty) else {
+            return Err(format!("cannot lower binary expression result type `{res_ty}`"));
+        };
         let cl = self.coerce_int_sem_type(l, &sem_ty);
         let cr = self.coerce_int_sem_type(r, &sem_ty);
         Ok(self

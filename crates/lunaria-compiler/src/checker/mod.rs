@@ -17,6 +17,80 @@ use crate::types::{ModuleId, StructKind, Type, TypeDefId};
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FnId(pub usize);
 
+/// Unique identifier for a local variable, parameter, loop, or capture binding.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct LocalId(pub u32);
+
+/// Metadata for a local binding allocated during type checking.
+#[derive(Clone, Debug)]
+pub struct LocalDef {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Type,
+    pub is_mut: bool,
+    pub span: Span,
+}
+
+/// Resolution target for an `AstNode::Ident` expression.
+#[derive(Clone, Debug)]
+pub enum IdentTarget {
+    Local(LocalId),
+    Fn(FnId),
+    ModuleConst {
+        module: ModuleId,
+        name: String,
+    },
+    EnumType(TypeDefId),
+    ModuleAlias(ModuleId),
+}
+
+/// Builtin function/method calls resolved once by the type checker.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BuiltinCall {
+    IoPrint,
+    IoPrintln,
+    MathAbs,
+    MathMin,
+    MathMax,
+    MathClamp,
+    Len,
+    StrSlice,
+    ArrayPush,
+    MapGet,
+}
+
+/// Explicit resolution of an `AstNode::Call` recorded by the type checker.
+#[derive(Clone, Debug)]
+pub enum ResolvedCall {
+    UserFn {
+        fn_id: FnId,
+        arg_order: Vec<usize>,
+    },
+    HostFn {
+        fn_id: FnId,
+        host_name: String,
+        arg_order: Vec<usize>,
+    },
+    Builtin(BuiltinCall),
+}
+
+/// Explicit resolution of an `AstNode::FieldAccess` recorded by the type checker.
+#[derive(Clone, Debug)]
+pub enum FieldTarget {
+    StructField {
+        struct_ty: Type,
+        field_idx: u16,
+    },
+    EnumVariant {
+        tag: u32,
+    },
+    ModuleConst {
+        module: ModuleId,
+        name: String,
+    },
+    BuiltinLen,
+}
+
 /// Field metadata for a struct declaration.
 #[derive(Clone, Debug)]
 pub struct FieldInfo {
@@ -80,6 +154,7 @@ pub struct FnInfo {
     pub name: String,
     pub receiver_type: Option<Type>,
     pub is_pub: bool,
+    pub is_host: bool,
     pub caps: Vec<CapabilityKind>,
     pub params: Vec<ParamInfo>,
     pub ret: Type,
@@ -143,6 +218,12 @@ pub struct CheckedProgram {
     pub expr_types: HashMap<(ModuleId, AstId), Type>,
     pub call_targets: HashMap<(ModuleId, AstId), FnId>,
     pub field_accesses: HashMap<(ModuleId, AstId), FieldAccessKind>,
+    pub local_defs: Vec<LocalDef>,
+    pub decl_locals: HashMap<(ModuleId, AstId), LocalId>,
+    pub for_key_locals: HashMap<(ModuleId, AstId), LocalId>,
+    pub ident_resolutions: HashMap<(ModuleId, AstId), IdentTarget>,
+    pub resolved_calls: HashMap<(ModuleId, AstId), ResolvedCall>,
+    pub field_targets: HashMap<(ModuleId, AstId), FieldTarget>,
     /// Per-module top-level type symbols: `(ModuleId, name) -> Type`.
     pub module_types: HashMap<(ModuleId, String), Type>,
     /// Per-module top-level function symbols: `(ModuleId, name) -> FnId`.
@@ -206,8 +287,8 @@ pub(super) struct TypeChecker<'a> {
     pub(super) graph: &'a ModuleGraph,
     pub(super) diags: &'a mut CompilerDiagnostics,
     pub(super) program: CheckedProgram,
-    /// Per-function scopes during body checking: `name -> (Type, is_const)`.
-    pub(super) scopes: Vec<HashMap<String, (Type, bool)>>,
+    /// Per-function scopes during body checking: `name -> (LocalId, Type, is_mut, is_const)`.
+    pub(super) scopes: Vec<HashMap<String, (LocalId, Type, bool, bool)>>,
     pub(super) current_module: ModuleId,
     pub(super) current_fn: Option<FnId>,
     pub(super) current_ret: Type,
@@ -347,27 +428,30 @@ impl<'a> TypeChecker<'a> {
         r
     }
 
-    pub(super) fn is_const_var(&self, mod_id: ModuleId, name: &str) -> bool {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&(_, is_const)) = scope.get(name) {
-                return is_const;
-            }
-        }
-        self.program.module_consts.contains_key(&(mod_id, name.to_owned()))
+    pub(super) fn lookup_local(&self, name: &str) -> Option<(LocalId, Type, bool, bool)> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
-    pub(super) fn define_binding(&mut self, name: String, ty: Type, is_const: bool) {
+    pub(super) fn define_local(
+        &mut self,
+        name: String,
+        ty: Type,
+        is_mut: bool,
+        is_const: bool,
+        span: Span,
+    ) -> LocalId {
+        let id = LocalId(self.program.local_defs.len() as u32);
+        self.program.local_defs.push(LocalDef {
+            id,
+            name: name.clone(),
+            ty: ty.clone(),
+            is_mut,
+            span,
+        });
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, (ty, is_const));
+            top.insert(name, (id, ty, is_mut, is_const));
         }
-    }
-
-    pub(super) fn define_var(&mut self, name: String, ty: Type) {
-        self.define_binding(name, ty, false);
-    }
-
-    pub(super) fn lookup_var(&self, name: &str) -> Option<Type> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).map(|(ty, _)| ty.clone()))
+        id
     }
 
     pub(super) fn lookup_struct_field_type(&self, ty: &Type, field_name: &str) -> Option<Type> {

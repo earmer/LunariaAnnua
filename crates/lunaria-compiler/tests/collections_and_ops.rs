@@ -893,3 +893,58 @@ end
     // outer_sum += (10*i + 10) + i = 11*i + 10. Sum_{i=0..4} (11*i + 10) = 11*10 + 50 = 160.
     assert_eq!(run_source(src), 160);
 }
+
+#[test]
+fn phase3_variable_shadowing_across_scopes() {
+    let src = r#"
+pub fn main() -> i64
+    var total: i64 = 0
+    let x: i64 = 100
+    if true then
+        let x: str = "hello"
+        total += x.len
+    end
+    total += x
+
+    let y: i64 = 7
+    let opt: ?i64 = 20
+    if opt |y| then
+        total += y
+    end
+    total += y
+
+    var i: i64 = 50
+    for i in 0..4 do
+        total += i
+    end
+    total += i
+
+    var w: i64 = 0
+    while w < 2 do
+        let i: str = "ab"
+        total += i.len
+        w += 1
+    end
+    total += i
+    return total
+end
+"#;
+    // 5 + 100 + 20 + 7 + (0+1+2+3) + 50 + (2+2) + 50 = 242
+    assert_eq!(run_source(src), 242);
+}
+
+#[test]
+fn phase3_recursive_function_runs_cleanly() {
+    let src = r#"
+fn fib(n: i64) -> i64
+    if n <= 1 then
+        return n
+    end
+    return fib(n - 1) + fib(n - 2)
+end
+pub fn main() -> i64
+    return fib(10)
+end
+"#;
+    assert_eq!(run_source(src), 55);
+}

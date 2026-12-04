@@ -4,6 +4,7 @@ use lunaria_syntax::{AssignOp, AstId, AstNode};
 
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
+use crate::checker::{FieldTarget, IdentTarget};
 use crate::ir::sem::SemOp;
 use crate::types::Type;
 
@@ -21,7 +22,7 @@ impl<'a> Lowerer<'a> {
         value: AstId,
     ) -> Result<bool, String> {
         match *self.module.arena.get(target) {
-            AstNode::Ident(sym) => self.lower_assign_ident(target, sym, op, value),
+            AstNode::Ident(_) => self.lower_assign_ident(target, op, value),
             AstNode::FieldAccess {
                 object,
                 field,
@@ -41,20 +42,23 @@ impl<'a> Lowerer<'a> {
     fn lower_assign_ident(
         &mut self,
         target: AstId,
-        sym: lunaria_syntax::Symbol,
         op: AssignOp,
         value: AstId,
     ) -> Result<bool, String> {
-        let name = self.module.interner.resolve(sym).to_string();
+        let Some(IdentTarget::Local(lid)) =
+            self.checked.ident_resolutions.get(&(self.mod_id, target)).cloned()
+        else {
+            return Err("assignment target is not a resolved local".to_string());
+        };
         let ty = self.expr_type(target);
         if op == AssignOp::Assign {
             let Some(rhs) = self.lower_expr_as(value, &ty)? else {
                 return Ok(false);
             };
-            self.env.insert(name, rhs);
+            self.env.insert(lid, rhs);
             return Ok(true);
         }
-        let Some(lhs) = self.env.get(&name).and_then(LoweredVal::single) else {
+        let Some(lhs) = self.env.get(&lid).and_then(LoweredVal::single) else {
             return Ok(false);
         };
         let Some(rhs) = self.lower_scalar(value)? else {
@@ -64,7 +68,7 @@ impl<'a> Lowerer<'a> {
             return Ok(false);
         };
         let new_val = self.emit_assign_binop(op, lhs, rhs, &sem_ty);
-        self.env.insert(name, LoweredVal::new(new_val, ty));
+        self.env.insert(lid, LoweredVal::new(new_val, ty));
         Ok(true)
     }
 
@@ -82,10 +86,10 @@ impl<'a> Lowerer<'a> {
         if let Some(elem_field) = self.resolve_elem_field(target) {
             return self.lower_assign_elem_field(target, elem_field, op, value);
         }
-        let Some((oname, field_path)) = self.resolve_local_struct_field(target) else {
+        let Some((olid, field_path)) = self.resolve_local_struct_field(target) else {
             return Ok(false);
         };
-        let Some(lv) = self.env.get(&oname).cloned() else {
+        let Some(lv) = self.env.get(&olid).cloned() else {
             return Ok(false);
         };
         let Some(base) = lv.val else {
@@ -111,7 +115,7 @@ impl<'a> Lowerer<'a> {
             self.emit_assign_binop(op, lhs, rhs_raw, &sem_ty)
         };
         let updated = self.emit_field_set_path(base, base_sem_ty, &field_path, new_val)?;
-        self.env.insert(oname, LoweredVal::new(updated, lv.ty));
+        self.env.insert(olid, LoweredVal::new(updated, lv.ty));
         Ok(true)
     }
 
@@ -196,14 +200,19 @@ impl<'a> Lowerer<'a> {
     fn resolve_elem_field(&self, expr_id: AstId) -> Option<ElemFieldTarget> {
         let AstNode::FieldAccess {
             object,
-            field,
+            ..
         } = *self.module.arena.get(expr_id)
         else {
             return None;
         };
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        let (_, idx) = self.field_index(&obj_ty, fname)?;
+        let Some(FieldTarget::StructField {
+            field_idx,
+            ..
+        }) = self.checked.field_targets.get(&(self.mod_id, expr_id))
+        else {
+            return None;
+        };
+        let idx = *field_idx as usize;
         if let AstNode::Index {
             object: arr_ast,
             index: idx_ast,

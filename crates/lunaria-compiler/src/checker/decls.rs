@@ -294,9 +294,7 @@ impl<'a> TypeChecker<'a> {
             })
             .collect();
         let ret = ret_type.map_or(Type::Unit, |tid| self.resolve_type(mod_id, tid));
-        let is_host = caps.iter().any(|c| {
-            matches!(c, CapabilityKind::Custom(sym) if self.module(mod_id).interner.resolve(*sym) == "host")
-        });
+        let is_host = caps.contains(&CapabilityKind::Host);
         if is_host {
             let is_valid_host_param = |t: &Type| {
                 matches!(
@@ -341,12 +339,13 @@ impl<'a> TypeChecker<'a> {
             name: fn_name.clone(),
             receiver_type: recv_ty.clone(),
             is_pub,
+            is_host,
             caps,
             params,
             ret,
             span,
             direct_alloc: false,
-            direct_host_io: is_host_io,
+            direct_host_io: is_host_io || is_host,
             callees: Vec::new(),
         });
         if let Some(rty) = recv_ty {

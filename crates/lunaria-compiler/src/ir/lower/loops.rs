@@ -1,12 +1,13 @@
 //! Loop statement lowering (`while`, `for`, `break`, `continue`) with explicit preheaders.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use lunaria_syntax::{AstId, AstNode, BinOp, Symbol};
 
 use super::helpers::collect_env_vars;
 use super::types::lower_type;
 use super::{LoopInfo, LoweredVal, Lowerer};
+use crate::checker::LocalId;
 use crate::ir::sem::{SemOp, SemTerminator, SemType};
 use crate::ir::{BlockId, CmpOp, ValId};
 use crate::types::Type;
@@ -23,15 +24,15 @@ enum ForHeader {
 
 enum ForElemLoad {
     Array {
-        binding_name: String,
+        binding_lid: LocalId,
         elem_ty: Type,
         arr: ValId,
     },
     Map {
         map: ValId,
-        key_name: String,
+        key_lid: LocalId,
         key_ty: Type,
-        val_binding: Option<(String, Type)>,
+        val_binding: Option<(LocalId, Type)>,
     },
 }
 
@@ -40,8 +41,8 @@ impl<'a> Lowerer<'a> {
         &mut self,
         header_bb: BlockId,
         exit_bb: BlockId,
-        loop_vars: &[String],
-        header_env: &mut HashMap<String, LoweredVal>,
+        loop_vars: &[LocalId],
+        header_env: &mut BTreeMap<LocalId, LoweredVal>,
     ) -> Vec<LoweredVal> {
         let mut exit_env_vals = Vec::with_capacity(loop_vars.len());
         for k in loop_vars {
@@ -50,7 +51,7 @@ impl<'a> Lowerer<'a> {
                 let ty = self.func.val_types[v.0 as usize].clone();
                 let hp = self.func.add_block_param(header_bb, ty.clone());
                 let ep = self.func.add_block_param(exit_bb, ty);
-                header_env.insert(k.clone(), LoweredVal::new(hp, lv.ty.clone()));
+                header_env.insert(*k, LoweredVal::new(hp, lv.ty.clone()));
                 exit_env_vals.push(LoweredVal::new(ep, lv.ty.clone()));
             } else {
                 exit_env_vals.push(LoweredVal::unit());
@@ -61,11 +62,10 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn lower_while(&mut self, cond: AstId, body: AstId) -> Result<bool, String> {
         // Find all outer variables mutated inside the loop body.
-        let mut mutated = HashSet::new();
+        let mut mutated = BTreeSet::new();
         self.collect_assigned_vars(body, &mut mutated);
-        let mut loop_vars: Vec<String> =
+        let loop_vars: Vec<LocalId> =
             mutated.into_iter().filter(|k| self.env.contains_key(k)).collect();
-        loop_vars.sort();
 
         // Dedicated preheader block (enables LICM/BCE hoisting).
         let preheader_bb = self.func.new_block();
@@ -145,11 +145,19 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn lower_for(
         &mut self,
-        binding: Symbol,
+        for_id: AstId,
+        _binding: Symbol,
         index: Option<Symbol>,
         iter: AstId,
         body: AstId,
     ) -> Result<bool, String> {
+        let binding_lid = *self
+            .checked
+            .decl_locals
+            .get(&(self.mod_id, for_id))
+            .ok_or_else(|| "missing LocalId for `for` binding".to_string())?;
+        let index_lid = self.checked.for_key_locals.get(&(self.mod_id, for_id)).copied();
+
         // Range loop (`for i in lo..hi` or `for i in lo..=hi`)
         if index.is_none()
             && let AstNode::Binary {
@@ -164,14 +172,13 @@ impl<'a> Lowerer<'a> {
             let Some(end_val) = self.lower_scalar(rhs)? else {
                 return Ok(false);
             };
-            let bname = self.module.interner.resolve(binding).to_string();
             let cmp_op = if op == BinOp::RangeInclusive {
                 CmpOp::LeI64
             } else {
                 CmpOp::LtI64
             };
             return self.lower_counted_for(
-                bname,
+                Some(binding_lid),
                 start_val,
                 ForHeader::Counted {
                     end_val,
@@ -184,19 +191,17 @@ impl<'a> Lowerer<'a> {
 
         // Array / Slice / Map loop (`for x in arr`, `for i, x in arr`, `for k in map`, `for k, v in map`)
         let iter_ty = self.expr_type(iter);
-        let bname = self.module.interner.resolve(binding).to_string();
-        let idx_name = index.map(|s| self.module.interner.resolve(s).to_string());
         let start_val = self.emit_const_i64(0);
         if let Type::Map(k, v) = iter_ty {
             let Some(map) = self.lower_scalar(iter)? else {
                 return Ok(false);
             };
-            let (key_name, val_binding) = match idx_name {
-                Some(kname) => (kname, Some((bname, *v))),
-                None => (bname, None),
+            let (key_lid, val_binding) = match index_lid {
+                Some(klid) => (klid, Some((binding_lid, *v))),
+                None => (binding_lid, None),
             };
             return self.lower_counted_for(
-                "__for_map_idx".to_string(),
+                None,
                 start_val,
                 ForHeader::Map {
                     map,
@@ -204,7 +209,7 @@ impl<'a> Lowerer<'a> {
                 body,
                 Some(ForElemLoad::Map {
                     map,
-                    key_name,
+                    key_lid,
                     key_ty: *k,
                     val_binding,
                 }),
@@ -228,9 +233,8 @@ impl<'a> Lowerer<'a> {
             )
             .1
             .unwrap();
-        let iv_name = idx_name.unwrap_or_else(|| "__for_idx".to_string());
         self.lower_counted_for(
-            iv_name,
+            index_lid,
             start_val,
             ForHeader::Counted {
                 end_val,
@@ -238,7 +242,7 @@ impl<'a> Lowerer<'a> {
             },
             body,
             Some(ForElemLoad::Array {
-                binding_name: bname,
+                binding_lid,
                 elem_ty,
                 arr: arr_val,
             }),
@@ -247,17 +251,18 @@ impl<'a> Lowerer<'a> {
 
     fn lower_counted_for(
         &mut self,
-        iv_name: String,
+        iv_local: Option<LocalId>,
         start_val: ValId,
         header: ForHeader,
         body: AstId,
         elem_load: Option<ForElemLoad>,
     ) -> Result<bool, String> {
-        let mut mutated = HashSet::new();
+        let mut mutated = BTreeSet::new();
         self.collect_assigned_vars(body, &mut mutated);
-        let mut loop_vars: Vec<String> =
-            mutated.into_iter().filter(|k| self.env.contains_key(k) && k != &iv_name).collect();
-        loop_vars.sort();
+        let loop_vars: Vec<LocalId> = mutated
+            .into_iter()
+            .filter(|k| self.env.contains_key(k) && Some(*k) != iv_local)
+            .collect();
 
         let preheader_bb = self.func.new_block();
         let header_bb = self.func.new_block();
@@ -283,10 +288,11 @@ impl<'a> Lowerer<'a> {
             },
         );
 
-        let saved_iv = self.env.get(&iv_name).cloned();
         let iv_param = self.func.add_block_param(header_bb, SemType::I64);
         let mut header_env = self.env.clone();
-        header_env.insert(iv_name.clone(), LoweredVal::new(iv_param, Type::I64));
+        if let Some(lid) = iv_local {
+            header_env.insert(lid, LoweredVal::new(iv_param, Type::I64));
+        }
         let exit_env_vals =
             self.bind_loop_header_and_exit_params(header_bb, exit_bb, &loop_vars, &mut header_env);
 
@@ -359,20 +365,8 @@ impl<'a> Lowerer<'a> {
 
         self.cur_bb = body_bb;
         self.terminated = false;
-        let pre_elem_env = self.env.clone();
-        let Some((elem_binding_name, map_key_binding)) =
-            self.emit_for_elem_bindings(body_bb, slot_val, elem_load)
-        else {
+        if !self.emit_for_elem_bindings(body_bb, slot_val, elem_load) {
             return Ok(false);
-        };
-        let mut shadowed_bindings = vec![(iv_name.clone(), saved_iv)];
-        if let Some(bn) = elem_binding_name {
-            let prev = pre_elem_env.get(&bn).cloned();
-            shadowed_bindings.push((bn, prev));
-        }
-        if let Some(kn) = map_key_binding {
-            let prev = pre_elem_env.get(&kn).cloned();
-            shadowed_bindings.push((kn, prev));
         }
 
         let step_params = self.add_loop_step_params(step_bb, &loop_vars);
@@ -394,14 +388,13 @@ impl<'a> Lowerer<'a> {
             exit_bb,
             slot_val,
             step_params,
-            shadowed_bindings,
             loop_vars,
             exit_env_vals,
         );
         Ok(true)
     }
 
-    fn add_loop_step_params(&mut self, step_bb: BlockId, loop_vars: &[String]) -> Vec<ValId> {
+    fn add_loop_step_params(&mut self, step_bb: BlockId, loop_vars: &[LocalId]) -> Vec<ValId> {
         let mut step_params = Vec::with_capacity(loop_vars.len());
         for k in loop_vars {
             if let Some(v) = self.env[k].val {
@@ -420,8 +413,7 @@ impl<'a> Lowerer<'a> {
         exit_bb: BlockId,
         iv_param: ValId,
         step_params: Vec<ValId>,
-        shadowed_bindings: Vec<(String, Option<LoweredVal>)>,
-        loop_vars: Vec<String>,
+        loop_vars: Vec<LocalId>,
         exit_env_vals: Vec<LoweredVal>,
     ) {
         if !self.terminated {
@@ -458,16 +450,6 @@ impl<'a> Lowerer<'a> {
 
         self.cur_bb = exit_bb;
         self.terminated = false;
-        for (name, prev) in shadowed_bindings {
-            match prev {
-                Some(lv) => {
-                    self.env.insert(name, lv);
-                }
-                None => {
-                    self.env.remove(&name);
-                }
-            }
-        }
         for (k, ev) in loop_vars.into_iter().zip(exit_env_vals) {
             self.env.insert(k, ev);
         }
@@ -478,18 +460,20 @@ impl<'a> Lowerer<'a> {
         body_bb: BlockId,
         slot_val: ValId,
         elem_load: Option<ForElemLoad>,
-    ) -> Option<(Option<String>, Option<String>)> {
+    ) -> bool {
         let Some(load) = elem_load else {
-            return Some((None, None));
+            return true;
         };
 
         match load {
             ForElemLoad::Array {
-                binding_name,
+                binding_lid,
                 elem_ty,
                 arr,
             } => {
-                let et = lower_type(&elem_ty)?;
+                let Some(et) = lower_type(&elem_ty) else {
+                    return false;
+                };
                 let v = self
                     .func
                     .push_inst(
@@ -502,16 +486,18 @@ impl<'a> Lowerer<'a> {
                     )
                     .1
                     .unwrap();
-                self.env.insert(binding_name.clone(), LoweredVal::new(v, elem_ty));
-                Some((Some(binding_name), None))
+                self.env.insert(binding_lid, LoweredVal::new(v, elem_ty));
+                true
             }
             ForElemLoad::Map {
                 map,
-                key_name,
+                key_lid,
                 key_ty,
                 val_binding,
             } => {
-                let kt = lower_type(&key_ty)?;
+                let Some(kt) = lower_type(&key_ty) else {
+                    return false;
+                };
                 let kv = self
                     .func
                     .push_inst(
@@ -524,9 +510,11 @@ impl<'a> Lowerer<'a> {
                     )
                     .1
                     .unwrap();
-                self.env.insert(key_name.clone(), LoweredVal::new(kv, key_ty));
-                let val_name = if let Some((vname, val_ty)) = val_binding {
-                    let vt = lower_type(&val_ty)?;
+                self.env.insert(key_lid, LoweredVal::new(kv, key_ty));
+                if let Some((vlid, val_ty)) = val_binding {
+                    let Some(vt) = lower_type(&val_ty) else {
+                        return false;
+                    };
                     let vv = self
                         .func
                         .push_inst(
@@ -539,12 +527,9 @@ impl<'a> Lowerer<'a> {
                         )
                         .1
                         .unwrap();
-                    self.env.insert(vname.clone(), LoweredVal::new(vv, val_ty));
-                    Some(vname)
-                } else {
-                    None
-                };
-                Some((val_name, Some(key_name)))
+                    self.env.insert(vlid, LoweredVal::new(vv, val_ty));
+                }
+                true
             }
         }
     }

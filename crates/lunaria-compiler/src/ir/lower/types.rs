@@ -4,7 +4,7 @@ use super::Lowerer;
 use crate::checker::CheckedProgram;
 use crate::ir::ValId;
 use crate::ir::sem::{SemOp, SemStructDef, SemStructTable, SemType};
-use crate::types::{Type, TypeDefId};
+use crate::types::Type;
 
 /// Maps a compiler [`Type`] to its [`SemType`] representation (`None` for unlowerable types).
 pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
@@ -42,11 +42,26 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
 ///
 /// `lower_type` maps `Struct`/`RefStruct` by `TypeDefId` without recursing,
 /// so self-referential `RefStruct` definitions are handled directly.
-pub fn build_struct_table(checked: &CheckedProgram) -> SemStructTable {
+pub fn build_struct_table(
+    checked: &CheckedProgram,
+) -> Result<SemStructTable, crate::ir::LowerError> {
     let mut table = SemStructTable::new();
     for (&id, &idx) in &checked.struct_map {
         let s = &checked.structs[idx];
-        let fields = s.fields.iter().map(|f| lower_type(&f.ty).unwrap_or(SemType::I64)).collect();
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for f in &s.fields {
+            let sem_ty = lower_type(&f.ty).ok_or_else(|| {
+                crate::ir::LowerError::at(
+                    s.id.module,
+                    s.span,
+                    format!(
+                        "cannot lower field `{}` of struct `{}` (type `{}`)",
+                        f.name, s.name, f.ty
+                    ),
+                )
+            })?;
+            fields.push(sem_ty);
+        }
         table.insert(
             id,
             SemStructDef {
@@ -55,7 +70,7 @@ pub fn build_struct_table(checked: &CheckedProgram) -> SemStructTable {
             },
         );
     }
-    table
+    Ok(table)
 }
 
 impl<'a> Lowerer<'a> {
@@ -68,16 +83,6 @@ impl<'a> Lowerer<'a> {
                 .is_some_and(|s| s.fields.iter().any(|f| self.has_eager_default(&f.ty))),
             _ => false,
         }
-    }
-
-    pub(super) fn field_index(&self, ty: &Type, name: &str) -> Option<(TypeDefId, usize)> {
-        let id = match ty {
-            Type::Struct(id) | Type::RefStruct(id) => *id,
-            _ => return None,
-        };
-        let s = self.checked.get_struct(id)?;
-        let idx = s.fields.iter().position(|f| f.name == name)?;
-        Some((id, idx))
     }
 
     /// Emits a default value of `ty` (`None` for `Type::Unit`), or a `SemType::Unit` value when
@@ -164,7 +169,7 @@ impl<'a> Lowerer<'a> {
 mod tests {
     use super::*;
     use crate::checker::{FieldInfo, StructInfo};
-    use crate::types::{ModuleId, StructKind};
+    use crate::types::{ModuleId, StructKind, TypeDefId};
     use lunaria_syntax::Span;
 
     #[test]
@@ -196,7 +201,7 @@ mod tests {
             span: Span::default(),
         });
         checked.struct_map.insert(id, 0);
-        let table = build_struct_table(&checked);
+        let table = build_struct_table(&checked).expect("build_struct_table");
         let def = table.get(&id).expect("Node in table");
         assert_eq!(def.kind, StructKind::Ref);
         assert_eq!(
