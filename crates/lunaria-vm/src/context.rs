@@ -168,13 +168,16 @@ pub unsafe extern "C" fn lunaria_rt_arc_alloc(
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
             let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
             let ptr = heap.try_alloc_zeroed(byte_len).ok_or(STATUS_TRAP_OOM)?;
-            heap.set_drop_desc(
+            if !heap.set_drop_desc(
                 ptr,
                 DropDesc {
                     arc_mask,
                     str_mask,
                 },
-            );
+            ) {
+                heap.rc_dec(ptr);
+                return Err(STATUS_TRAP_OOM);
+            }
             Ok(ptr as usize as u64)
         })
     }
@@ -215,13 +218,16 @@ pub unsafe extern "C" fn lunaria_rt_array_new(
         with_ctx_out(ctx, out, |c| {
             let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
             let ptr = heap.try_alloc_array(width).ok_or(STATUS_TRAP_OOM)?;
-            heap.set_drop_desc(
+            if !heap.set_drop_desc(
                 ptr,
                 DropDesc {
                     arc_mask,
                     str_mask,
                 },
-            );
+            ) {
+                heap.rc_dec(ptr);
+                return Err(STATUS_TRAP_OOM);
+            }
             Ok(ptr as usize as u64)
         })
     }
@@ -357,8 +363,11 @@ pub unsafe extern "C" fn lunaria_rt_load_str(
     let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
         return STATUS_TRAP_OOM;
     };
+    let Some(out) = LunaStr::try_from_str(str, heap) else {
+        return STATUS_TRAP_OOM;
+    };
     // SAFETY: the C handler validates that dst spans two writable registers.
-    unsafe { dst.write(LunaStr::from_str(str, heap).slots()) };
+    unsafe { dst.write(out.slots()) };
     STATUS_OK
 }
 
@@ -400,8 +409,11 @@ pub unsafe extern "C" fn lunaria_rt_str_concat(
     let (Some(a), Some(b)) = (left.as_str(heap), right.as_str(heap)) else {
         return STATUS_TRAP_OOB;
     };
+    let Some(total_len) = a.len().checked_add(b.len()) else {
+        return STATUS_TRAP_OOM;
+    };
     let mut combined = String::new();
-    if combined.try_reserve_exact(a.len() + b.len()).is_err() {
+    if combined.try_reserve_exact(total_len).is_err() {
         return STATUS_TRAP_OOM;
     }
     combined.push_str(a);

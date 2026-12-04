@@ -237,7 +237,8 @@ impl ArcHeap {
             // SAFETY: every node on `self.head` was allocated by `self`.
             unsafe {
                 let next = (*cur).next;
-                free_arc_object(cur);
+                let freed = free_arc_object(cur);
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
                 cur = next;
             }
         }
@@ -260,7 +261,7 @@ impl ArcHeap {
 
     /// Registers a 64-bit slot bitmask describing which u64 slots of an object/element hold
     /// child ARC pointers, returning its `drop_desc_idx`.
-    pub fn register_drop_mask(&mut self, mask: u64) -> u16 {
+    pub fn register_drop_mask(&mut self, mask: u64) -> Option<u16> {
         self.register_drop_desc(DropDesc {
             arc_mask: mask,
             str_mask: 0,
@@ -268,16 +269,16 @@ impl ArcHeap {
     }
 
     /// Registers a [`DropDesc`] describing child ARC handle and `LunaStr` slots.
-    pub fn register_drop_desc(&mut self, desc: DropDesc) -> u16 {
+    pub fn register_drop_desc(&mut self, desc: DropDesc) -> Option<u16> {
         if desc.is_pod() {
-            return 0;
+            return Some(0);
         }
         if let Some(pos) = self.drop_descs.iter().position(|&d| d == desc) {
-            return pos as u16;
+            return Some(pos as u16);
         }
-        let idx = u16::try_from(self.drop_descs.len()).expect("drop_descs table full");
+        let idx = u16::try_from(self.drop_descs.len()).ok()?;
         self.drop_descs.push(desc);
-        idx
+        Some(idx)
     }
 
     /// Marks `hdr` as containing child ARC handles at the u64 slots indicated by `child_mask`.
@@ -287,7 +288,7 @@ impl ArcHeap {
     pub unsafe fn set_drop_mask(&mut self, hdr: *mut ArcHeader, child_mask: u64) {
         // SAFETY: caller guarantees `hdr` is live.
         unsafe {
-            self.set_drop_desc(
+            let _ = self.set_drop_desc(
                 hdr,
                 DropDesc {
                     arc_mask: child_mask,
@@ -298,24 +299,33 @@ impl ArcHeap {
     }
 
     /// Marks `hdr` as containing child ARC handles and/or `LunaStr` fields per `desc`.
+    /// Returns `false` if the `drop_descs` table is full.
     ///
     /// # Safety
     /// `hdr` must point to a live `ArcHeader` in this heap.
-    pub unsafe fn set_drop_desc(&mut self, hdr: *mut ArcHeader, desc: DropDesc) {
+    pub unsafe fn set_drop_desc(&mut self, hdr: *mut ArcHeader, desc: DropDesc) -> bool {
         if hdr.is_null() || desc.is_pod() {
-            return;
+            return true;
         }
-        let idx = self.register_drop_desc(desc);
+        let Some(idx) = self.register_drop_desc(desc) else {
+            return false;
+        };
         // SAFETY: caller guarantees `hdr` is live.
         unsafe {
             (*hdr).drop_desc_idx = idx;
             (*hdr).flags |= ARC_FLAG_HAS_RC_FIELDS;
         }
+        true
     }
 
     /// Number of currently live heap objects.
     pub fn live_count(&self) -> usize {
         self.live_count
+    }
+
+    /// Total heap bytes currently tracked as allocated.
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
     }
 
     #[inline]
@@ -352,7 +362,12 @@ impl ArcHeap {
         self.live_count -= 1;
     }
 
-    fn try_alloc_bytes_raw(&mut self, size: usize, zeroed: bool) -> Option<*mut ArcHeader> {
+    fn try_alloc_bytes_raw(
+        &mut self,
+        size: usize,
+        zeroed: bool,
+        kind: u8,
+    ) -> Option<*mut ArcHeader> {
         let total = std::mem::size_of::<ArcBytes>().checked_add(size)?;
         self.try_reserve_bytes(total)?;
         let layout = Layout::from_size_align(total, 16).ok()?;
@@ -374,7 +389,7 @@ impl ArcHeap {
             ptr::write(
                 obj,
                 ArcBytes {
-                    header: ArcHeader::new(ARC_KIND_BYTES),
+                    header: ArcHeader::new(kind),
                     byte_len: size,
                     _pad: 0,
                 },
@@ -386,7 +401,7 @@ impl ArcHeap {
 
     /// Fallibly allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
     pub fn try_alloc_zeroed(&mut self, size: usize) -> Option<*mut ArcHeader> {
-        self.try_alloc_bytes_raw(size, true)
+        self.try_alloc_bytes_raw(size, true, ARC_KIND_BYTES)
     }
 
     /// Allocates a zero-initialized ARC object of `size` bytes with `rc = 1`.
@@ -397,7 +412,7 @@ impl ArcHeap {
     /// Allocates an ARC object copying `payload` bytes with `rc = 1`.
     pub fn alloc_bytes(&mut self, payload: Vec<u8>) -> *mut ArcHeader {
         let size = payload.len();
-        let hdr = self.try_alloc_bytes_raw(size, false).expect("ARC heap OOM");
+        let hdr = self.try_alloc_bytes_raw(size, false, ARC_KIND_BYTES).expect("ARC heap OOM");
         if size > 0 {
             // SAFETY: `hdr` has `size` writable payload bytes after `ArcBytes`.
             unsafe {
@@ -470,11 +485,17 @@ impl ArcHeap {
             } else {
                 a.cap.saturating_mul(2)
             };
+            if new_cap <= a.cap {
+                return Err(());
+            }
             let w = a.elem_width as usize;
             let new_slots = (new_cap as usize).checked_mul(w).ok_or(())?;
             let new_layout = Layout::array::<u64>(new_slots).map_err(|_| ())?;
+            let new_bytes = new_layout.size();
+            self.try_reserve_bytes(new_bytes).ok_or(())?;
             let new_data = unsafe { alloc(new_layout) }.cast::<u64>();
             if new_data.is_null() {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(new_bytes);
                 return Err(());
             }
             if !a.data.is_null() && a.len > 0 {
@@ -483,8 +504,11 @@ impl ArcHeap {
                 }
             }
             if !a.data.is_null() && (a.header.flags & ARC_FLAG_INLINE_DATA) == 0 {
-                let old_layout = Layout::array::<u64>((a.cap as usize) * w).unwrap();
-                unsafe { dealloc(a.data.cast::<u8>(), old_layout) };
+                let old_slots = (a.cap as usize).checked_mul(w).ok_or(())?;
+                if let Ok(old_layout) = Layout::array::<u64>(old_slots) {
+                    self.allocated_bytes = self.allocated_bytes.saturating_sub(old_layout.size());
+                    unsafe { dealloc(a.data.cast::<u8>(), old_layout) };
+                }
             }
             a.header.flags &= !ARC_FLAG_INLINE_DATA;
             a.data = new_data;
@@ -501,12 +525,12 @@ impl ArcHeap {
 
     /// Fallibly allocates an empty O(1) open-addressing `ArcMap`.
     pub fn try_alloc_map(&mut self, key_kind: u8, val_width: u8) -> Option<*mut ArcHeader> {
-        let key_width = if key_kind == 0 {
+        let key_width: u8 = if key_kind == 0 {
             1
         } else {
             2
         };
-        let entry_stride = key_width + val_width;
+        let entry_stride = key_width.checked_add(val_width)?;
         let total = std::mem::size_of::<ArcMap>();
         self.try_reserve_bytes(total)?;
         let raw = unsafe { alloc(Layout::new::<ArcMap>()) };
@@ -554,16 +578,17 @@ impl ArcHeap {
     ) -> Result<(), ()> {
         let m = unsafe { &mut *map };
         // Grow at 7/8 load factor.
-        let cap = if m.ctrl.is_null() {
+        let cap: u64 = if m.ctrl.is_null() {
             0
         } else {
-            m.cap_mask + 1
+            u64::from(m.cap_mask) + 1
         };
-        if cap == 0 || (m.len + m.tombstones + 1) * 8 >= cap * 7 {
+        let used = u64::from(m.len) + u64::from(m.tombstones) + 1;
+        if cap == 0 || used * 8 >= cap * 7 {
             let new_cap = if cap == 0 {
                 16
             } else {
-                cap * 2
+                u32::try_from(cap.checked_mul(2).ok_or(())?).map_err(|_| ())?
             };
             unsafe { self.map_rehash_u64(m, new_cap)? };
         }
@@ -611,20 +636,25 @@ impl ArcHeap {
     unsafe fn map_rehash_u64(&mut self, m: &mut ArcMap, new_cap: u32) -> Result<(), ()> {
         let nc = new_cap as usize;
         let stride = m.entry_stride as usize;
+        let entries_slots = nc.checked_mul(stride).ok_or(())?;
         let ctrl_layout = Layout::array::<u8>(nc).map_err(|_| ())?;
-        let entries_layout = Layout::array::<u64>(nc * stride).map_err(|_| ())?;
+        let entries_layout = Layout::array::<u64>(entries_slots).map_err(|_| ())?;
+        let new_bytes = ctrl_layout.size().checked_add(entries_layout.size()).ok_or(())?;
+        self.try_reserve_bytes(new_bytes).ok_or(())?;
         let new_ctrl = unsafe { alloc_zeroed(ctrl_layout) };
         if new_ctrl.is_null() {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(new_bytes);
             return Err(());
         }
         let new_entries = unsafe { alloc(entries_layout) }.cast::<u64>();
         if new_entries.is_null() {
             unsafe { dealloc(new_ctrl, ctrl_layout) };
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(new_bytes);
             return Err(());
         }
         let new_mask = nc - 1;
         if !m.ctrl.is_null() {
-            let old_cap = (m.cap_mask + 1) as usize;
+            let old_cap = usize::try_from(u64::from(m.cap_mask) + 1).map_err(|_| ())?;
             for i in 0..old_cap {
                 let c = unsafe { *m.ctrl.add(i) };
                 if c >= 0x80 {
@@ -641,11 +671,16 @@ impl ArcHeap {
                     }
                 }
             }
-            let old_ctrl_layout = Layout::array::<u8>(old_cap).unwrap();
-            let old_entries_layout = Layout::array::<u64>(old_cap * stride).unwrap();
-            unsafe {
-                dealloc(m.ctrl, old_ctrl_layout);
-                dealloc(m.entries.cast::<u8>(), old_entries_layout);
+            if let Ok(old_ctrl_layout) = Layout::array::<u8>(old_cap) {
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(old_ctrl_layout.size());
+                unsafe { dealloc(m.ctrl, old_ctrl_layout) };
+            }
+            if let Some(old_slots) = old_cap.checked_mul(stride)
+                && let Ok(old_entries_layout) = Layout::array::<u64>(old_slots)
+            {
+                self.allocated_bytes =
+                    self.allocated_bytes.saturating_sub(old_entries_layout.size());
+                unsafe { dealloc(m.entries.cast::<u8>(), old_entries_layout) };
             }
         }
         m.ctrl = new_ctrl;
@@ -684,6 +719,7 @@ impl ArcHeap {
     }
 
     /// Increments the non-atomic `u32` reference count. No-op for null or immortal pointers.
+    /// Saturates to `ARC_FLAG_IMMORTAL` at `u32::MAX` to prevent wraparound UAF.
     #[inline]
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn rc_inc(&mut self, ptr: *mut ArcHeader) {
@@ -693,7 +729,11 @@ impl ArcHeap {
         // SAFETY: `ptr` is a live `ArcHeader`.
         unsafe {
             if ((*ptr).flags & ARC_FLAG_IMMORTAL) == 0 {
-                (*ptr).rc = (*ptr).rc.checked_add(1).expect("ARC refcount overflow");
+                if (*ptr).rc == u32::MAX {
+                    (*ptr).flags |= ARC_FLAG_IMMORTAL;
+                } else {
+                    (*ptr).rc += 1;
+                }
             }
         }
     }
@@ -708,7 +748,7 @@ impl ArcHeap {
         }
         // SAFETY: `ptr` is a live `ArcHeader`.
         unsafe {
-            if ((*ptr).flags & ARC_FLAG_IMMORTAL) != 0 {
+            if ((*ptr).flags & ARC_FLAG_IMMORTAL) != 0 || (*ptr).rc == 0 {
                 return;
             }
             (*ptr).rc -= 1;
@@ -747,7 +787,8 @@ impl ArcHeap {
                         self.release_children(cur, desc);
                     }
                 }
-                free_arc_object(cur);
+                let freed = free_arc_object(cur);
+                self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
             }
         }
     }
@@ -760,7 +801,7 @@ impl ArcHeap {
             let child = raw as usize as *mut ArcHeader;
             // SAFETY: `child` is a live ARC handle stored in `cur`.
             unsafe {
-                if ((*child).flags & ARC_FLAG_IMMORTAL) == 0 {
+                if ((*child).flags & ARC_FLAG_IMMORTAL) == 0 && (*child).rc > 0 {
                     (*child).rc -= 1;
                     if (*child).rc == 0 {
                         self.drop_worklist.push(child);
@@ -855,42 +896,56 @@ impl ArcHeap {
     }
 }
 
-unsafe fn free_arc_object(ptr: *mut ArcHeader) {
+unsafe fn free_arc_object(ptr: *mut ArcHeader) -> usize {
+    let mut freed = 0usize;
     // SAFETY: `ptr` was allocated by `ArcHeap` and has been unlinked.
     unsafe {
         match (*ptr).kind {
             ARC_KIND_ARRAY => {
                 let arr = ptr.cast::<ArcArray>();
                 if !(*arr).data.is_null() && ((*arr).header.flags & ARC_FLAG_INLINE_DATA) == 0 {
-                    let slots = ((*arr).cap as usize) * ((*arr).elem_width as usize);
-                    if slots > 0 {
-                        let layout = Layout::array::<u64>(slots).unwrap();
+                    let slots = ((*arr).cap as usize).saturating_mul((*arr).elem_width as usize);
+                    if slots > 0
+                        && let Ok(layout) = Layout::array::<u64>(slots)
+                    {
+                        freed += layout.size();
                         dealloc((*arr).data.cast::<u8>(), layout);
                     }
                 }
-                dealloc(ptr.cast::<u8>(), Layout::new::<ArcArray>());
+                let obj_layout = Layout::new::<ArcArray>();
+                freed += obj_layout.size();
+                dealloc(ptr.cast::<u8>(), obj_layout);
             }
             ARC_KIND_MAP => {
                 let map = ptr.cast::<ArcMap>();
                 if !(*map).ctrl.is_null() {
-                    let cap = ((*map).cap_mask + 1) as usize;
+                    let cap = (u64::from((*map).cap_mask) + 1) as usize;
                     let stride = (*map).entry_stride as usize;
-                    dealloc((*map).ctrl, Layout::array::<u8>(cap).unwrap());
-                    dealloc(
-                        (*map).entries.cast::<u8>(),
-                        Layout::array::<u64>(cap * stride).unwrap(),
-                    );
+                    if let Ok(ctrl_layout) = Layout::array::<u8>(cap) {
+                        freed += ctrl_layout.size();
+                        dealloc((*map).ctrl, ctrl_layout);
+                    }
+                    if let Some(slots) = cap.checked_mul(stride)
+                        && let Ok(entries_layout) = Layout::array::<u64>(slots)
+                    {
+                        freed += entries_layout.size();
+                        dealloc((*map).entries.cast::<u8>(), entries_layout);
+                    }
                 }
-                dealloc(ptr.cast::<u8>(), Layout::new::<ArcMap>());
+                let obj_layout = Layout::new::<ArcMap>();
+                freed += obj_layout.size();
+                dealloc(ptr.cast::<u8>(), obj_layout);
             }
             _ => {
                 let obj = ptr.cast::<ArcBytes>();
                 let total = std::mem::size_of::<ArcBytes>() + (*obj).byte_len;
+                freed += total;
                 let layout = Layout::from_size_align_unchecked(total, 16);
                 dealloc(ptr.cast::<u8>(), layout);
             }
         }
     }
+    freed
 }
 
 impl Default for ArcHeap {
@@ -928,7 +983,7 @@ impl LunaStr {
             raw[..bytes.len()].copy_from_slice(bytes);
             raw[15] = bytes.len() as u8;
         } else {
-            let ptr = heap.try_alloc_bytes_raw(bytes.len(), false)?;
+            let ptr = heap.try_alloc_bytes_raw(bytes.len(), false, ARC_KIND_STRING)?;
             // SAFETY: `ptr` was just allocated with `bytes.len()` payload bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(

@@ -308,20 +308,23 @@ impl Vm {
         &mut self.frame_arena
     }
 
-    /// Resets VM execution state, clearing the ARC heap and zeroing registers and context stack.
+    /// Resets VM execution state, clearing the ARC heap, frame arena, registers, and context stack.
     pub fn reset(&mut self) {
         self.clear_trap_state();
         self.pc_idx = 0;
         self.base_offset = 0;
         self.frame_count = 0;
-        self.ctx_len = 0;
+        self.yield_value = 0;
+        self.yield_reg = 0;
         self.status = VmStatus::Ok;
     }
 
     fn clear_trap_state(&mut self) {
         self.arc_heap.clear();
+        self.frame_arena.reset();
         self.regs.fill(0);
         self.ctx_stack.fill(0);
+        self.ctx_len = 0;
     }
 
     /// Starts execution at `entry_pc` (resetting call frames and register window).

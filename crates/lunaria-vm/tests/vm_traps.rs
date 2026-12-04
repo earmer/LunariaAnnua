@@ -4,9 +4,10 @@ mod common;
 
 use common::{abc, ad, fn_meta, halt, imm, run_code};
 use lunaria_vm::Opcode::*;
+use lunaria_vm::arc::ARC_FLAG_IMMORTAL;
 use lunaria_vm::{
     DEFAULT_CTX_CAP, DebugInfo, FMT_KIND_I64, FmtSpec, HostRegistry, Instruction, LunaStr,
-    MAX_CALL_DEPTH, Module, STATUS_TRAP_OOB, Vm, VmConfig, VmStatus,
+    MAX_CALL_DEPTH, Module, STATUS_TRAP_OOB, STATUS_YIELDED, Vm, VmConfig, VmStatus,
 };
 
 fn build_two_frame_debug_module() -> Module {
@@ -424,4 +425,147 @@ fn map_opcodes_reject_oob_slot_and_mismatched_key_kind() {
         vec![abc(MapNew, 0, 1, 0), abc(MapFind, 1, 0, 2), abc(Nop, 1, 0, 0), halt()],
         VmStatus::TrapOob,
     );
+}
+
+#[test]
+fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
+    let mut constants = Vec::new();
+    let s = "heap_string_over_14_bytes_for_arc_tracking";
+    constants.push(s.len() as u64);
+    for chunk in s.as_bytes().chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        constants.push(u64::from_le_bytes(word));
+    }
+
+    // Entry 0: allocates arena + array + map + heap str + pushes ctx, then divides by zero -> TrapOob.
+    // Entry 10: clean run returning 77.
+    let mut code = vec![
+        imm(0, 32),
+        abc(ArenaAlloc, 1, 0, 3),
+        abc(ArrayNew, 2, 1, 0),
+        imm(3, 123),
+        abc(ArrayPush, 2, 3, 1),
+        abc(MapNew, 4, 0, 1),
+        abc(MapInsert, 4, 3, 3),
+        ad(LoadStr, 5, 0),
+        abc(CtxPush, 3, 0, 0),
+        imm(7, 0),
+        abc(DivI64, 8, 3, 7), // traps TrapOob
+        halt(),
+    ];
+    let ok_pc = code.len() as u32;
+    code.push(imm(0, 77));
+    code.push(halt());
+
+    let module = Module::new(vec![], constants, code);
+    let mut vm = Vm::new(&module);
+
+    assert_eq!(vm.run(0), VmStatus::TrapOob);
+    assert_eq!(vm.arc_heap().live_count(), 0);
+    assert_eq!(vm.arc_heap().allocated_bytes(), 0);
+    assert_eq!(vm.frame_arena().used(), 0);
+
+    // Second run on the same VM after reset must succeed cleanly with zero leaked state.
+    vm.reset();
+    assert_eq!(vm.run(ok_pc), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(77));
+    assert_eq!(vm.arc_heap().live_count(), 0);
+    assert_eq!(vm.arc_heap().allocated_bytes(), 0);
+    assert_eq!(vm.frame_arena().used(), 0);
+}
+
+#[test]
+fn load_store_field_rejects_heap_string_and_array_ops_reject_map() {
+    let mut constants = Vec::new();
+    let s = "immutable_heap_string_1234567890";
+    constants.push(s.len() as u64);
+    for chunk in s.as_bytes().chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        constants.push(u64::from_le_bytes(word));
+    }
+
+    // LoadField / StoreField on ARC_KIND_STRING must trap OOB.
+    let load_str_field = Module::new(
+        vec![],
+        constants.clone(),
+        vec![ad(LoadStr, 0, 0), abc(LoadField, 2, 0, 0), halt()],
+    );
+    let mut vm1 = Vm::new(&load_str_field);
+    assert_eq!(vm1.run(0), VmStatus::TrapOob);
+
+    let store_str_field = Module::new(
+        vec![],
+        constants,
+        vec![ad(LoadStr, 0, 0), imm(2, 99), abc(StoreField, 2, 0, 0), halt()],
+    );
+    let mut vm2 = Vm::new(&store_str_field);
+    assert_eq!(vm2.run(0), VmStatus::TrapOob);
+
+    // ArrayLoad / ArrayStore / ArraySlice on ARC_KIND_MAP must trap OOB.
+    run_code(
+        vec![abc(MapNew, 0, 0, 1), imm(1, 0), abc(ArrayLoad, 2, 0, 1), abc(Nop, 1, 0, 0), halt()],
+        VmStatus::TrapOob,
+    );
+    run_code(
+        vec![
+            abc(MapNew, 0, 0, 1),
+            imm(1, 0),
+            imm(2, 42),
+            abc(ArrayStore, 0, 1, 2),
+            abc(Nop, 1, 0, 0),
+            halt(),
+        ],
+        VmStatus::TrapOob,
+    );
+    run_code(
+        vec![
+            abc(MapNew, 0, 0, 1),
+            imm(1, 0),
+            imm(2, 1),
+            abc(ArraySlice, 3, 0, 1),
+            abc(Nop, 2, 0, 0),
+            halt(),
+        ],
+        VmStatus::TrapOob,
+    );
+}
+
+#[test]
+fn arc_refcount_saturates_to_immortal_and_guards_underflow() {
+    let mut heap = lunaria_vm::ArcHeap::new();
+    let ptr = heap.try_alloc_zeroed(16).expect("alloc");
+    unsafe {
+        (*ptr).rc = u32::MAX;
+    }
+    heap.rc_inc(ptr);
+    unsafe {
+        assert_eq!((*ptr).rc, u32::MAX);
+        assert_ne!((*ptr).flags & ARC_FLAG_IMMORTAL, 0);
+    }
+    heap.rc_dec(ptr);
+    assert_eq!(heap.live_count(), 1, "immortal object must not be freed on rc_dec");
+
+    // Underflow guard: rc == 0 must not wrap to u32::MAX.
+    let ptr2 = heap.try_alloc_zeroed(16).expect("alloc2");
+    unsafe {
+        (*ptr2).rc = 0;
+    }
+    heap.rc_dec(ptr2);
+    unsafe {
+        assert_eq!((*ptr2).rc, 0);
+    }
+    assert_eq!(heap.live_count(), 2);
+}
+
+#[test]
+fn host_fn_returning_status_yielded_is_rejected() {
+    let mut host = HostRegistry::new();
+    host.register("bad_yield", |_| Err(STATUS_YIELDED));
+    let mut module = Module::new(vec![], vec![], vec![ad(CallHost, 0, 0), halt()]);
+    module.host_imports.push("bad_yield".to_owned());
+    let mut vm = Vm::new(&module);
+    vm.bind_hosts(&host).unwrap();
+    assert_eq!(vm.run(0), VmStatus::TrapOob);
 }

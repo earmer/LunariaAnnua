@@ -380,17 +380,24 @@ OP_BEGIN(OP_CALL_HOST, op_call_host)
 
     uint32_t status = ctx->host_fns[fn_id](ctx, ctx->base_offset + (uint32_t)a);
     if (LUNARIA_UNLIKELY(status != STATUS_OK)) {
+        uint32_t final_status = (status == STATUS_YIELDED) ? STATUS_TRAP_OOB : status;
         ctx->pc_idx = (uint32_t)(pc - ctx->code_base);
-        ctx->status = status;
-        return status;
+        ctx->status = final_status;
+        return final_status;
     }
 
     /* Re-anchor after host call */
-    if (LUNARIA_UNLIKELY(ctx->pc_idx >= ctx->code_len || ctx->base_offset > ctx->regs_cap)) {
+    if (LUNARIA_UNLIKELY(ctx->pc_idx >= ctx->code_len ||
+                         ctx->base_offset > ctx->regs_cap ||
+                         ctx->frame_count > ctx->frames_cap)) {
         ctx->status = STATUS_TRAP_OOB;
         return STATUS_TRAP_OOB;
     }
 #if LUNARIA_FAST_PATH
+    if (LUNARIA_UNLIKELY(ctx->regs_cap < FAST_PATH_REG_WINDOW ||
+                         ctx->base_offset > ctx->regs_cap - FAST_PATH_REG_WINDOW)) {
+        return lunaria_vm_run_checked(ctx);
+    }
     fp = (ctx->frame_count != 0u) ? rebuild_fast_from_call_frames(ctx) : ctx->frames_base;
 #else
     code_end = ctx->code_base + ctx->code_len;
@@ -609,7 +616,7 @@ OP_BEGIN(OP_ARRAY_PUSH, op_array_push)
     DISPATCH_NEXT();
 OP_END()
 
-#define ARRAY_ACCESS(op_enum, fn_name, transfer)                                   \
+#define ARRAY_ACCESS(op_enum, fn_name, allow_map, transfer)                        \
     OP_BEGIN(op_enum, fn_name)                                                     \
     if (LUNARIA_UNLIKELY(pc + 1 >= CODE_END_PTR)) {                                \
         TRAP_OOB();                                                                \
@@ -622,6 +629,19 @@ OP_END()
     if (LUNARIA_UNLIKELY(width == 0u)) {                                           \
         TRAP_OOB();                                                                \
     }                                                                              \
+    if ((allow_map) && !slice && base[b] != 0u &&                                  \
+        ((const ArcHeader *)(uintptr_t)base[b])->kind == ARC_KIND_MAP) {           \
+        const ArcMap *m = (const ArcMap *)(uintptr_t)base[b];                      \
+        uint64_t cap = (m->ctrl != NULL) ? ((uint64_t)m->cap_mask + 1u) : 0u;      \
+        if (LUNARIA_UNLIKELY(m->ctrl == NULL || base[c] >= cap ||                  \
+                             (m->ctrl[base[c]] & MAP_CTRL_OCCUPIED_BIT) == 0u ||   \
+                             (unsigned)offset + width > m->entry_stride)) {        \
+            TRAP_OOB();                                                            \
+        }                                                                          \
+        uint64_t *element = m->entries + (size_t)base[c] * m->entry_stride + offset; \
+        transfer;                                                                  \
+        DISPATCH_TO(pc + 2);                                                       \
+    }                                                                              \
     ArrayBuffer buffer;                                                            \
     uint32_t start, len;                                                           \
     if (LUNARIA_UNLIKELY(!array_view(ctx, &base[b], slice, &buffer, &start, &len) || \
@@ -633,8 +653,8 @@ OP_END()
     DISPATCH_TO(pc + 2);                                                           \
     OP_END()
 
-ARRAY_ACCESS(OP_ARRAY_LOAD, op_array_load, memcpy(&base[a], element, width * sizeof(uint64_t)))
-ARRAY_ACCESS(OP_ARRAY_STORE, op_array_store, memcpy(element, &base[a], width * sizeof(uint64_t)))
+ARRAY_ACCESS(OP_ARRAY_LOAD, op_array_load, 1, memcpy(&base[a], element, width * sizeof(uint64_t)))
+ARRAY_ACCESS(OP_ARRAY_STORE, op_array_store, 0, memcpy(element, &base[a], width * sizeof(uint64_t)))
 
 OP_BEGIN(OP_ARRAY_LEN, op_array_len)
     uint32_t insn = *pc;
@@ -728,8 +748,8 @@ OP_BEGIN(OP_MAP_FIND, op_map_find)
                 TRAP_OOB();
             }
             if (m->ctrl != NULL && m->len > 0u) {
-                uint32_t cap = m->cap_mask + 1u;
-                for (uint32_t i = 0u; i < cap; i++) {
+                uint64_t cap = (uint64_t)m->cap_mask + 1u;
+                for (uint64_t i = 0u; i < cap; i++) {
                     CHARGE_FUEL(1u);
                     if ((m->ctrl[i] & MAP_CTRL_OCCUPIED_BIT) != 0u &&
                         lunaria_rt_str_eq(ctx, m->entries + (size_t)i * m->entry_stride, &base[c])) {
@@ -1047,12 +1067,12 @@ OP_BEGIN(OP_MAP_NEXT, op_map_next)
         const ArcMap *m = (const ArcMap *)hdr;
         uint64_t result = UINT64_MAX;
         if (m->ctrl != NULL && m->len > 0u) {
-            uint32_t cap = m->cap_mask + 1u;
-            if (cursor < (uint64_t)cap) {
-                for (uint32_t i = (uint32_t)cursor; i < cap; i++) {
+            uint64_t cap = (uint64_t)m->cap_mask + 1u;
+            if (cursor < cap) {
+                for (uint64_t i = cursor; i < cap; i++) {
                     CHARGE_FUEL(1u);
                     if ((m->ctrl[i] & MAP_CTRL_OCCUPIED_BIT) != 0u) {
-                        result = (uint64_t)i;
+                        result = i;
                         break;
                     }
                 }

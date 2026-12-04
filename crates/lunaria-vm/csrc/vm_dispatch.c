@@ -69,12 +69,16 @@ static inline int is_arc_bytes_kind(uint8_t kind) {
 
 static inline void arc_retain_raw(ArcHeader *h) {
     if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
-        h->rc += 1u;
+        if (h->rc == UINT32_MAX) {
+            h->flags |= ARC_FLAG_IMMORTAL;
+        } else {
+            h->rc += 1u;
+        }
     }
 }
 
 static inline void arc_release_raw(VmContext *ctx, ArcHeader *h) {
-    if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL)) {
+    if (h != NULL && !(h->flags & ARC_FLAG_IMMORTAL) && h->rc > 0u) {
         if (--h->rc == 0u) {
             lunaria_rt_arc_drop(ctx, h);
         }
@@ -133,8 +137,9 @@ static inline uint64_t map_find_u64_slot(const ArcMap *m, uint64_t key) {
 
 /* Fast-path u64 insert/update when load factor permits; returns 0 to fall back to Rust rehash. */
 static inline int map_try_insert_u64_fast(ArcMap *m, uint64_t key, const uint64_t *val) {
-    uint32_t cap = (m->ctrl != NULL) ? (m->cap_mask + 1u) : 0u;
-    if (LUNARIA_UNLIKELY(cap == 0u || (m->len + m->tombstones + 1u) * 8u >= cap * 7u)) {
+    uint64_t cap = (m->ctrl != NULL) ? ((uint64_t)m->cap_mask + 1u) : 0u;
+    uint64_t used = (uint64_t)m->len + (uint64_t)m->tombstones + 1u;
+    if (LUNARIA_UNLIKELY(cap == 0u || used * 8u >= cap * 7u)) {
         return 0;
     }
     uint8_t tag;
@@ -251,11 +256,6 @@ static inline int array_view(VmContext *ctx, const uint64_t *reg, unsigned slice
             buffer->slots = arr->data;
             buffer->len = arr->len;
             buffer->width = arr->elem_width;
-        } else if (hdr->kind == ARC_KIND_MAP) {
-            const ArcMap *m = (const ArcMap *)hdr;
-            buffer->slots = m->entries;
-            buffer->len = (m->ctrl != NULL) ? (m->cap_mask + 1u) : 0u;
-            buffer->width = m->entry_stride;
         } else {
             return 0;
         }
