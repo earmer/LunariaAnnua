@@ -104,13 +104,13 @@ pub fn diff_three_way(src: &str) -> DiffOutcome {
         }
     };
 
-    if no_opt.status == VmStatus::Ok && no_opt.arc_live != 0 {
+    if no_opt.status != VmStatus::Yielded && no_opt.arc_live != 0 {
         return DiffOutcome::ArcLeak {
             optimize: false,
             live_count: no_opt.arc_live,
         };
     }
-    if opt.status == VmStatus::Ok && opt.arc_live != 0 {
+    if opt.status != VmStatus::Yielded && opt.arc_live != 0 {
         return DiffOutcome::ArcLeak {
             optimize: true,
             live_count: opt.arc_live,
@@ -452,5 +452,33 @@ fn check_core_type(ty: &Type) -> Result<(), String> {
             check_core_type(v)
         }
         _ => Ok(()),
+    }
+}
+
+/// The intended terminal outcome of a generated CORE program.
+#[derive(Clone, Copy, Debug)]
+pub enum ExpectedOutcome {
+    Ok,
+    Trap(TrapKind),
+}
+
+impl ExpectedOutcome {
+    pub fn matches(self, outcome: &DiffOutcome) -> bool {
+        match (self, outcome) {
+            (
+                Self::Ok,
+                DiffOutcome::AgreeOk {
+                    ..
+                },
+            ) => true,
+            (
+                Self::Trap(expected),
+                DiffOutcome::AgreeTrap {
+                    oracle,
+                    ..
+                },
+            ) => !matches!(oracle, TrapKind::Fuel | TrapKind::StackOverflow) && expected == *oracle,
+            _ => false,
+        }
     }
 }

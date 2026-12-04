@@ -1,3 +1,4 @@
+mod lunasmith;
 mod oracle;
 
 use oracle::{DiffOutcome, OracleOutcome, TrapKind, diff_three_way, run_oracle};
@@ -952,7 +953,11 @@ fn oracle_rejects_non_core_and_guards_fuel_stack() {
 
 #[test]
 fn trap_with_live_arc_objects() {
-    assert_three_way(
+    fn assert_trap(src: &str) {
+        let outcome = diff_three_way(src);
+        assert!(oracle::ExpectedOutcome::Trap(TrapKind::TrapOob).matches(&outcome), "{outcome:?}");
+    }
+    assert_trap(
         r#"
 pub fn main() -> i64
     let s = "heap_allocated_string_longer_than_sso_buffer_1234567890"
@@ -961,7 +966,7 @@ pub fn main() -> i64
 end
 "#,
     );
-    assert_three_way(
+    assert_trap(
         r#"
 ref struct Node
     x: i64
@@ -1278,4 +1283,67 @@ end
 "#,
     );
     assert!(matches!(outcome, DiffOutcome::AgreeOk { .. }), "{outcome:?}");
+}
+
+#[test]
+fn map_item_overwrite_does_not_leak() {
+    assert_three_way(
+        r#"
+struct Item
+    label: str
+    tag: i64
+end
+
+pub fn main() -> i64
+    var mi: [i64]Item = {1 = Item{ label = "initial heap " + "item one", tag = 1 }}
+    var ms: [str]Item = {"k" = Item{ label = "initial str-key " + "item one", tag = 2 }}
+    var acc: i64 = 0
+    for i in 0..4 do
+        let a = Item{ label = "updated int-key " + "heap string", tag = i + 10 }
+        let b = Item{ label = "updated str-key " + "heap string", tag = i + 20 }
+        mi[1] = a
+        ms["k"] = b
+        acc += mi[1].label.len + mi[1].tag + ms["k"].label.len + ms["k"].tag
+    end
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn map_get_coalesce_str_sso_and_heap() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var mi: [i64]str = {
+        1 = "sso",
+        2 = "heap string " + "stored in int map"
+    }
+    var ms: [str]str = {
+        "a" = "ok",
+        "b" = "heap string " + "stored in str map"
+    }
+    let h1 = mi.get(1) ?? "fallback"
+    let h2 = mi.get(2) ?? ("heap " + "fallback value")
+    let m1 = mi.get(99) ?? "miss-sso"
+    let m2 = mi.get(98) ?? ("miss heap " + "fallback str")
+
+    let sh1 = ms.get("a") ?? "fallback"
+    let sh2 = ms.get("b") ?? ("heap " + "fallback value")
+    let sm1 = ms.get("z") ?? "miss-sso"
+    let sm2 = ms.get("y") ?? ("miss heap " + "fallback str")
+
+    // Mutate and overwrite maps while previously coalesced strings are still live.
+    mi[1] = "overwritten " + "heap string 1"
+    mi[2] = "x"
+    ms["a"] = "overwritten " + "heap string 2"
+    ms["b"] = "y"
+
+    return h1.len + h2.len + m1.len + m2.len
+        + sh1.len + sh2.len + sm1.len + sm2.len
+        + mi[1].len + mi[2].len + ms["a"].len + ms["b"].len
+end
+"#,
+    );
 }
