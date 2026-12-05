@@ -426,14 +426,16 @@ impl<'a> Lowerer<'a> {
                 },
             );
         }
+        let one = self.func.push_inst(step_bb, Some(SemType::I64), SemOp::ConstI64(1)).1.unwrap();
         let next_iv = self
             .func
             .push_inst(
                 step_bb,
                 Some(SemType::I64),
-                SemOp::AddI64Imm {
+                SemOp::BinOp {
+                    op: BinOp::Add,
                     lhs: iv_param,
-                    imm: 1,
+                    rhs: one,
                 },
             )
             .1

@@ -7,6 +7,7 @@ pub mod sem_arc;
 pub mod sem_cfg;
 
 pub use sem_arc::pass_sem_arc;
+pub use sem_cfg::prune_unreachable_blocks;
 
 use super::IrFunc;
 

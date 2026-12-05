@@ -4,7 +4,7 @@
 //! Function arguments borrow by default; block parameters are uniformly **Owned** at
 //! their defining block, acquired on incoming edges.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::sem_cfg::SemDomTree;
 use crate::ir::sem::{SemFunc, SemInst, SemOp, SemStructTable, SemTerminator};
@@ -163,22 +163,23 @@ fn compute_backward_liveness(
     func: &SemFunc,
     dom: &SemDomTree,
     alias_parents: &[Vec<ValId>],
-) -> Vec<HashSet<ValId>> {
+) -> Vec<BTreeSet<ValId>> {
     let num_blocks = func.blocks.len();
-    let mut defs: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
-    let mut uses: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    let mut defs: Vec<BTreeSet<ValId>> = vec![BTreeSet::new(); num_blocks];
+    let mut uses: Vec<BTreeSet<ValId>> = vec![BTreeSet::new(); num_blocks];
 
-    let record_use = |v: ValId, b: usize, defs: &[HashSet<ValId>], uses: &mut [HashSet<ValId>]| {
-        let mut stack = vec![v];
-        while let Some(cur) = stack.pop() {
-            if !defs[b].contains(&cur) {
-                uses[b].insert(cur);
+    let record_use =
+        |v: ValId, b: usize, defs: &[BTreeSet<ValId>], uses: &mut [BTreeSet<ValId>]| {
+            let mut stack = vec![v];
+            while let Some(cur) = stack.pop() {
+                if !defs[b].contains(&cur) {
+                    uses[b].insert(cur);
+                }
+                for &parent in &alias_parents[cur.0 as usize] {
+                    stack.push(parent);
+                }
             }
-            for &parent in &alias_parents[cur.0 as usize] {
-                stack.push(parent);
-            }
-        }
-    };
+        };
 
     for (b, block) in func.blocks.iter().enumerate() {
         for &p in &block.params {
@@ -194,7 +195,7 @@ fn compute_backward_liveness(
         block.term.for_each_use(|v| record_use(v, b, &defs, &mut uses));
     }
 
-    let mut live_in: Vec<HashSet<ValId>> = vec![HashSet::new(); num_blocks];
+    let mut live_in: Vec<BTreeSet<ValId>> = vec![BTreeSet::new(); num_blocks];
     let mut changed = true;
     while changed {
         changed = false;
@@ -237,13 +238,13 @@ fn drop_dead_in_blocks(
     dom: &SemDomTree,
     owned: &[(ValId, BlockId)],
     alias_parents: &[Vec<ValId>],
-    live_in: &[HashSet<ValId>],
-) -> Vec<HashSet<ValId>> {
-    let mut early_dropped = vec![HashSet::new(); func.blocks.len()];
+    live_in: &[BTreeSet<ValId>],
+) -> Vec<BTreeSet<ValId>> {
+    let mut early_dropped = vec![BTreeSet::new(); func.blocks.len()];
 
     for &bb in &dom.rpo {
         let b = bb.0 as usize;
-        let mut live_out = HashSet::new();
+        let mut live_out = BTreeSet::new();
         for succ in func.blocks[b].term.successors() {
             live_out.extend(live_in[succ.0 as usize].iter().copied());
         }
@@ -256,7 +257,7 @@ fn drop_dead_in_blocks(
             }
         });
 
-        let mut last_pos: HashMap<ValId, Option<usize>> = HashMap::new();
+        let mut last_pos: BTreeMap<ValId, Option<usize>> = BTreeMap::new();
         for &(o, def_bb) in owned {
             let alive = bb == def_bb || live_in[b].contains(&o);
             if alive && dom.dominates(def_bb, bb) && !live_out.contains(&o) {
@@ -319,8 +320,8 @@ fn insert_frontier_ops(
     dom: &SemDomTree,
     needs_arc: &[bool],
     owned: &[(ValId, BlockId)],
-    live_in: &[HashSet<ValId>],
-    early_dropped: &[HashSet<ValId>],
+    live_in: &[BTreeSet<ValId>],
+    early_dropped: &[BTreeSet<ValId>],
 ) {
     let mut is_owned = vec![false; func.val_types.len()];
     for &(v, _) in owned {
@@ -329,7 +330,7 @@ fn insert_frontier_ops(
 
     let edge_ops = |bb: BlockId, target: Option<BlockId>, args: &[ValId]| -> Vec<SemOp> {
         let live_at_target = |v: ValId| target.is_some_and(|t| live_in[t.0 as usize].contains(&v));
-        let mut moved = HashSet::new();
+        let mut moved = BTreeSet::new();
         let mut ops = Vec::new();
 
         for &v in args {
@@ -354,7 +355,7 @@ fn insert_frontier_ops(
 
         debug_assert!(
             {
-                let mut drops = HashSet::new();
+                let mut drops = BTreeSet::new();
                 ops.iter().all(|op| !matches!(op, SemOp::DropVal(v) if !drops.insert(*v)))
             },
             "duplicate DropVal on edge from bb{}",

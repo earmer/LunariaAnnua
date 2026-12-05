@@ -161,6 +161,7 @@ pub fn generate_module_spanned_with_options(
                 format!("unsupported construct in `{}`", finfo.name),
             ));
         };
+        opt::prune_unreachable_blocks(&mut sem_func);
         #[cfg(any(debug_assertions, test))]
         crate::ir::verify::verify_ir(&sem_func, &structs).map_err(|msg| {
             LowerError::at(
@@ -169,8 +170,8 @@ pub fn generate_module_spanned_with_options(
                 format!("verify_ir after lowering `{}`: {msg}", finfo.name),
             )
         })?;
-        sem_func.recompute_preds();
         opt::pass_sem_arc(&mut sem_func, &structs);
+        sem_func.recompute_preds();
         #[cfg(any(debug_assertions, test))]
         crate::ir::verify::verify_ir(&sem_func, &structs).map_err(|msg| {
             LowerError::at(
@@ -182,6 +183,14 @@ pub fn generate_module_spanned_with_options(
         let mut ir_func = crate::ir::expand::expand_slots(&sem_func, &structs)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
         opt::finalize_flat_ir(&mut ir_func);
+        #[cfg(any(debug_assertions, test))]
+        crate::ir::verify::verify_flat_ir(&ir_func).map_err(|msg| {
+            LowerError::at(
+                finfo.module,
+                finfo.span,
+                format!("verify_flat_ir `{}`: {msg}", finfo.name),
+            )
+        })?;
         let ra = regalloc::allocate_regs(&ir_func)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
         let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots()).sum();

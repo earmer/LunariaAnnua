@@ -4,7 +4,7 @@ use lunaria_syntax::{AstId, AstNode, AstRange, BinOp};
 
 use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::ir::sem::{SemOp, SemType};
+use crate::ir::sem::{SemOp, SemType, SliceRange};
 use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
@@ -108,9 +108,8 @@ impl<'a> Lowerer<'a> {
                 Some(slice_sem),
                 SemOp::ArrSlice {
                     arr,
-                    lo: None,
-                    hi: None,
-                    flags: 4,
+                    from_slice: false,
+                    range: SliceRange::Full,
                 },
             )
             .1
@@ -124,22 +123,22 @@ impl<'a> Lowerer<'a> {
         index: AstId,
     ) -> Result<Option<LoweredVal>, String> {
         // Slice creation (`a[lo..hi]`, `a[lo..=hi]`, `a[..]`)
-        let slice_flags = match *self.module.arena.get(index) {
-            AstNode::FullRange => Some((4u8, None)),
+        let slice_range = match *self.module.arena.get(index) {
+            AstNode::FullRange => Some((false, None)),
             AstNode::Binary {
                 op: BinOp::Range,
                 lhs,
                 rhs,
-            } => Some((0u8, Some((lhs, rhs)))),
+            } => Some((false, Some((lhs, rhs)))),
             AstNode::Binary {
                 op: BinOp::RangeInclusive,
                 lhs,
                 rhs,
-            } => Some((2u8, Some((lhs, rhs)))),
+            } => Some((true, Some((lhs, rhs)))),
             _ => None,
         };
-        if let Some((base_flags, bounds)) = slice_flags {
-            return self.lower_slice_creation(object, base_flags, bounds);
+        if let Some((inclusive, bounds)) = slice_range {
+            return self.lower_slice_creation(object, inclusive, bounds);
         }
 
         if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
@@ -179,11 +178,11 @@ impl<'a> Lowerer<'a> {
     fn lower_slice_creation(
         &mut self,
         object: AstId,
-        base_flags: u8,
+        inclusive: bool,
         bounds: Option<(AstId, AstId)>,
     ) -> Result<Option<LoweredVal>, String> {
         let obj_ty = self.expr_type(object);
-        let (is_slice, elem_ty) = match obj_ty {
+        let (from_slice, elem_ty) = match obj_ty {
             Type::DynArray(elem) => (false, *elem),
             Type::Slice(elem) => (true, *elem),
             _ => return Ok(None),
@@ -191,16 +190,27 @@ impl<'a> Lowerer<'a> {
         let Some(arr) = self.lower_scalar(object)? else {
             return Ok(None);
         };
-        let (lo, hi) = if let Some((l_ast, h_ast)) = bounds {
+        let range = if let Some((l_ast, h_ast)) = bounds {
             if !self.expr_type(l_ast).is_int() || !self.expr_type(h_ast).is_int() {
                 return Err("array indices and slice endpoints must be integers".into());
             }
-            let (Some(l), Some(h)) = (self.lower_scalar(l_ast)?, self.lower_scalar(h_ast)?) else {
+            let (Some(lo), Some(hi)) = (self.lower_scalar(l_ast)?, self.lower_scalar(h_ast)?)
+            else {
                 return Ok(None);
             };
-            (Some(l), Some(h))
+            if inclusive {
+                SliceRange::Inclusive {
+                    lo,
+                    hi,
+                }
+            } else {
+                SliceRange::Exclusive {
+                    lo,
+                    hi,
+                }
+            }
         } else {
-            (None, None)
+            SliceRange::Full
         };
         let Some(elem_sem) = lower_type(&elem_ty) else {
             return Ok(None);
@@ -213,9 +223,8 @@ impl<'a> Lowerer<'a> {
                 Some(slice_sem),
                 SemOp::ArrSlice {
                     arr,
-                    lo,
-                    hi,
-                    flags: base_flags | u8::from(is_slice),
+                    from_slice,
+                    range,
                 },
             )
             .1

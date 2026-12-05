@@ -153,10 +153,6 @@ pub enum InstOp {
         is_float: bool,
         is_unsigned: bool,
     },
-    AddI64Imm {
-        lhs: ValId,
-        imm: i8,
-    },
     Neg {
         val: ValId,
         is_float: bool,
@@ -518,10 +514,6 @@ macro_rules! visit_inst_uses {
             }
             | InstOp::Nop => {}
             InstOp::Copy(v)
-            | InstOp::AddI64Imm {
-                lhs: v,
-                ..
-            }
             | InstOp::Neg {
                 val: v,
                 ..

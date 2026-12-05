@@ -1,7 +1,7 @@
 //! Shared CFG/SSA analysis and rewrite primitives for [`SemFunc`] passes:
 //! Cooper-Harvey-Kennedy dominator tree, copy-chain resolution, and value substitution.
 
-use crate::ir::sem::{SemFunc, SemOp};
+use crate::ir::sem::{SemFunc, SemOp, SemTerminator};
 use crate::ir::{BlockId, DEF_PARAM, ValId};
 
 /// Dominator tree over [`SemFunc`] computed via the Cooper-Harvey-Kennedy iterative algorithm.
@@ -128,4 +128,42 @@ pub fn rewrite_all_uses(func: &mut SemFunc, from: ValId, to: ValId) {
             }
         });
     }
+}
+
+/// Removes blocks unreachable from `BlockId(0)`, remaps `BlockId`s in RPO order,
+/// and recomputes predecessor lists.
+pub fn prune_unreachable_blocks(func: &mut SemFunc) {
+    let rpo = func.rpo();
+    if rpo.len() < func.blocks.len() && !rpo.is_empty() {
+        let mut remap = vec![None; func.blocks.len()];
+        for (new_idx, &old_bb) in rpo.iter().enumerate() {
+            remap[old_bb.0 as usize] = Some(BlockId(new_idx as u32));
+        }
+        let mut old_blocks: Vec<Option<_>> = func.blocks.drain(..).map(Some).collect();
+        for &old_bb in &rpo {
+            let mut blk = old_blocks[old_bb.0 as usize].take().expect("rpo block");
+            match &mut blk.term {
+                SemTerminator::Jump {
+                    target,
+                    ..
+                } => {
+                    *target = remap[target.0 as usize].expect("reachable target");
+                }
+                SemTerminator::Branch {
+                    then_bb,
+                    else_bb,
+                    ..
+                } => {
+                    *then_bb = remap[then_bb.0 as usize].expect("reachable then_bb");
+                    *else_bb = remap[else_bb.0 as usize].expect("reachable else_bb");
+                }
+                SemTerminator::Return {
+                    ..
+                }
+                | SemTerminator::Unreachable => {}
+            }
+            func.blocks.push(blk);
+        }
+    }
+    func.recompute_preds();
 }

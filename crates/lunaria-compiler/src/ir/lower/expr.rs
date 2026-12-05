@@ -515,27 +515,6 @@ impl<'a> Lowerer<'a> {
                 .1
                 .map(|v| LoweredVal::new(v, Type::Bool)));
         }
-        if op == BinOp::Add
-            && !lty.is_float()
-            && !is_unsigned
-            && self.func.val_types[l.0 as usize] == SemType::I64
-            && let AstNode::IntLit(k) = *self.module.arena.get(rhs)
-            && let Ok(imm) = i8::try_from(k)
-        {
-            let res_ty = self.expr_type(expr_id);
-            return Ok(self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(SemType::I64),
-                    SemOp::AddI64Imm {
-                        lhs: l,
-                        imm,
-                    },
-                )
-                .1
-                .map(|v| LoweredVal::new(v, res_ty)));
-        }
         let res_ty = self.expr_type(expr_id);
         let Some(sem_ty) = lower_type(&res_ty) else {
             return Err(format!("cannot lower binary expression result type `{res_ty}`"));

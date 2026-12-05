@@ -948,3 +948,48 @@ end
 "#;
     assert_eq!(run_source(src), 55);
 }
+
+#[test]
+fn phase4_lbc_compilation_is_byte_deterministic() {
+    let src = r#"
+struct Item
+    name: str
+    score: i64
+end
+enum Mode
+    Fast
+    Safe
+end
+fn process(items: [..]Item, mode: Mode) -> i64
+    var m: [str]i64 = nil
+    for item in items do
+        let prev = m.get(item.name) ?? 0
+        m[item.name] = prev + item.score
+    end
+    var total: i64 = 0
+    for k, v in m do
+        match mode
+            case Mode.Fast => total += v + k.len
+            case Mode.Safe => total += v
+        end
+    end
+    return total
+end
+pub fn main() -> i64
+    var items: [..]Item = nil
+    items.push(Item{ name = "alpha", score = 10 })
+    items.push(Item{ name = "beta", score = 20 })
+    items.push(Item{ name = "alpha", score = 5 })
+    return process(items, Mode.Fast)
+end
+"#;
+    let baseline =
+        lunaria_compiler::compile_source("det_test", src).expect("compile_source").module.encode();
+    for _ in 0..9 {
+        let bytes = lunaria_compiler::compile_source("det_test", src)
+            .expect("compile_source")
+            .module
+            .encode();
+        assert_eq!(bytes, baseline, "compiled .lbc bytecode must be byte-deterministic");
+    }
+}

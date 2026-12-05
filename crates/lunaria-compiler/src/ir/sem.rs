@@ -63,6 +63,52 @@ impl SemType {
     }
 }
 
+/// Explicit cast kinds between semantic scalar types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemCastKind {
+    I64ToF64,
+    U64ToF64,
+    F64ToI64,
+    F64ToU64,
+    TruncI32,
+    TruncU8,
+    F64ToF32,
+    IntToBool,
+    F64ToBool,
+    IntBitcast,
+}
+
+impl SemCastKind {
+    pub const fn opcode_kind(self) -> Option<u8> {
+        match self {
+            Self::I64ToF64 => Some(0),
+            Self::U64ToF64 => Some(1),
+            Self::F64ToI64 => Some(2),
+            Self::F64ToU64 => Some(3),
+            Self::TruncI32 => Some(4),
+            Self::TruncU8 => Some(5),
+            Self::F64ToF32 => Some(6),
+            Self::IntToBool => Some(7),
+            Self::F64ToBool => Some(8),
+            Self::IntBitcast => None,
+        }
+    }
+}
+
+/// Range specification for `SemOp::ArrSlice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SliceRange {
+    Full,
+    Exclusive {
+        lo: ValId,
+        hi: ValId,
+    },
+    Inclusive {
+        lo: ValId,
+        hi: ValId,
+    },
+}
+
 /// Typed semantic SSA instruction operation.
 #[derive(Clone, Debug)]
 pub enum SemOp {
@@ -70,17 +116,13 @@ pub enum SemOp {
     ConstU64(u64),
     ConstF64(u64),
     ConstBool(bool),
-    ConstNull,
+    ConstNull(SemType),
     Copy(ValId),
 
     BinOp {
         op: BinOp,
         lhs: ValId,
         rhs: ValId,
-    },
-    AddI64Imm {
-        lhs: ValId,
-        imm: i8,
     },
     Neg {
         val: ValId,
@@ -89,7 +131,7 @@ pub enum SemOp {
     Not(ValId),
     Cast {
         val: ValId,
-        kind: u8,
+        kind: SemCastKind,
     },
     Cmp {
         op: CmpOp,
@@ -164,9 +206,8 @@ pub enum SemOp {
     },
     ArrSlice {
         arr: ValId,
-        lo: Option<ValId>,
-        hi: Option<ValId>,
-        flags: u8,
+        from_slice: bool,
+        range: SliceRange,
     },
 
     // --- Maps ---
@@ -246,7 +287,7 @@ macro_rules! visit_sem_uses {
             | SemOp::ConstU64(_)
             | SemOp::ConstF64(_)
             | SemOp::ConstBool(_)
-            | SemOp::ConstNull
+            | SemOp::ConstNull(_)
             | SemOp::OptNone
             | SemOp::ArrNew {
                 ..
@@ -259,10 +300,6 @@ macro_rules! visit_sem_uses {
             }
             | SemOp::Nop => {}
             SemOp::Copy(v)
-            | SemOp::AddI64Imm {
-                lhs: v,
-                ..
-            }
             | SemOp::Neg {
                 val: v,
             }
@@ -383,16 +420,23 @@ macro_rules! visit_sem_uses {
             }
             SemOp::ArrSlice {
                 arr,
-                lo,
-                hi,
+                range,
                 ..
             } => {
                 ($f)(arr);
-                if let Some(l) = lo {
-                    ($f)(l);
-                }
-                if let Some(h) = hi {
-                    ($f)(h);
+                match range {
+                    SliceRange::Full => {}
+                    SliceRange::Exclusive {
+                        lo,
+                        hi,
+                    }
+                    | SliceRange::Inclusive {
+                        lo,
+                        hi,
+                    } => {
+                        ($f)(lo);
+                        ($f)(hi);
+                    }
                 }
             }
             SemOp::StructMake {

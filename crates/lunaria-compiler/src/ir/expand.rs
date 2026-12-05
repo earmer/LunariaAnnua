@@ -1,7 +1,9 @@
 //! Slot expansion: lowers [`SemFunc`] (1 logical value = 1 `ValId`) into
 //! [`IrFunc`] (flat multi-slot SSA IR with explicit `Retain`/`Release`/`StrRetain`/`StrRelease`).
 
-use crate::ir::sem::{SemFunc, SemOp, SemStructTable, SemTerminator, SemType};
+use crate::ir::sem::{
+    SemCastKind, SemFunc, SemOp, SemStructTable, SemTerminator, SemType, SliceRange,
+};
 use crate::ir::{BlockId, CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, Terminator, ValId};
 use crate::types::{ModuleId, TypeDefId};
 
@@ -203,6 +205,28 @@ pub fn expand_drop(
     emit_arc_op(ir, bb, ty, slots, structs, false);
 }
 
+fn emit_arc_overwrite(
+    ir: &mut IrFunc,
+    bb: BlockId,
+    ty: &SemType,
+    new_slots: &[ValId],
+    structs: &SemStructTable,
+    load_old: impl FnOnce(&mut IrFunc, &[IrType]) -> Vec<ValId>,
+    store_new: impl FnOnce(&mut IrFunc),
+) {
+    let old_slots = if ty.needs_arc(structs) {
+        expand_retain(ir, bb, ty, new_slots, structs);
+        let ir_tys = slot_ir_types(ty, structs);
+        Some(load_old(ir, &ir_tys))
+    } else {
+        None
+    };
+    store_new(ir);
+    if let Some(old) = old_slots {
+        expand_drop(ir, bb, ty, &old, structs);
+    }
+}
+
 fn struct_field_slot_range(
     structs: &SemStructTable,
     def: TypeDefId,
@@ -215,7 +239,9 @@ fn struct_field_slot_range(
     for f in &s.fields[..field_idx] {
         off += slot_ir_types(f, structs).len();
     }
-    Ok((off as u8, fty))
+    let off_u8 =
+        u8::try_from(off).map_err(|_| format!("struct {def:?} field offset exceeds u8::MAX"))?;
+    Ok((off_u8, fty))
 }
 
 fn resolve_elem_field_path<'a>(
@@ -462,19 +488,11 @@ fn expand_inst(
         SemOp::ConstBool(b) => {
             Ok(vec![ir.push_inst(bb, Some(IrType::Bool), InstOp::ConstBool(*b)).1.unwrap()])
         }
-        SemOp::ConstNull => {
-            let ir_tys = res_ty.map(|t| slot_ir_types(t, structs)).unwrap_or_default();
+        SemOp::ConstNull(ty) => {
+            let ir_tys = slot_ir_types(ty, structs);
             Ok(emit_const_zero_slots(ir, bb, &ir_tys))
         }
-        SemOp::Copy(v) => {
-            let vty = &sem.val_types[v.0 as usize];
-            let ir_tys = slot_ir_types(vty, structs);
-            Ok(val_map[v.0 as usize]
-                .iter()
-                .zip(ir_tys)
-                .map(|(&s, t)| ir.push_inst(bb, Some(t), InstOp::Copy(s)).1.unwrap())
-                .collect())
-        }
+        SemOp::Copy(v) => Ok(val_map[v.0 as usize].clone()),
         SemOp::BinOp {
             op,
             lhs,
@@ -498,21 +516,6 @@ fn expand_inst(
                 .unwrap();
             Ok(vec![r])
         }
-        SemOp::AddI64Imm {
-            lhs,
-            imm,
-        } => Ok(vec![
-            ir.push_inst(
-                bb,
-                Some(IrType::I64),
-                InstOp::AddI64Imm {
-                    lhs: val_map[lhs.0 as usize][0],
-                    imm: *imm,
-                },
-            )
-            .1
-            .unwrap(),
-        ]),
         SemOp::Neg {
             val,
         } => {
@@ -548,16 +551,30 @@ fn expand_inst(
             val,
             kind,
         } => {
-            let ir_ty = res_ty.map(|t| slot_ir_types(t, structs)[0]).unwrap_or(IrType::I64);
-            let op = if *kind == u8::MAX {
-                InstOp::Copy(val_map[val.0 as usize][0])
-            } else {
-                InstOp::Cast {
-                    val: val_map[val.0 as usize][0],
-                    kind: *kind,
+            let rty = res_ty.ok_or_else(|| "Cast missing result type".to_string())?;
+            let ir_ty = slot_ir_types(rty, structs)[0];
+            let src_v = val_map[val.0 as usize][0];
+            if *kind == SemCastKind::IntBitcast {
+                if ir.val_types[src_v.0 as usize] == ir_ty {
+                    return Ok(vec![src_v]);
                 }
-            };
-            Ok(vec![ir.push_inst(bb, Some(ir_ty), op).1.unwrap()])
+                return Ok(vec![ir.push_inst(bb, Some(ir_ty), InstOp::Copy(src_v)).1.unwrap()]);
+            }
+            let raw_kind = kind
+                .opcode_kind()
+                .ok_or_else(|| format!("cast kind `{kind:?}` has no VM opcode"))?;
+            Ok(vec![
+                ir.push_inst(
+                    bb,
+                    Some(ir_ty),
+                    InstOp::Cast {
+                        val: src_v,
+                        kind: raw_kind,
+                    },
+                )
+                .1
+                .unwrap(),
+            ])
         }
         SemOp::Cmp {
             op,
@@ -612,12 +629,12 @@ fn expand_inst(
             let SemType::Optional(inner) = &sem.val_types[v.0 as usize] else {
                 return Err("OptUnwrap on non-optional".into());
             };
-            let inner_tys = slot_ir_types(inner, structs);
-            Ok(val_map[v.0 as usize][1..]
-                .iter()
-                .zip(inner_tys)
-                .map(|(&s, t)| ir.push_inst(bb, Some(t), InstOp::Copy(s)).1.unwrap())
-                .collect())
+            let inner_len = slot_ir_types(inner, structs).len();
+            if inner_len == 0 {
+                Ok(Vec::new())
+            } else {
+                Ok(val_map[v.0 as usize][1..1 + inner_len].to_vec())
+            }
         }
         SemOp::StructMake {
             def,
@@ -629,11 +646,7 @@ fn expand_inst(
             if flat.is_empty() {
                 return Ok(emit_const_zero_slots(ir, bb, &ir_tys));
             }
-            Ok(flat
-                .into_iter()
-                .zip(ir_tys)
-                .map(|(s, t)| ir.push_inst(bb, Some(t), InstOp::Copy(s)).1.unwrap())
-                .collect())
+            Ok(flat)
         }
         SemOp::FieldGet {
             base,
@@ -645,11 +658,7 @@ fn expand_inst(
             let (off, fty) = struct_field_slot_range(structs, def, *field_idx)?;
             let ir_tys = slot_ir_types(fty, structs);
             let start = usize::from(off);
-            Ok(val_map[base.0 as usize][start..start + ir_tys.len()]
-                .iter()
-                .zip(ir_tys)
-                .map(|(&s, t)| ir.push_inst(bb, Some(t), InstOp::Copy(s)).1.unwrap())
-                .collect())
+            Ok(val_map[base.0 as usize][start..start + ir_tys.len()].to_vec())
         }
         SemOp::FieldSet {
             base,
@@ -664,12 +673,7 @@ fn expand_inst(
             let new_slots = &val_map[val.0 as usize];
             let start = usize::from(off);
             slots[start..start + new_slots.len()].copy_from_slice(new_slots);
-            let ir_tys = slot_ir_types(&SemType::Struct(def), structs);
-            Ok(slots
-                .into_iter()
-                .zip(ir_tys)
-                .map(|(s, t)| ir.push_inst(bb, Some(t), InstOp::Copy(s)).1.unwrap())
-                .collect())
+            Ok(slots)
         }
         SemOp::RefMake {
             def,
@@ -709,7 +713,12 @@ fn expand_inst(
                         },
                     );
                 }
-                off = off.saturating_add(f_slots.len() as u8);
+                off = off
+                    .checked_add(
+                        u8::try_from(f_slots.len())
+                            .map_err(|_| "ref struct field slots exceed u8::MAX".to_string())?,
+                    )
+                    .ok_or_else(|| "ref struct field offset exceeds u8::MAX".to_string())?;
             }
             Ok(vec![obj])
         }
@@ -755,18 +764,20 @@ fn expand_inst(
             let (off, fty) = struct_field_slot_range(structs, def, *field_idx)?;
             let obj_v = val_map[obj.0 as usize][0];
             let new_slots = &val_map[val.0 as usize];
-            let needs_arc = fty.needs_arc(structs);
-            let old_slots = if needs_arc {
-                expand_retain(ir, bb, fty, new_slots, structs);
-                let ir_tys = slot_ir_types(fty, structs);
-                Some(
+            emit_arc_overwrite(
+                ir,
+                bb,
+                fty,
+                new_slots,
+                structs,
+                |ir, ir_tys| {
                     ir_tys
-                        .into_iter()
+                        .iter()
                         .enumerate()
                         .map(|(i, t)| {
                             ir.push_inst(
                                 bb,
-                                Some(t),
+                                Some(*t),
                                 InstOp::LoadField {
                                     obj: obj_v,
                                     slot_off: off + i as u8,
@@ -775,31 +786,29 @@ fn expand_inst(
                             .1
                             .unwrap()
                         })
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
-            for (i, &s) in new_slots.iter().enumerate() {
-                ir.push_inst(
-                    bb,
-                    None,
-                    InstOp::StoreField {
-                        obj: obj_v,
-                        slot_off: off + i as u8,
-                        val: s,
-                    },
-                );
-            }
-            if let Some(old) = old_slots {
-                expand_drop(ir, bb, fty, &old, structs);
-            }
+                        .collect()
+                },
+                |ir| {
+                    for (i, &s) in new_slots.iter().enumerate() {
+                        ir.push_inst(
+                            bb,
+                            None,
+                            InstOp::StoreField {
+                                obj: obj_v,
+                                slot_off: off + i as u8,
+                                val: s,
+                            },
+                        );
+                    }
+                },
+            );
             Ok(Vec::new())
         }
         SemOp::ArrNew {
             elem_ty,
         } => {
-            let elem_slots = slot_ir_types(elem_ty, structs).len().max(1) as u8;
+            let elem_slots = u8::try_from(slot_ir_types(elem_ty, structs).len().max(1))
+                .map_err(|_| "array element slots exceed u8::MAX".to_string())?;
             let (arc_mask, str_mask) = drop_masks(elem_ty, structs)?;
             Ok(vec![
                 ir.push_inst(
@@ -900,55 +909,56 @@ fn expand_inst(
             let arr_v = val_map[arr.0 as usize][0];
             let idx_v = val_map[idx.0 as usize][0];
             let new_slots = &val_map[val.0 as usize];
-            let needs_arc = elem_ty.needs_arc(structs);
-            let old_slots = if needs_arc {
-                expand_retain(ir, bb, elem_ty, new_slots, structs);
-                let elem_ir_tys = slot_ir_types(elem_ty, structs);
-                Some(if elem_ir_tys.len() == 1 && slice_meta.is_none() {
-                    vec![
+            emit_arc_overwrite(
+                ir,
+                bb,
+                elem_ty,
+                new_slots,
+                structs,
+                |ir, elem_ir_tys| {
+                    if elem_ir_tys.len() == 1 && slice_meta.is_none() {
+                        vec![
+                            ir.push_inst(
+                                bb,
+                                Some(elem_ir_tys[0]),
+                                InstOp::ArrGet1 {
+                                    arr: arr_v,
+                                    idx: idx_v,
+                                },
+                            )
+                            .1
+                            .unwrap(),
+                        ]
+                    } else {
+                        emit_array_load(ir, bb, arr_v, slice_meta, idx_v, 0, elem_ir_tys)
+                    }
+                },
+                |ir| {
+                    if new_slots.len() == 1 && slice_meta.is_none() {
                         ir.push_inst(
                             bb,
-                            Some(elem_ir_tys[0]),
-                            InstOp::ArrGet1 {
+                            None,
+                            InstOp::ArrSet1 {
                                 arr: arr_v,
                                 idx: idx_v,
+                                val: new_slots[0],
                             },
-                        )
-                        .1
-                        .unwrap(),
-                    ]
-                } else {
-                    emit_array_load(ir, bb, arr_v, slice_meta, idx_v, 0, &elem_ir_tys)
-                })
-            } else {
-                None
-            };
-            if new_slots.len() == 1 && slice_meta.is_none() {
-                ir.push_inst(
-                    bb,
-                    None,
-                    InstOp::ArrSet1 {
-                        arr: arr_v,
-                        idx: idx_v,
-                        val: new_slots[0],
-                    },
-                );
-            } else {
-                ir.push_inst(
-                    bb,
-                    None,
-                    InstOp::ArrayStore {
-                        arr: arr_v,
-                        slice_meta,
-                        idx: idx_v,
-                        offset: 0,
-                        vals: new_slots.clone(),
-                    },
-                );
-            }
-            if let Some(old) = old_slots {
-                expand_drop(ir, bb, elem_ty, &old, structs);
-            }
+                        );
+                    } else {
+                        ir.push_inst(
+                            bb,
+                            None,
+                            InstOp::ArrayStore {
+                                arr: arr_v,
+                                slice_meta,
+                                idx: idx_v,
+                                offset: 0,
+                                vals: new_slots.clone(),
+                            },
+                        );
+                    }
+                },
+            );
             Ok(Vec::new())
         }
         SemOp::ArrFieldGet {
@@ -992,38 +1002,48 @@ fn expand_inst(
             let arr_v = val_map[arr.0 as usize][0];
             let idx_v = val_map[idx.0 as usize][0];
             let new_slots = &val_map[val.0 as usize];
-            let needs_arc = fty.needs_arc(structs);
-            let old_slots = if needs_arc {
-                expand_retain(ir, bb, fty, new_slots, structs);
-                let ir_tys = slot_ir_types(fty, structs);
-                Some(emit_array_load(ir, bb, arr_v, slice_meta, idx_v, off, &ir_tys))
-            } else {
-                None
-            };
-            ir.push_inst(
+            emit_arc_overwrite(
+                ir,
                 bb,
-                None,
-                InstOp::ArrayStore {
-                    arr: arr_v,
-                    slice_meta,
-                    idx: idx_v,
-                    offset: off,
-                    vals: new_slots.clone(),
+                fty,
+                new_slots,
+                structs,
+                |ir, ir_tys| emit_array_load(ir, bb, arr_v, slice_meta, idx_v, off, ir_tys),
+                |ir| {
+                    ir.push_inst(
+                        bb,
+                        None,
+                        InstOp::ArrayStore {
+                            arr: arr_v,
+                            slice_meta,
+                            idx: idx_v,
+                            offset: off,
+                            vals: new_slots.clone(),
+                        },
+                    );
                 },
             );
-            if let Some(old) = old_slots {
-                expand_drop(ir, bb, fty, &old, structs);
-            }
             Ok(Vec::new())
         }
         SemOp::ArrSlice {
             arr,
-            lo,
-            hi,
-            flags,
+            from_slice,
+            range,
         } => {
             let slots = &val_map[arr.0 as usize];
             let slice_meta = (slots.len() > 1).then(|| slots[1]);
+            let (lo, hi, base_flags) = match range {
+                SliceRange::Full => (None, None, 4u8),
+                SliceRange::Exclusive {
+                    lo,
+                    hi,
+                } => (Some(val_map[lo.0 as usize][0]), Some(val_map[hi.0 as usize][0]), 0u8),
+                SliceRange::Inclusive {
+                    lo,
+                    hi,
+                } => (Some(val_map[lo.0 as usize][0]), Some(val_map[hi.0 as usize][0]), 2u8),
+            };
+            let flags = base_flags | u8::from(*from_slice);
             let out_meta = ir.new_val(IrType::I64, DEF_PARAM);
             let (iid, Some(out_arr)) = ir.push_inst(
                 bb,
@@ -1031,9 +1051,9 @@ fn expand_inst(
                 InstOp::ArraySlice {
                     arr: slots[0],
                     slice_meta,
-                    lo: lo.map(|v| val_map[v.0 as usize][0]),
-                    hi: hi.map(|v| val_map[v.0 as usize][0]),
-                    flags: *flags,
+                    lo,
+                    hi,
+                    flags,
                     out_meta,
                 },
             ) else {
@@ -1060,8 +1080,13 @@ fn expand_inst(
                     .unwrap(),
                 ])
             } else {
-                let key_slots = slot_ir_types(key_ty, structs).len() as u8;
-                let entry_w = key_slots + slot_ir_types(val_ty, structs).len().max(1) as u8;
+                let key_slots = u8::try_from(slot_ir_types(key_ty, structs).len())
+                    .map_err(|_| "map key slots exceed u8::MAX".to_string())?;
+                let val_slots = u8::try_from(slot_ir_types(val_ty, structs).len().max(1))
+                    .map_err(|_| "map value slots exceed u8::MAX".to_string())?;
+                let entry_w = key_slots
+                    .checked_add(val_slots)
+                    .ok_or_else(|| "map entry width exceeds u8::MAX".to_string())?;
                 let (kam, ksm) = drop_masks(key_ty, structs)?;
                 let (vam, vsm) = drop_masks(val_ty, structs)?;
                 let (svam, svsm) = shift_drop_masks(vam, vsm, u32::from(key_slots))
@@ -1574,7 +1599,7 @@ fn expand_inst(
                     .1
                     .unwrap(),
                 ]),
-                [t0, t1, ..] => {
+                [t0, t1] => {
                     let extra_ret = ir.new_val(*t1, DEF_PARAM);
                     let (iid, Some(first)) = ir.push_inst(
                         bb,
@@ -1589,6 +1614,9 @@ fn expand_inst(
                     };
                     ir.val_defs[extra_ret.0 as usize] = iid;
                     Ok(vec![first, extra_ret])
+                }
+                _ => {
+                    Err(format!("CallHost `{name}` return exceeds 2 slots ({})", ret_ir_tys.len()))
                 }
             }
         }

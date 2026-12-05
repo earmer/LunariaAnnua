@@ -196,12 +196,6 @@ pub fn emit_function(
                         }
                     }
                 }
-                InstOp::AddI64Imm {
-                    lhs,
-                    imm,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::AddI64Imm, dst, reg(*lhs), *imm as u8));
-                }
                 InstOp::BinOp {
                     op,
                     lhs,

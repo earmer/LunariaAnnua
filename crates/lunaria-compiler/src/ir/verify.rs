@@ -1,7 +1,12 @@
 //! Structural and type-level verifier for [`SemFunc`].
 
-use crate::ir::sem::{SemFunc, SemInst, SemOp, SemStructTable, SemTerminator, SemType};
-use crate::ir::{BlockId, DEF_PARAM, InstId, ValId};
+use std::collections::BTreeSet;
+
+use crate::ir::opt::sem_cfg::SemDomTree;
+use crate::ir::sem::{
+    SemCastKind, SemFunc, SemInst, SemOp, SemStructTable, SemTerminator, SemType, SliceRange,
+};
+use crate::ir::{BlockId, DEF_PARAM, InstId, IrFunc, Terminator, ValId};
 use crate::types::{StructKind, TypeDefId};
 
 fn check_val_bounds(func: &SemFunc, v: ValId, ctx: &str) -> Result<(), String> {
@@ -176,8 +181,9 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(rty, &SemType::Bool, &ctx)?;
         }
-        SemOp::ConstNull => {
-            let _ = expect_result(func, iid, inst)?;
+        SemOp::ConstNull(ty) => {
+            let (_, rty) = expect_result(func, iid, inst)?;
+            expect_type(rty, ty, &ctx)?;
         }
         SemOp::Copy(v) => {
             let (_, rty) = expect_result(func, iid, inst)?;
@@ -191,14 +197,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(val_ty(func, *rhs), val_ty(func, *lhs), &ctx)?;
             expect_type(rty, val_ty(func, *lhs), &ctx)?;
-        }
-        SemOp::AddI64Imm {
-            lhs,
-            ..
-        } => {
-            expect_type(val_ty(func, *lhs), &SemType::I64, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::I64, &ctx)?;
         }
         SemOp::Neg {
             val,
@@ -224,9 +222,62 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             expect_type(rty, &SemType::Bool, &ctx)?;
         }
         SemOp::Cast {
-            ..
+            val,
+            kind,
         } => {
-            let _ = expect_result(func, iid, inst)?;
+            let src_ty = val_ty(func, *val);
+            let (_, rty) = expect_result(func, iid, inst)?;
+            match kind {
+                SemCastKind::I64ToF64 => {
+                    expect_type(src_ty, &SemType::I64, &ctx)?;
+                    expect_type(rty, &SemType::F64, &ctx)?;
+                }
+                SemCastKind::U64ToF64 => {
+                    expect_type(src_ty, &SemType::U64, &ctx)?;
+                    expect_type(rty, &SemType::F64, &ctx)?;
+                }
+                SemCastKind::F64ToI64 => {
+                    expect_type(src_ty, &SemType::F64, &ctx)?;
+                    expect_type(rty, &SemType::I64, &ctx)?;
+                }
+                SemCastKind::F64ToU64 => {
+                    expect_type(src_ty, &SemType::F64, &ctx)?;
+                    expect_type(rty, &SemType::U64, &ctx)?;
+                }
+                SemCastKind::TruncI32 => {
+                    if !is_int(src_ty) && *src_ty != SemType::Bool {
+                        return Err(format!("{ctx}: TruncI32 expects int/bool, got `{src_ty:?}`"));
+                    }
+                    expect_type(rty, &SemType::I64, &ctx)?;
+                }
+                SemCastKind::TruncU8 => {
+                    if !is_int(src_ty) && *src_ty != SemType::Bool {
+                        return Err(format!("{ctx}: TruncU8 expects int/bool, got `{src_ty:?}`"));
+                    }
+                    expect_type(rty, &SemType::U64, &ctx)?;
+                }
+                SemCastKind::F64ToF32 => {
+                    expect_type(src_ty, &SemType::F64, &ctx)?;
+                    expect_type(rty, &SemType::F64, &ctx)?;
+                }
+                SemCastKind::IntToBool => {
+                    if !is_int(src_ty) && *src_ty != SemType::Bool {
+                        return Err(format!("{ctx}: IntToBool expects int/bool, got `{src_ty:?}`"));
+                    }
+                    expect_type(rty, &SemType::Bool, &ctx)?;
+                }
+                SemCastKind::F64ToBool => {
+                    expect_type(src_ty, &SemType::F64, &ctx)?;
+                    expect_type(rty, &SemType::Bool, &ctx)?;
+                }
+                SemCastKind::IntBitcast => {
+                    if (!is_int(src_ty) && *src_ty != SemType::Bool) || !is_int(rty) {
+                        return Err(format!(
+                            "{ctx}: IntBitcast expects int/bool->int, got `{src_ty:?}` -> `{rty:?}`"
+                        ));
+                    }
+                }
+            }
         }
         SemOp::Cmp {
             lhs,
@@ -405,20 +456,34 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
         }
         SemOp::ArrSlice {
             arr,
-            lo,
-            hi,
-            ..
+            from_slice,
+            range,
         } => {
-            let elem = array_elem_ty(val_ty(func, *arr), &ctx)?;
-            if let Some(l) = lo
-                && !is_int(val_ty(func, *l))
-            {
-                return Err(format!("{ctx}: ArrSlice lo must be integer"));
+            let arr_ty = val_ty(func, *arr);
+            let is_slice_src = matches!(arr_ty, SemType::Slice(_));
+            if *from_slice != is_slice_src {
+                return Err(format!(
+                    "{ctx}: ArrSlice from_slice={from_slice} mismatches source `{arr_ty:?}`"
+                ));
             }
-            if let Some(h) = hi
-                && !is_int(val_ty(func, *h))
-            {
-                return Err(format!("{ctx}: ArrSlice hi must be integer"));
+            let elem = array_elem_ty(arr_ty, &ctx)?;
+            match range {
+                SliceRange::Full => {}
+                SliceRange::Exclusive {
+                    lo,
+                    hi,
+                }
+                | SliceRange::Inclusive {
+                    lo,
+                    hi,
+                } => {
+                    if !is_int(val_ty(func, *lo)) {
+                        return Err(format!("{ctx}: ArrSlice lo must be integer"));
+                    }
+                    if !is_int(val_ty(func, *hi)) {
+                        return Err(format!("{ctx}: ArrSlice hi must be integer"));
+                    }
+                }
             }
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(rty, &SemType::Slice(Box::new(elem.clone())), &ctx)?;
@@ -557,8 +622,56 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
     Ok(())
 }
 
+fn check_acyclic_value_structs(structs: &SemStructTable) -> Result<(), String> {
+    fn check_ty(
+        ty: &SemType,
+        structs: &SemStructTable,
+        visiting: &mut BTreeSet<TypeDefId>,
+        visited: &mut BTreeSet<TypeDefId>,
+    ) -> Result<(), String> {
+        match ty {
+            SemType::Struct(id) => {
+                if visited.contains(id) {
+                    return Ok(());
+                }
+                if !visiting.insert(*id) {
+                    return Err(format!("cyclic StructKind::Value definition involving {id:?}"));
+                }
+                if let Some(def) = structs.get(id)
+                    && def.kind == StructKind::Value
+                {
+                    for f in &def.fields {
+                        check_ty(f, structs, visiting, visited)?;
+                    }
+                }
+                visiting.remove(id);
+                visited.insert(*id);
+            }
+            SemType::Optional(inner) => check_ty(inner, structs, visiting, visited)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for (&id, def) in structs {
+        if def.kind == StructKind::Value {
+            check_ty(&SemType::Struct(id), structs, &mut visiting, &mut visited)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies structural and type-level invariants of `func`.
 pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String> {
+    if func.blocks.is_empty() {
+        return Err("function has no basic blocks".into());
+    }
+    if !func.blocks[0].params.is_empty() {
+        return Err("entry block bb0 must have no block params".into());
+    }
+    check_acyclic_value_structs(structs)?;
     if func.val_types.len() != func.val_defs.len() {
         return Err(format!(
             "val_types.len() ({}) != val_defs.len() ({})",
@@ -574,15 +687,26 @@ pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String>
         ));
     }
 
+    let mut seen_vals = vec![false; func.val_types.len()];
+    let mut def_block: Vec<Option<BlockId>> = vec![None; func.val_types.len()];
+    let mut seen_insts = vec![false; func.insts.len()];
+
     for (i, (v, ty, _)) in func.params.iter().enumerate() {
         check_val_bounds(func, *v, &format!("fn param[{i}]"))?;
         if func.val_defs[v.0 as usize] != DEF_PARAM {
             return Err(format!("fn param[{i}] ValId({}) does not have DEF_PARAM", v.0));
         }
+        if seen_vals[v.0 as usize] {
+            return Err(format!("duplicate ValId({}) in fn param[{i}]", v.0));
+        }
+        seen_vals[v.0 as usize] = true;
+        def_block[v.0 as usize] = Some(BlockId(0));
         expect_type(val_ty(func, *v), ty, &format!("fn param[{i}]"))?;
     }
 
+    let mut expected_preds: Vec<Vec<BlockId>> = vec![Vec::new(); func.blocks.len()];
     for (b_idx, block) in func.blocks.iter().enumerate() {
+        let bb = BlockId(b_idx as u32);
         for (p_idx, &p) in block.params.iter().enumerate() {
             check_val_bounds(func, p, &format!("bb{b_idx} param[{p_idx}]"))?;
             if func.val_defs[p.0 as usize] != DEF_PARAM {
@@ -591,12 +715,38 @@ pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String>
                     p.0
                 ));
             }
+            if seen_vals[p.0 as usize] {
+                return Err(format!("duplicate ValId({}) in bb{b_idx} param[{p_idx}]", p.0));
+            }
+            seen_vals[p.0 as usize] = true;
+            def_block[p.0 as usize] = Some(bb);
         }
         for &iid in &block.insts {
             if (iid.0 as usize) >= func.insts.len() {
                 return Err(format!("bb{b_idx}: InstId({}) out of bounds", iid.0));
             }
+            if seen_insts[iid.0 as usize] {
+                return Err(format!("bb{b_idx}: duplicate InstId({})", iid.0));
+            }
+            seen_insts[iid.0 as usize] = true;
+            if let Some(res) = func.insts[iid.0 as usize].result {
+                check_val_bounds(func, res, &format!("bb{b_idx} inst {:?}", iid))?;
+                if seen_vals[res.0 as usize] {
+                    return Err(format!("bb{b_idx} inst {:?}: duplicate ValId({})", iid, res.0));
+                }
+                seen_vals[res.0 as usize] = true;
+                def_block[res.0 as usize] = Some(bb);
+            }
             verify_inst(func, structs, iid)?;
+        }
+        for succ in block.term.successors() {
+            let s = succ.0 as usize;
+            if s >= func.blocks.len() {
+                return Err(format!("bb{b_idx}: successor BlockId({s}) out of bounds"));
+            }
+            if !expected_preds[s].contains(&bb) {
+                expected_preds[s].push(bb);
+            }
         }
         match &block.term {
             SemTerminator::Jump {
@@ -638,6 +788,243 @@ pub fn verify_ir(func: &SemFunc, structs: &SemStructTable) -> Result<(), String>
                 }
             },
             SemTerminator::Unreachable => {}
+        }
+    }
+
+    let rpo = func.rpo();
+    if rpo.len() != func.blocks.len() {
+        return Err(format!(
+            "CFG has unreachable blocks ({} reachable of {})",
+            rpo.len(),
+            func.blocks.len()
+        ));
+    }
+    for (b_idx, (block, mut exp)) in func.blocks.iter().zip(expected_preds).enumerate() {
+        let mut actual = block.preds.clone();
+        actual.sort_by_key(|b| b.0);
+        exp.sort_by_key(|b| b.0);
+        if actual != exp {
+            return Err(format!("bb{b_idx}: preds {actual:?} != expected {exp:?}"));
+        }
+    }
+
+    let dom = SemDomTree::compute(func);
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let bb = BlockId(b_idx as u32);
+        let mut defined_in_bb = vec![false; func.val_types.len()];
+        for &p in &block.params {
+            defined_in_bb[p.0 as usize] = true;
+        }
+        if b_idx == 0 {
+            for &(p, _, _) in &func.params {
+                defined_in_bb[p.0 as usize] = true;
+            }
+        }
+        let check_dom = |u: ValId, defined_here: &[bool], ctx: &str| -> Result<(), String> {
+            let db = def_block
+                .get(u.0 as usize)
+                .and_then(|d| *d)
+                .ok_or_else(|| format!("{ctx}: use of undefined ValId({})", u.0))?;
+            if db == bb {
+                if !defined_here[u.0 as usize] {
+                    return Err(format!(
+                        "{ctx}: ValId({}) used before definition in bb{b_idx}",
+                        u.0
+                    ));
+                }
+            } else if !dom.dominates(db, bb) {
+                return Err(format!(
+                    "{ctx}: ValId({}) defined in bb{} does not dominate bb{b_idx}",
+                    u.0, db.0
+                ));
+            }
+            Ok(())
+        };
+        for &iid in &block.insts {
+            let inst = &func.insts[iid.0 as usize];
+            let mut err = None;
+            inst.op.for_each_use(|u| {
+                if err.is_none()
+                    && let Err(e) =
+                        check_dom(u, &defined_in_bb, &format!("bb{b_idx} inst {:?}", iid))
+                {
+                    err = Some(e);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some(res) = inst.result {
+                defined_in_bb[res.0 as usize] = true;
+            }
+        }
+        let mut err = None;
+        block.term.for_each_use(|u| {
+            if err.is_none()
+                && let Err(e) = check_dom(u, &defined_in_bb, &format!("bb{b_idx} term"))
+            {
+                err = Some(e);
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies structural and SSA invariants of expanded flat [`IrFunc`].
+pub fn verify_flat_ir(func: &IrFunc) -> Result<(), String> {
+    if func.blocks.is_empty() {
+        return Err("flat IR has no basic blocks".into());
+    }
+    if !func.blocks[0].params.is_empty() {
+        return Err("flat IR entry block bb0 must have no block params".into());
+    }
+    if func.val_types.len() != func.val_defs.len() {
+        return Err(format!(
+            "flat IR val_types.len() ({}) != val_defs.len() ({})",
+            func.val_types.len(),
+            func.val_defs.len()
+        ));
+    }
+    if func.insts.len() != func.inst_locs.len() {
+        return Err(format!(
+            "flat IR insts.len() ({}) != inst_locs.len() ({})",
+            func.insts.len(),
+            func.inst_locs.len()
+        ));
+    }
+
+    let n_vals = func.val_types.len();
+    let mut seen_vals = vec![false; n_vals];
+    let mut seen_insts = vec![false; func.insts.len()];
+
+    let check_val = |v: ValId, ctx: &str| -> Result<(), String> {
+        if (v.0 as usize) >= n_vals {
+            return Err(format!("{ctx}: ValId({}) out of bounds ({n_vals})", v.0));
+        }
+        Ok(())
+    };
+
+    for (i, (v, ty, _)) in func.params.iter().enumerate() {
+        check_val(*v, &format!("flat fn param[{i}]"))?;
+        if seen_vals[v.0 as usize] {
+            return Err(format!("flat fn param[{i}]: duplicate ValId({})", v.0));
+        }
+        seen_vals[v.0 as usize] = true;
+        if &func.val_types[v.0 as usize] != ty {
+            return Err(format!("flat fn param[{i}]: type mismatch"));
+        }
+    }
+
+    let mut expected_preds: Vec<Vec<BlockId>> = vec![Vec::new(); func.blocks.len()];
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let bb = BlockId(b_idx as u32);
+        for (p_idx, &p) in block.params.iter().enumerate() {
+            check_val(p, &format!("flat bb{b_idx} param[{p_idx}]"))?;
+            if seen_vals[p.0 as usize] {
+                return Err(format!("flat bb{b_idx} param[{p_idx}]: duplicate ValId({})", p.0));
+            }
+            seen_vals[p.0 as usize] = true;
+        }
+        for &iid in &block.insts {
+            if (iid.0 as usize) >= func.insts.len() {
+                return Err(format!("flat bb{b_idx}: InstId({}) out of bounds", iid.0));
+            }
+            if seen_insts[iid.0 as usize] {
+                return Err(format!("flat bb{b_idx}: duplicate InstId({})", iid.0));
+            }
+            seen_insts[iid.0 as usize] = true;
+            let inst = &func.insts[iid.0 as usize];
+            if let Some(res) = inst.result {
+                check_val(res, &format!("flat bb{b_idx} inst {:?}", iid))?;
+                if seen_vals[res.0 as usize] {
+                    return Err(format!(
+                        "flat bb{b_idx} inst {:?}: duplicate ValId({})",
+                        iid, res.0
+                    ));
+                }
+                seen_vals[res.0 as usize] = true;
+            }
+            let mut err = None;
+            inst.op.for_each_use(|u| {
+                if err.is_none()
+                    && let Err(e) = check_val(u, &format!("flat bb{b_idx} inst {:?} use", iid))
+                {
+                    err = Some(e);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        let check_target = |target: BlockId, args: &[ValId]| -> Result<(), String> {
+            let tb = target.0 as usize;
+            if tb >= func.blocks.len() {
+                return Err(format!("flat bb{b_idx}: target BlockId({tb}) out of bounds"));
+            }
+            let params = &func.blocks[tb].params;
+            if args.len() != params.len() {
+                return Err(format!(
+                    "flat bb{b_idx} -> bb{tb}: expected {} args, got {}",
+                    params.len(),
+                    args.len()
+                ));
+            }
+            for (i, (&a, &p)) in args.iter().zip(params.iter()).enumerate() {
+                check_val(a, &format!("flat bb{b_idx} -> bb{tb} arg[{i}]"))?;
+                if func.val_types[a.0 as usize] != func.val_types[p.0 as usize] {
+                    return Err(format!("flat bb{b_idx} -> bb{tb} arg[{i}]: IrType mismatch"));
+                }
+            }
+            Ok(())
+        };
+        match &block.term {
+            Terminator::Jump {
+                target,
+                args,
+            } => {
+                check_target(*target, args)?;
+                if !expected_preds[target.0 as usize].contains(&bb) {
+                    expected_preds[target.0 as usize].push(bb);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                check_val(*cond, &format!("flat bb{b_idx} branch cond"))?;
+                check_target(*then_bb, then_args)?;
+                check_target(*else_bb, else_args)?;
+                if !expected_preds[then_bb.0 as usize].contains(&bb) {
+                    expected_preds[then_bb.0 as usize].push(bb);
+                }
+                if !expected_preds[else_bb.0 as usize].contains(&bb) {
+                    expected_preds[else_bb.0 as usize].push(bb);
+                }
+            }
+            Terminator::Return {
+                vals,
+            } => {
+                for &v in vals {
+                    check_val(v, &format!("flat bb{b_idx} return"))?;
+                }
+            }
+            Terminator::Unreachable => {}
+        }
+    }
+
+    for (b_idx, (block, mut exp)) in func.blocks.iter().zip(expected_preds).enumerate() {
+        let mut actual = block.preds.clone();
+        actual.sort_by_key(|b| b.0);
+        exp.sort_by_key(|b| b.0);
+        if actual != exp {
+            return Err(format!("flat bb{b_idx}: preds {actual:?} != expected {exp:?}"));
         }
     }
 
