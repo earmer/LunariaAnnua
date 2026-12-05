@@ -118,8 +118,6 @@ enum LunariaOpcode {
     OP_CMP_LE_U64            = 0x3E,
     OP_PTR_ADD8              = 0x43,
     OP_PTR_ADD16             = 0x44,
-    OP_ARR_GET1              = 0x4A,
-    OP_ARR_SET1              = 0x4B,
     OP_RETAIN                = 0x52,
     OP_RELEASE               = 0x53,
     OP_PTR_ADD_SCALED        = 0x54,

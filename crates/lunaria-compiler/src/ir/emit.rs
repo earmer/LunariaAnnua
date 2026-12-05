@@ -348,29 +348,6 @@ pub fn emit_function(
                     ctx.abc(Opcode::Mov, dst, out_base, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*out_meta), out_base + 1, 0));
                 }
-                InstOp::MapNew {
-                    val_slots,
-                    key_kind,
-                } => {
-                    ctx.abc(Opcode::MapNew, dst, *val_slots, *key_kind);
-                }
-                InstOp::MapInsert {
-                    map,
-                    key,
-                    val,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::MapInsert, reg(*map), reg(*key), reg(*val)));
-                }
-                InstOp::MapGet {
-                    map,
-                    key,
-                    found_val,
-                } => {
-                    let pair = frame.alloc_temp(2)?;
-                    ctx.emit(Instruction::abc(Opcode::MapGet, pair, reg(*map), reg(*key)));
-                    ctx.abc(Opcode::Mov, dst, pair, 0);
-                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*found_val), pair + 1, 0));
-                }
                 InstOp::MapFind {
                     map,
                     key_vals,
@@ -460,19 +437,6 @@ pub fn emit_function(
                     ctx.abc(Opcode::StrSlice, tmp + 4, tmp, tmp + 2);
                     ctx.abc(Opcode::Mov, dst, tmp + 4, 0);
                     ctx.emit(Instruction::abc(Opcode::Mov, reg(*hi_val), tmp + 5, 0));
-                }
-                InstOp::ArrGet1 {
-                    arr,
-                    idx,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrGet1, dst, reg(*arr), reg(*idx)));
-                }
-                InstOp::ArrSet1 {
-                    arr,
-                    idx,
-                    val,
-                } => {
-                    ctx.emit(Instruction::abc(Opcode::ArrSet1, reg(*val), reg(*arr), reg(*idx)));
                 }
                 InstOp::ArcAlloc {
                     size_bytes,

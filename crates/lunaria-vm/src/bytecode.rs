@@ -96,8 +96,6 @@ define_opcodes!(
     CmpLeU64 = 0x3E,
     PtrAdd8 = 0x43,
     PtrAdd16 = 0x44,
-    ArrGet1 = 0x4A,
-    ArrSet1 = 0x4B,
     Retain = 0x52,
     Release = 0x53,
     PtrAddScaled = 0x54,

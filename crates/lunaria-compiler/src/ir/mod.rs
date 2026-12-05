@@ -220,20 +220,6 @@ pub enum InstOp {
         flags: u8,
         out_meta: ValId,
     },
-    MapNew {
-        val_slots: u8,
-        key_kind: u8,
-    },
-    MapInsert {
-        map: ValId,
-        key: ValId,
-        val: ValId,
-    },
-    MapGet {
-        map: ValId,
-        key: ValId,
-        found_val: ValId,
-    },
     MapFind {
         map: ValId,
         key_vals: Vec<ValId>,
@@ -266,17 +252,6 @@ pub enum InstOp {
         start: ValId,
         end: ValId,
         hi_val: ValId,
-    },
-    /// Checked 1-slot scalar array load (`i64`/`f64`).
-    ArrGet1 {
-        arr: ValId,
-        idx: ValId,
-    },
-    /// Checked 1-slot scalar array store (`i64`/`f64`).
-    ArrSet1 {
-        arr: ValId,
-        idx: ValId,
-        val: ValId,
     },
 
     // --- Ref Structs ---
@@ -503,9 +478,6 @@ macro_rules! visit_inst_uses {
             | InstOp::ArrayNew {
                 ..
             }
-            | InstOp::MapNew {
-                ..
-            }
             | InstOp::LoadStr {
                 ..
             }
@@ -589,23 +561,6 @@ macro_rules! visit_inst_uses {
                     ($f)(h);
                 }
             }
-            InstOp::MapInsert {
-                map,
-                key,
-                val,
-            } => {
-                ($f)(map);
-                ($f)(key);
-                ($f)(val);
-            }
-            InstOp::MapGet {
-                map,
-                key,
-                ..
-            } => {
-                ($f)(map);
-                ($f)(key);
-            }
             InstOp::MapFind {
                 map,
                 key_vals,
@@ -644,10 +599,6 @@ macro_rules! visit_inst_uses {
                 rhs,
                 ..
             }
-            | InstOp::ArrGet1 {
-                arr: lhs,
-                idx: rhs,
-            }
             | InstOp::StoreField {
                 obj: lhs,
                 val: rhs,
@@ -660,15 +611,6 @@ macro_rules! visit_inst_uses {
             } => {
                 ($f)(lhs);
                 ($f)(rhs);
-            }
-            InstOp::ArrSet1 {
-                arr,
-                idx,
-                val,
-            } => {
-                ($f)(arr);
-                ($f)(idx);
-                ($f)(val);
             }
             InstOp::StructInit {
                 fields,

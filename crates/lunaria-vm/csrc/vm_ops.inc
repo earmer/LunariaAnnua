@@ -611,42 +611,6 @@ OP_BEGIN(OP_PTR_ADD_SCALED, op_ptr_add_scaled)
     DISPATCH_TO(pc + 2);
 OP_END()
 
-OP_BEGIN(OP_ARR_GET1, op_arr_get1)
-    uint32_t insn = *pc;
-    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
-    REG_CHECK(a >= regs_left || b >= regs_left || c >= regs_left);
-    if (LUNARIA_UNLIKELY(base[b] == 0u)) {
-        TRAP_OOB();
-    }
-    const ArcArray *arr = (const ArcArray *)(uintptr_t)base[b];
-    uint64_t idx = base[c];
-    if (LUNARIA_UNLIKELY(arr->header.kind != ARC_KIND_ARRAY ||
-                         arr->elem_width != 1u ||
-                         idx >= arr->len)) {
-        TRAP_OOB();
-    }
-    base[a] = arr->data[idx];
-    DISPATCH_NEXT();
-OP_END()
-
-OP_BEGIN(OP_ARR_SET1, op_arr_set1)
-    uint32_t insn = *pc;
-    uint8_t a = LUNARIA_INSN_A(insn), b = LUNARIA_INSN_B(insn), c = LUNARIA_INSN_C(insn);
-    REG_CHECK(a >= regs_left || b >= regs_left || c >= regs_left);
-    if (LUNARIA_UNLIKELY(base[b] == 0u)) {
-        TRAP_OOB();
-    }
-    ArcArray *arr = (ArcArray *)(uintptr_t)base[b];
-    uint64_t idx = base[c];
-    if (LUNARIA_UNLIKELY(arr->header.kind != ARC_KIND_ARRAY ||
-                         arr->elem_width != 1u ||
-                         idx >= arr->len)) {
-        TRAP_OOB();
-    }
-    arr->data[idx] = base[a];
-    DISPATCH_NEXT();
-OP_END()
-
 OP_BEGIN(OP_RETAIN, op_retain)
     uint8_t a = LUNARIA_INSN_A(*pc);
     REG_CHECK(a >= regs_left);

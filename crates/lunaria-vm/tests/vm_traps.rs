@@ -292,25 +292,6 @@ fn load_store_field_rejects_non_bytes_arc_handles() {
 }
 
 #[test]
-fn arr_get1_set1_rejects_multi_slot_array() {
-    for op in [ArrGet1, ArrSet1] {
-        let vm = run_code(
-            vec![
-                abc(ArrayNew, 0, 2, 0),
-                imm(1, 11),
-                imm(2, 22),
-                abc(ArrayPush, 0, 1, 2),
-                imm(3, 0),
-                abc(op, 4, 0, 3),
-                halt(),
-            ],
-            VmStatus::TrapOob,
-        );
-        assert_eq!(vm.arc_live_count(), 0);
-    }
-}
-
-#[test]
 fn checked_recursive_countdown_and_max_call_depth() {
     let module = build_recursive_countdown_module();
     let mut vm = Vm::with_config(

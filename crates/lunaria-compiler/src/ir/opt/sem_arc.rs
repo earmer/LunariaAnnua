@@ -390,27 +390,8 @@ fn insert_frontier_ops(
                 mut else_bb,
                 mut else_args,
             } => {
-                let mut then_ops = edge_ops(bb, Some(then_bb), &then_args);
-                let mut else_ops = edge_ops(bb, Some(else_bb), &else_args);
-                let has_retain =
-                    |ops: &[SemOp]| ops.iter().any(|op| matches!(op, SemOp::RetainVal(_)));
-
-                if !has_retain(&then_ops) && !has_retain(&else_ops) {
-                    let mut then_only = Vec::with_capacity(then_ops.len());
-                    for op in then_ops {
-                        if let SemOp::DropVal(x) = op
-                            && let Some(pos) = else_ops
-                                .iter()
-                                .position(|e| matches!(e, SemOp::DropVal(y) if *y == x))
-                        {
-                            else_ops.remove(pos);
-                            append_sem_inst(func, bb, op);
-                        } else {
-                            then_only.push(op);
-                        }
-                    }
-                    then_ops = then_only;
-                }
+                let then_ops = edge_ops(bb, Some(then_bb), &then_args);
+                let else_ops = edge_ops(bb, Some(else_bb), &else_args);
 
                 let distinct = then_bb != else_bb;
                 let then_single = distinct

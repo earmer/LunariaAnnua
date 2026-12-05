@@ -99,10 +99,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     hi_val: len_val,
                     ..
                 } => record_def(*len_val, pos, &mut start, &mut end),
-                InstOp::MapGet {
-                    found_val,
-                    ..
-                } => record_def(*found_val, pos, &mut start, &mut end),
                 InstOp::ArraySlice {
                     out_meta,
                     ..
@@ -167,10 +163,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         pos += 1;
     }
 
-    // Save last real use before extending intervals across loop back-edges,
-    // so back-edge incoming values can coalesce with their loop-header block param.
-    let last_real_use = end.clone();
-
     // Extend live intervals across loop back-edges: if a value is live at a loop header
     // (start <= header_start && end >= header_start), extend end to max(end, backedge_end).
     for &bb in &rpo {
@@ -205,24 +197,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         }
     }
 
-    // Collect coalescing hints from Jump { target, args }: if args[k] is passed to
-    // target.params[k], prefer assigning args[k] the same register as target.params[k].
-    let mut hint_target: Vec<Option<ValId>> = vec![None; num_vals];
-    for &bb in &rpo {
-        if let Terminator::Jump {
-            target,
-            args,
-        } = &func.blocks[bb.0 as usize].term
-        {
-            let params = &func.blocks[target.0 as usize].params;
-            for (&p, &a) in params.iter().zip(args.iter()) {
-                if hint_target[a.0 as usize].is_none() {
-                    hint_target[a.0 as usize] = Some(p);
-                }
-            }
-        }
-    }
-
     // Build sorted intervals.
     let mut intervals = Vec::with_capacity(num_vals);
     for i in 0..num_vals {
@@ -239,24 +213,18 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
     }
     intervals.sort_by_key(|iv| (iv.start, iv.val.0));
 
-    // Linear-scan allocation with per-register active holder sets so coalesced
-    // shared registers are only freed once all sharing ValIds have expired.
+    // Deterministic linear-scan register allocation.
     let mut val_regs = vec![0u8; num_vals];
-    let mut active: Vec<(u32 /* end */, u8 /* reg */, u8 /* slots */, ValId)> = Vec::new();
+    let mut active: Vec<(u32 /* end */, u8 /* reg */, u8 /* slots */)> = Vec::new();
     let mut in_use = [false; 256];
-    let mut reg_holders: [Vec<ValId>; 256] = std::array::from_fn(|_| Vec::new());
     let mut max_reg: u8 = param_reg;
 
     for iv in intervals {
         // Expire finished intervals.
-        active.retain(|&(a_end, a_reg, a_slots, a_val)| {
+        active.retain(|&(a_end, a_reg, a_slots)| {
             if a_end < iv.start {
                 for s in 0..a_slots {
-                    let idx = (a_reg + s) as usize;
-                    reg_holders[idx].retain(|&v| v != a_val);
-                    if reg_holders[idx].is_empty() {
-                        in_use[idx] = false;
-                    }
+                    in_use[(a_reg + s) as usize] = false;
                 }
                 false
             } else {
@@ -266,27 +234,13 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
 
         let reg = if let Some(r) = iv.fixed_reg {
             r
-        } else if let Some(hval) = hint_target[iv.val.0 as usize]
-            && iv.slots == 1
-            && start[hval.0 as usize] < iv.start
-            && {
-                let hr = val_regs[hval.0 as usize] as usize;
-                !in_use[hr]
-                    || (reg_holders[hr].len() == 1
-                        && reg_holders[hr][0] == hval
-                        && last_real_use[hval.0 as usize] <= iv.start)
-            }
-        {
-            val_regs[hval.0 as usize]
         } else {
             find_free_range(&in_use, iv.slots)
                 .ok_or_else(|| "register overflow: function exceeds 255 registers".to_string())?
         };
 
         for s in 0..iv.slots {
-            let idx = (reg + s) as usize;
-            in_use[idx] = true;
-            reg_holders[idx].push(iv.val);
+            in_use[(reg + s) as usize] = true;
         }
         val_regs[iv.val.0 as usize] = reg;
         let top = reg
@@ -295,7 +249,7 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         if top > max_reg {
             max_reg = top;
         }
-        active.push((iv.end, reg, iv.slots, iv.val));
+        active.push((iv.end, reg, iv.slots));
     }
 
     Ok(RegAllocResult {
