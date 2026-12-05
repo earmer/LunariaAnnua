@@ -10,10 +10,12 @@ impl<'a> TypeChecker<'a> {
     pub(super) fn check_all_bodies(&mut self) {
         for idx in 0..self.program.functions.len() {
             let f = &self.program.functions[idx];
-            let (mod_id, ast_id, ret_ty) = (f.module, f.ast_id, f.ret.clone());
+            let (mod_id, ast_id, ret_ty, fn_name, fn_span, is_host) =
+                (f.module, f.ast_id, f.ret.clone(), f.name.clone(), f.span, f.is_host);
             self.current_module = mod_id;
             self.current_fn = Some(FnId(idx));
-            self.current_ret = ret_ty;
+            self.current_ret = ret_ty.clone();
+            self.loop_depth = 0;
             self.scopes.clear();
 
             let AstNode::FnDecl {
@@ -26,7 +28,7 @@ impl<'a> TypeChecker<'a> {
             };
             let param_ids = self.module(mod_id).arena.slice(param_range).to_vec();
 
-            self.with_scope(|this| {
+            let always_returns = self.with_scope(|this| {
                 for (p, pid) in
                     this.program.functions[idx].params.clone().into_iter().zip(param_ids)
                 {
@@ -34,13 +36,32 @@ impl<'a> TypeChecker<'a> {
                     let lid = this.define_local(p.name, p.ty, false, false, pspan);
                     this.program.decl_locals.insert((mod_id, pid), lid);
                 }
-                this.check_stmt(body);
+                if is_host {
+                    true
+                } else {
+                    this.check_stmt(body)
+                }
             });
+
+            if !is_host
+                && ret_ty != Type::Unit
+                && !matches!(ret_ty, Type::Unknown | Type::Error)
+                && !always_returns
+            {
+                self.err(
+                    mod_id,
+                    "E3018",
+                    format!(
+                        "function `{fn_name}` returns `{ret_ty}` but not all control-flow paths return a value"
+                    ),
+                    fn_span,
+                );
+            }
         }
         self.current_fn = None;
     }
 
-    pub(super) fn check_stmt(&mut self, stmt_id: AstId) {
+    pub(super) fn check_stmt(&mut self, stmt_id: AstId) -> bool {
         let mod_id = self.current_module;
         let m = self.module(mod_id);
         let node = m.arena.get(stmt_id).clone();
@@ -52,10 +73,14 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let list: Vec<AstId> = m.arena.slice(stmts).to_vec();
                 self.with_scope(|this| {
+                    let mut returns = false;
                     for sid in list {
-                        this.check_stmt(sid);
+                        if this.check_stmt(sid) {
+                            returns = true;
+                        }
                     }
-                });
+                    returns
+                })
             }
             AstNode::VarDecl {
                 is_mut,
@@ -88,6 +113,7 @@ impl<'a> TypeChecker<'a> {
                 let lid =
                     self.define_local(var_name, final_ty, is_mut && !is_const, is_const, span);
                 self.program.decl_locals.insert((mod_id, stmt_id), lid);
+                false
             }
             AstNode::Assign {
                 target,
@@ -167,6 +193,38 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
+                false
+            }
+            AstNode::If {
+                cond,
+                capture,
+                then_branch,
+                else_branch,
+            } => {
+                let cty = self.check_expr(cond, (capture.is_none()).then_some(&Type::Bool));
+                if capture.is_none() && !types_compatible(&Type::Bool, &cty) {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("`if` condition must be `bool`, found `{cty}`"),
+                        span,
+                    );
+                }
+                let then_returns = self.with_scope(|this| {
+                    if let Some(cap_sym) = capture {
+                        let inner = match cty {
+                            Type::Optional(t) => *t,
+                            other => other,
+                        };
+                        let cname = this.sym(mod_id, cap_sym);
+                        let lid = this.define_local(cname, inner, false, false, span);
+                        this.program.decl_locals.insert((mod_id, stmt_id), lid);
+                    }
+                    this.check_stmt(then_branch)
+                });
+                let else_returns = else_branch.is_some_and(|eb| self.check_stmt(eb));
+                self.program.expr_types.insert((mod_id, stmt_id), Type::Unit);
+                then_returns && else_returns
             }
             AstNode::Return {
                 value,
@@ -191,6 +249,7 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
+                true
             }
             AstNode::While {
                 cond,
@@ -205,30 +264,51 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
-                self.check_stmt(body);
+                self.loop_depth += 1;
+                let _ = self.check_stmt(body);
+                self.loop_depth -= 1;
+                false
             }
             AstNode::For {
                 ..
             } => {
                 self.err(mod_id, "E3900", "unsupported syntax: `for` loops (use `while`)", span);
+                false
             }
             AstNode::ExprStmt {
                 expr,
             } => {
-                let _ = self.check_expr(expr, None);
+                if matches!(self.module(mod_id).arena.get(expr), AstNode::If { .. }) {
+                    self.check_stmt(expr)
+                } else {
+                    let _ = self.check_expr(expr, None);
+                    false
+                }
             }
             AstNode::Break {
                 value: Some(_),
             } => {
                 self.err(mod_id, "E3900", "unsupported syntax: `break` with value", span);
+                false
             }
             AstNode::Break {
                 value: None,
+            } => {
+                if self.loop_depth == 0 {
+                    self.err(mod_id, "E3017", "`break` outside of loop", span);
+                }
+                false
             }
-            | AstNode::Continue
-            | AstNode::Error => {}
+            AstNode::Continue => {
+                if self.loop_depth == 0 {
+                    self.err(mod_id, "E3017", "`continue` outside of loop", span);
+                }
+                false
+            }
+            AstNode::Error => false,
             _ => {
                 let _ = self.check_expr(stmt_id, None);
+                false
             }
         }
     }

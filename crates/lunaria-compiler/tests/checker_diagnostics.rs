@@ -183,3 +183,55 @@ fn immutability_and_type_checks_rejected() {
         "E3002",
     );
 }
+
+#[test]
+fn missing_return_on_all_paths_rejected() {
+    assert_compile_err_code(
+        "missing_return_i64",
+        "pub fn main() -> i64\n    let x = 1\nend\n",
+        "E3018",
+    );
+    assert_compile_err_code(
+        "missing_return_str",
+        "fn greet(flag: bool) -> str\n    if flag then\n        return \"hi\"\n    end\nend\npub fn main() -> i64\n    return greet(true).len\nend\n",
+        "E3018",
+    );
+    assert_compile_err_code(
+        "missing_return_while",
+        "fn loop_only(flag: bool) -> i64\n    while flag do\n        return 1\n    end\nend\npub fn main() -> i64\n    return loop_only(true)\nend\n",
+        "E3018",
+    );
+}
+
+#[test]
+fn break_and_continue_outside_loop_rejected_in_checker() {
+    assert_compile_err_code(
+        "break_outside_loop",
+        "pub fn main() -> i64\n    break\n    return 0\nend\n",
+        "E3017",
+    );
+    assert_compile_err_code(
+        "continue_outside_loop",
+        "pub fn main() -> i64\n    continue\n    return 0\nend\n",
+        "E3017",
+    );
+}
+
+#[test]
+fn duplicate_fn_param_and_struct_field_rejected() {
+    assert_compile_err_code(
+        "duplicate_fn",
+        "fn dup() -> i64\n    return 1\nend\nfn dup() -> i64\n    return 2\nend\npub fn main() -> i64\n    return dup()\nend\n",
+        "E3016",
+    );
+    assert_compile_err_code(
+        "duplicate_param",
+        "fn bad(x: i64, x: i64) -> i64\n    return x\nend\npub fn main() -> i64\n    return bad(1, 2)\nend\n",
+        "E3016",
+    );
+    assert_compile_err_code(
+        "duplicate_struct_field",
+        "struct Pair\n    x: i64\n    x: i64\nend\npub fn main() -> i64\n    return 0\nend\n",
+        "E3016",
+    );
+}

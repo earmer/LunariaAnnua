@@ -348,7 +348,7 @@ fn e2e_lbc_debug_info_strip_and_crc32() {
 }
 
 #[test]
-fn e2e_u64_fuel_default_unlimited_and_weighted_costs() {
+fn e2e_fuel_default_unlimited_and_weighted_costs() {
     // 1. `lunac run` executes benches/c_vs_luna/05_quicksort.luna cleanly WITHOUT --fuel
     let quicksort =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../benches/c_vs_luna/05_quicksort.luna");

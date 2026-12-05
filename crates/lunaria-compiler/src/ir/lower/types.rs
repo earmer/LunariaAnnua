@@ -11,7 +11,7 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
     match ty {
         Type::Unit => Some(SemType::Unit),
         Type::Bool => Some(SemType::Bool),
-        Type::I64 | Type::Unknown => Some(SemType::I64),
+        Type::I64 => Some(SemType::I64),
         Type::F64 => Some(SemType::F64),
         Type::Str => Some(SemType::Str),
         Type::DynArray(elem) => Some(SemType::DynArray(Box::new(lower_type(elem)?))),
@@ -22,7 +22,7 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
         Type::Struct(id) => Some(SemType::Struct(*id)),
         Type::RefStruct(id) => Some(SemType::RefStruct(*id)),
         Type::Optional(inner) => Some(SemType::Optional(Box::new(lower_type(inner)?))),
-        Type::Error => None,
+        Type::Unknown | Type::Error => None,
     }
 }
 
@@ -123,12 +123,13 @@ impl<'a> Lowerer<'a> {
                     .1
                     .unwrap()
             }
+            Type::I64 => self.emit_const_i64(0),
             Type::Struct(id) => {
-                let field_tys: Vec<Type> = self
+                let s = self
                     .checked
                     .get_struct(*id)
-                    .map(|s| s.fields.iter().map(|f| f.ty.clone()).collect())
-                    .unwrap_or_default();
+                    .ok_or_else(|| format!("unknown struct `{id:?}` during default lowering"))?;
+                let field_tys: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
                 let mut field_vals = Vec::with_capacity(field_tys.len());
                 for fty in field_tys {
                     field_vals.push(self.emit_default_val_non_empty(&fty)?);
@@ -146,7 +147,9 @@ impl<'a> Lowerer<'a> {
                     .unwrap()
             }
             Type::RefStruct(_) => self.emit_const_null(sem_ty),
-            _ => self.emit_const_i64(0),
+            Type::Unknown | Type::Error => {
+                return Err(format!("cannot emit default value for `{ty}`"));
+            }
         };
         Ok(val)
     }

@@ -93,7 +93,7 @@ impl<'a> Lowerer<'a> {
                             .unwrap();
                         Ok(Some(LoweredVal::new(v, ty)))
                     }
-                    Type::RefStruct(_) | Type::DynArray(_) | Type::Unknown => {
+                    Type::RefStruct(_) | Type::DynArray(_) => {
                         let Some(sem_ty) = lower_type(&ty) else {
                             return Ok(None);
                         };

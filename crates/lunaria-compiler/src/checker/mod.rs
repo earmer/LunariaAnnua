@@ -150,6 +150,8 @@ pub struct CheckedProgram {
     pub ident_resolutions: HashMap<(ModuleId, AstId), IdentTarget>,
     pub resolved_calls: HashMap<(ModuleId, AstId), ResolvedCall>,
     pub field_targets: HashMap<(ModuleId, AstId), FieldTarget>,
+    /// Pre-resolved field indices for `AstNode::StructLitField` nodes: `(ModuleId, AstId) -> field_idx`.
+    pub struct_lit_fields: HashMap<(ModuleId, AstId), u16>,
     /// Per-module top-level type symbols: `(ModuleId, name) -> Type`.
     pub module_types: HashMap<(ModuleId, String), Type>,
     /// Per-module top-level function symbols: `(ModuleId, name) -> FnId`.
@@ -202,6 +204,7 @@ pub(super) struct TypeChecker<'a> {
     pub(super) current_fn: Option<FnId>,
     pub(super) current_ret: Type,
     pub(super) depth: usize,
+    pub(super) loop_depth: usize,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -215,6 +218,7 @@ impl<'a> TypeChecker<'a> {
             current_fn: None,
             current_ret: Type::Unit,
             depth: 0,
+            loop_depth: 0,
         }
     }
 

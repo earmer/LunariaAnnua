@@ -132,6 +132,7 @@ impl<'a> TypeChecker<'a> {
             );
         }
         let field_ids = m.arena.slice(fields).to_vec();
+        let mut seen_fields = std::collections::HashSet::new();
         let fields = field_ids
             .into_iter()
             .filter_map(|fid| {
@@ -153,8 +154,18 @@ impl<'a> TypeChecker<'a> {
                         fspan,
                     );
                 }
+                let fname_str = self.sym(mod_id, fname);
+                if !seen_fields.insert(fname_str.clone()) {
+                    self.err(
+                        mod_id,
+                        "E3016",
+                        format!("duplicate field `{fname_str}` in struct `{name_str}`"),
+                        fspan,
+                    );
+                    return None;
+                }
                 Some(FieldInfo {
-                    name: self.sym(mod_id, fname),
+                    name: fname_str,
                     is_pub: f_pub,
                     ty: self.resolve_type(mod_id, fty_id),
                     span: fspan,
@@ -228,6 +239,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let param_ids = self.module(mod_id).arena.slice(params).to_vec();
+        let mut seen_params = std::collections::HashSet::new();
         let params: Vec<ParamInfo> = param_ids
             .into_iter()
             .filter_map(|pid| {
@@ -239,8 +251,8 @@ impl<'a> TypeChecker<'a> {
                 else {
                     return None;
                 };
+                let pspan = self.module(mod_id).arena.span(pid);
                 if default.is_some() {
-                    let pspan = self.module(mod_id).arena.span(pid);
                     self.err(
                         mod_id,
                         "E3900",
@@ -248,8 +260,17 @@ impl<'a> TypeChecker<'a> {
                         pspan,
                     );
                 }
+                let pname_str = self.sym(mod_id, pname);
+                if !seen_params.insert(pname_str.clone()) {
+                    self.err(
+                        mod_id,
+                        "E3016",
+                        format!("duplicate parameter `{pname_str}` in function `{fn_name}`"),
+                        pspan,
+                    );
+                }
                 Some(ParamInfo {
-                    name: self.sym(mod_id, pname),
+                    name: pname_str,
                     ty: ty.map_or(Type::Unknown, |tid| self.resolve_type(mod_id, tid)),
                 })
             })
@@ -278,6 +299,10 @@ impl<'a> TypeChecker<'a> {
                     span,
                 );
             }
+        }
+        if self.program.module_fns.contains_key(&(mod_id, fn_name.clone())) {
+            self.err(mod_id, "E3016", format!("duplicate function `{fn_name}` in module"), span);
+            return;
         }
         let fn_id = FnId(self.program.functions.len());
         self.program.functions.push(FnInfo {

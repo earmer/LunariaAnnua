@@ -156,14 +156,20 @@ pub fn lower_function(
     }
 
     if !lowerer.terminated {
-        let ret_ty = lowerer.fn_ret_ty.clone();
-        let val = lowerer
-            .emit_default_val(&ret_ty)
-            .map_err(|msg| LowerError::at(lowerer.mod_id, lowerer.current_span, msg))?;
+        if lowerer.fn_ret_ty != Type::Unit {
+            return Err(LowerError::at(
+                lowerer.mod_id,
+                lowerer.current_span,
+                format!(
+                    "internal error: non-unit function `{}` fell through without `return`",
+                    f.name
+                ),
+            ));
+        }
         lowerer.func.set_term(
             lowerer.cur_bb,
             SemTerminator::Return {
-                val,
+                val: None,
             },
         );
     }

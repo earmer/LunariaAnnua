@@ -140,7 +140,35 @@ impl<'a> TypeChecker<'a> {
                     } = *m.arena.get(fid)
                     {
                         let fname_str = self.sym(mod_id, fname);
-                        let f_expected = self.lookup_struct_field_type(&sty, &fname_str);
+                        let f_expected = match &sty {
+                            Type::Struct(id) | Type::RefStruct(id) => {
+                                if let Some(s) = self.program.get_struct(*id) {
+                                    let found = s
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, f)| f.name == fname_str)
+                                        .map(|(idx, f)| (idx as u16, f.ty.clone()));
+                                    let sname = s.name.clone();
+                                    if let Some((idx, fty)) = found {
+                                        self.program.struct_lit_fields.insert((mod_id, fid), idx);
+                                        Some(fty)
+                                    } else {
+                                        let fspan = self.module(mod_id).arena.span(fid);
+                                        self.err(
+                                            mod_id,
+                                            "E3007",
+                                            format!("no field `{fname_str}` on struct `{sname}`"),
+                                            fspan,
+                                        );
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => self.lookup_struct_field_type(&sty, &fname_str),
+                        };
                         let _ = self.check_expr(value, f_expected.as_ref());
                     }
                 }

@@ -40,21 +40,21 @@ impl<'a> Lowerer<'a> {
         let Some(s) = self.checked.get_struct(id) else {
             return Ok(None);
         };
-        let field_defs: Vec<(String, Type)> =
-            s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
-        let mut vals: Vec<Option<ValId>> = vec![None; field_defs.len()];
+        let field_tys: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
+        let mut vals: Vec<Option<ValId>> = vec![None; field_tys.len()];
         for &fid in self.module.arena.slice(fields) {
             let AstNode::StructLitField {
-                name,
                 value,
+                ..
             } = *self.module.arena.get(fid)
             else {
                 return Ok(None);
             };
-            let fname = self.module.interner.resolve(name);
-            let Some((idx, (_, fty))) =
-                field_defs.iter().enumerate().find(|(_, (n, _))| n == fname)
-            else {
+            let Some(&idx) = self.checked.struct_lit_fields.get(&(self.mod_id, fid)) else {
+                return Ok(None);
+            };
+            let idx = usize::from(idx);
+            let Some(fty) = field_tys.get(idx) else {
                 return Ok(None);
             };
             let Some(fval) = self.lower_expr_as(value, fty)? else {
@@ -66,7 +66,7 @@ impl<'a> Lowerer<'a> {
             };
             vals[idx] = Some(v);
         }
-        for (idx, (_, fty)) in field_defs.iter().enumerate() {
+        for (idx, fty) in field_tys.iter().enumerate() {
             if vals[idx].is_none() {
                 vals[idx] = Some(self.emit_default_val_non_empty(fty)?);
             }

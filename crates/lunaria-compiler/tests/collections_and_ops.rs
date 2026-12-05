@@ -701,7 +701,7 @@ fn register_pressure_245_to_260_exact_within_bounds_and_clean_error_on_overflow(
 }
 
 #[test]
-fn nested_loop_coalescing_preserves_shared_registers() {
+fn nested_loop_preserves_shared_registers() {
     let src = r#"
 pub fn main() -> i64
     var outer_sum: i64 = 0
