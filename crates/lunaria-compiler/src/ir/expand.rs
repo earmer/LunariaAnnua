@@ -1107,23 +1107,32 @@ fn expand_map_op(
         SemOp::MapGet {
             map,
             key,
+        }
+        | SemOp::MapIndex {
+            map,
+            key,
         } => {
+            let is_opt = matches!(op, SemOp::MapGet { .. });
             let SemType::Map {
                 key: key_ty,
                 val: val_ty,
             } = &sem.val_types[map.0 as usize]
             else {
-                return Err("MapGet on non-Map".into());
+                return Err("MapGet/MapIndex on non-Map".into());
             };
             let map_v = val_map[map.0 as usize][0];
             let key_slots = val_map[key.0 as usize].clone();
             let key_w = slot_ir_types(key_ty, structs).len() as u8;
             let val_ir_tys = slot_ir_types(val_ty, structs);
-            let opt_ir_tys = slot_ir_types(&SemType::Optional(val_ty.clone()), structs);
+            let res_ir_tys = if is_opt {
+                slot_ir_types(&SemType::Optional(val_ty.clone()), structs)
+            } else {
+                val_ir_tys.clone()
+            };
             let (idx, miss_bb, hit_bb, merge_bb) =
                 emit_map_lookup_branch(ir, bb, map_v, key_slots, **key_ty == SemType::Str);
 
-            let miss_args = emit_const_zero_slots(ir, miss_bb, &opt_ir_tys);
+            let miss_args = emit_const_zero_slots(ir, miss_bb, &res_ir_tys);
             ir.set_term(
                 miss_bb,
                 Terminator::Jump {
@@ -1132,9 +1141,12 @@ fn expand_map_op(
                 },
             );
 
-            let tag_some = ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap();
-            let mut hit_args = vec![tag_some];
-            if val_ir_tys.is_empty() {
+            let mut hit_args = Vec::with_capacity(res_ir_tys.len());
+            if is_opt {
+                hit_args
+                    .push(ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(1)).1.unwrap());
+            }
+            if is_opt && val_ir_tys.is_empty() {
                 hit_args
                     .push(ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
             } else {
@@ -1153,49 +1165,7 @@ fn expand_map_op(
             );
 
             *cur_bb = merge_bb;
-            Ok(opt_ir_tys.into_iter().map(|t| ir.add_block_param(merge_bb, t)).collect())
-        }
-        SemOp::MapIndex {
-            map,
-            key,
-        } => {
-            let SemType::Map {
-                key: key_ty,
-                val: val_ty,
-            } = &sem.val_types[map.0 as usize]
-            else {
-                return Err("MapIndex on non-Map".into());
-            };
-            let map_v = val_map[map.0 as usize][0];
-            let key_slots = val_map[key.0 as usize].clone();
-            let key_w = slot_ir_types(key_ty, structs).len() as u8;
-            let val_ir_tys = slot_ir_types(val_ty, structs);
-            let (idx, miss_bb, hit_bb, merge_bb) =
-                emit_map_lookup_branch(ir, bb, map_v, key_slots, **key_ty == SemType::Str);
-
-            let miss_args = emit_const_zero_slots(ir, miss_bb, &val_ir_tys);
-            ir.set_term(
-                miss_bb,
-                Terminator::Jump {
-                    target: merge_bb,
-                    args: miss_args,
-                },
-            );
-
-            let hit_args = emit_array_load(ir, hit_bb, map_v, idx, key_w, &val_ir_tys);
-            if val_ty.needs_arc(structs) {
-                expand_retain(ir, hit_bb, val_ty, &hit_args, structs);
-            }
-            ir.set_term(
-                hit_bb,
-                Terminator::Jump {
-                    target: merge_bb,
-                    args: hit_args,
-                },
-            );
-
-            *cur_bb = merge_bb;
-            Ok(val_ir_tys.into_iter().map(|t| ir.add_block_param(merge_bb, t)).collect())
+            Ok(res_ir_tys.into_iter().map(|t| ir.add_block_param(merge_bb, t)).collect())
         }
         SemOp::MapSet {
             map,

@@ -149,6 +149,7 @@ pub fn generate_module_spanned_with_options(
 
     // Compile each function body through the unified SSA IR pipeline.
     let structs = lower::build_struct_table(checked)?;
+    let sigs = crate::ir::verify::SemSigTable::from_checked(checked)?;
     for i in 0..checked.functions.len() {
         let fn_id = FnId(i);
         let finfo = &checked.functions[i];
@@ -162,28 +163,29 @@ pub fn generate_module_spanned_with_options(
             ));
         };
         opt::prune_unreachable_blocks(&mut sem_func);
-        #[cfg(any(debug_assertions, test))]
-        crate::ir::verify::verify_ir(&sem_func, &structs).map_err(|msg| {
-            LowerError::at(
-                finfo.module,
-                finfo.span,
-                format!("verify_ir after lowering `{}`: {msg}", finfo.name),
-            )
-        })?;
+        crate::ir::verify::verify_ir_with_sigs(&sem_func, &structs, Some(&sigs)).map_err(
+            |msg| {
+                LowerError::at(
+                    finfo.module,
+                    finfo.span,
+                    format!("verify_ir after lowering `{}`: {msg}", finfo.name),
+                )
+            },
+        )?;
         opt::pass_sem_arc(&mut sem_func, &structs);
         sem_func.recompute_preds();
-        #[cfg(any(debug_assertions, test))]
-        crate::ir::verify::verify_ir(&sem_func, &structs).map_err(|msg| {
-            LowerError::at(
-                finfo.module,
-                finfo.span,
-                format!("verify_ir after ARC `{}`: {msg}", finfo.name),
-            )
-        })?;
+        crate::ir::verify::verify_ir_with_sigs(&sem_func, &structs, Some(&sigs)).map_err(
+            |msg| {
+                LowerError::at(
+                    finfo.module,
+                    finfo.span,
+                    format!("verify_ir after ARC `{}`: {msg}", finfo.name),
+                )
+            },
+        )?;
         let mut ir_func = crate::ir::expand::expand_slots(&sem_func, &structs)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
         opt::finalize_flat_ir(&mut ir_func);
-        #[cfg(any(debug_assertions, test))]
         crate::ir::verify::verify_flat_ir(&ir_func).map_err(|msg| {
             LowerError::at(
                 finfo.module,

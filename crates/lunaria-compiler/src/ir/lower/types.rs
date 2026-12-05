@@ -7,7 +7,7 @@ use crate::ir::sem::{SemOp, SemStructDef, SemStructTable, SemType};
 use crate::types::Type;
 
 /// Maps a compiler [`Type`] to its [`SemType`] representation (`None` for unlowerable types).
-pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
+pub(crate) fn lower_type(ty: &Type) -> Option<SemType> {
     match ty {
         Type::Unit => Some(SemType::Unit),
         Type::Bool => Some(SemType::Bool),

@@ -21,7 +21,7 @@ use lunaria_syntax::{AstNode, Span};
 
 use self::helpers::bind_param;
 pub use self::types::build_struct_table;
-use self::types::lower_type;
+pub(crate) use self::types::lower_type;
 use super::expand::slot_ir_types;
 use super::sem::{SemFunc, SemTerminator, SemType};
 use super::{BlockId, LowerError, ValId};
