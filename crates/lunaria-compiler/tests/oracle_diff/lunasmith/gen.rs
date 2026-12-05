@@ -237,13 +237,24 @@ impl Generator {
                     self.expr(Bool, next).binary(op, self.expr(Bool, next))
                 }
             },
-            Str => match self.rng.pick(3) {
+            Str => match self.rng.pick(4) {
                 0 if let Some(v) = self.local(|v| v.ty == OptStr) => {
                     v.value().binary("??", string("luna"))
                 }
+                1 => E::atom("arc_str").call(vec![self.expr(Str, next)]),
                 _ => self.expr(Str, next).binary("+", self.expr(Str, next)),
             },
+            Item => {
+                if self.rng.pick(2) == 0 {
+                    E::atom("arc_item").call(vec![self.expr(Item, next)])
+                } else {
+                    self.base(ty, depth)
+                }
+            }
             OptInt | OptStr => {
+                if ty == OptStr && self.rng.pick(3) == 0 {
+                    return E::atom("arc_opt").call(vec![self.expr(OptStr, next)]);
+                }
                 let vt = payload(ty);
                 if let Some(v) = self.local(|v| map_types(v.ty).is_some_and(|(_, t)| t == vt)) {
                     let (kt, _) = map_types(v.ty).unwrap();
@@ -309,9 +320,13 @@ impl Generator {
         let e = v.value();
         let (place, ty) = match v.ty {
             Pt => (L::Field(e, self.rng.choose(&["x", "y"])), I64),
-            Item => (L::Field(e, "tag"), I64),
-            Box if self.rng.pick(2) == 0 => (L::Field(e, "val"), I64),
-            Box => (L::Index(e.field("arr"), int(0)), I64),
+            Item if self.rng.pick(2) == 0 => (L::Field(e, "tag"), I64),
+            Item => (L::Field(e, "name"), Str),
+            Box => match self.rng.pick(3) {
+                0 => (L::Field(e, "val"), I64),
+                1 => (L::Field(e, "text"), Str),
+                _ => (L::Index(e.field("arr"), int(0)), I64),
+            },
             ArrayInt | ArrayItem => (L::Index(e, int(0)), element(v.ty)),
             StrItem if self.rng.pick(2) == 0 => (L::Field(e.index(key(Str)), "tag"), I64),
             _ if let Some((kt, vt)) = map_types(v.ty) => (L::Index(e, key(kt)), vt),
@@ -486,6 +501,37 @@ pub(super) fn generate(seed: u64) -> GenProgram {
         params: vec![("x", I64)],
         result: Pt,
         body: vec![S::Return(E::Struct(Pt, vec![("x", E::atom("x")), ("y", int(9))]))],
+    });
+    functions.push(GenFn {
+        name: "arc_str",
+        params: vec![("s", Str)],
+        result: Str,
+        body: vec![S::Return(E::atom("s").binary("+", string("!")))],
+    });
+    functions.push(GenFn {
+        name: "arc_item",
+        params: vec![("it", Item)],
+        result: Item,
+        body: vec![S::Return(E::Struct(
+            Item,
+            vec![
+                ("tag", E::atom("it").field("tag").binary("+", int(1))),
+                ("name", E::atom("it").field("name").binary("+", string("?"))),
+            ],
+        ))],
+    });
+    functions.push(GenFn {
+        name: "arc_opt",
+        params: vec![("o", OptStr)],
+        result: OptStr,
+        body: vec![
+            S::Capture(
+                E::atom("o"),
+                "s".into(),
+                vec![S::Return(E::atom("s").binary("+", string(".")))],
+            ),
+            S::Return(E::atom("nil")),
+        ],
     });
     body.push(accumulate(E::atom("point").call(vec![g.expr(I64, 2)]).field("x")));
     g.overwrite_strings(&mut body);
