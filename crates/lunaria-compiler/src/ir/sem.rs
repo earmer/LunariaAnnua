@@ -29,11 +29,9 @@ pub enum SemType {
     Unit,
     Bool,
     I64,
-    U64,
     F64,
     Str,
     DynArray(Box<SemType>),
-    Slice(Box<SemType>),
     Map {
         key: Box<SemType>,
         val: Box<SemType>,
@@ -49,7 +47,6 @@ impl SemType {
         match self {
             Self::Str
             | Self::DynArray(_)
-            | Self::Slice(_)
             | Self::Map {
                 ..
             }
@@ -58,7 +55,7 @@ impl SemType {
             Self::Struct(def) => {
                 structs.get(def).is_some_and(|s| s.fields.iter().any(|f| f.needs_arc(structs)))
             }
-            Self::Unit | Self::Bool | Self::I64 | Self::U64 | Self::F64 => false,
+            Self::Unit | Self::Bool | Self::I64 | Self::F64 => false,
         }
     }
 }
@@ -67,12 +64,7 @@ impl SemType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SemCastKind {
     I64ToF64,
-    U64ToF64,
     F64ToI64,
-    F64ToU64,
-    TruncI32,
-    TruncU8,
-    F64ToF32,
     IntToBool,
     F64ToBool,
     IntBitcast,
@@ -82,12 +74,7 @@ impl SemCastKind {
     pub const fn opcode_kind(self) -> Option<u8> {
         match self {
             Self::I64ToF64 => Some(0),
-            Self::U64ToF64 => Some(1),
             Self::F64ToI64 => Some(2),
-            Self::F64ToU64 => Some(3),
-            Self::TruncI32 => Some(4),
-            Self::TruncU8 => Some(5),
-            Self::F64ToF32 => Some(6),
             Self::IntToBool => Some(7),
             Self::F64ToBool => Some(8),
             Self::IntBitcast => None,
@@ -95,25 +82,10 @@ impl SemCastKind {
     }
 }
 
-/// Range specification for `SemOp::ArrSlice`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SliceRange {
-    Full,
-    Exclusive {
-        lo: ValId,
-        hi: ValId,
-    },
-    Inclusive {
-        lo: ValId,
-        hi: ValId,
-    },
-}
-
 /// Typed semantic SSA instruction operation.
 #[derive(Clone, Debug)]
 pub enum SemOp {
     ConstI64(i64),
-    ConstU64(u64),
     ConstF64(u64),
     ConstBool(bool),
     ConstNull(SemType),
@@ -204,11 +176,6 @@ pub enum SemOp {
         field_path: Vec<usize>,
         val: ValId,
     },
-    ArrSlice {
-        arr: ValId,
-        from_slice: bool,
-        range: SliceRange,
-    },
 
     // --- Maps ---
     MapNew {
@@ -230,18 +197,6 @@ pub enum SemOp {
         map: ValId,
         key: ValId,
         val: ValId,
-    },
-    MapNext {
-        map: ValId,
-        cursor: ValId,
-    },
-    MapEntryKey {
-        map: ValId,
-        entry_idx: ValId,
-    },
-    MapEntryVal {
-        map: ValId,
-        entry_idx: ValId,
     },
 
     // --- Strings & Formatting ---
@@ -284,7 +239,6 @@ macro_rules! visit_sem_uses {
     ($op:expr, $f:expr) => {
         match $op {
             SemOp::ConstI64(_)
-            | SemOp::ConstU64(_)
             | SemOp::ConstF64(_)
             | SemOp::ConstBool(_)
             | SemOp::ConstNull(_)
@@ -370,18 +324,6 @@ macro_rules! visit_sem_uses {
                 map: a,
                 key: b,
             }
-            | SemOp::MapNext {
-                map: a,
-                cursor: b,
-            }
-            | SemOp::MapEntryKey {
-                map: a,
-                entry_idx: b,
-            }
-            | SemOp::MapEntryVal {
-                map: a,
-                entry_idx: b,
-            }
             | SemOp::CmpEqStr {
                 lhs: a,
                 rhs: b,
@@ -417,27 +359,6 @@ macro_rules! visit_sem_uses {
                 ($f)(a);
                 ($f)(b);
                 ($f)(c);
-            }
-            SemOp::ArrSlice {
-                arr,
-                range,
-                ..
-            } => {
-                ($f)(arr);
-                match range {
-                    SliceRange::Full => {}
-                    SliceRange::Exclusive {
-                        lo,
-                        hi,
-                    }
-                    | SliceRange::Inclusive {
-                        lo,
-                        hi,
-                    } => {
-                        ($f)(lo);
-                        ($f)(hi);
-                    }
-                }
             }
             SemOp::StructMake {
                 fields: vs,

@@ -1,9 +1,7 @@
 //! Slot expansion: lowers [`SemFunc`] (1 logical value = 1 `ValId`) into
 //! [`IrFunc`] (flat multi-slot SSA IR with explicit `Retain`/`Release`/`StrRetain`/`StrRelease`).
 
-use crate::ir::sem::{
-    SemCastKind, SemFunc, SemOp, SemStructTable, SemTerminator, SemType, SliceRange,
-};
+use crate::ir::sem::{SemCastKind, SemFunc, SemOp, SemStructTable, SemTerminator, SemType};
 use crate::ir::{BlockId, CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, Terminator, ValId};
 use crate::types::{ModuleId, TypeDefId};
 
@@ -13,10 +11,8 @@ pub fn slot_ir_types(ty: &SemType, structs: &SemStructTable) -> Vec<IrType> {
         SemType::Unit => Vec::new(),
         SemType::Bool => vec![IrType::Bool],
         SemType::I64 => vec![IrType::I64],
-        SemType::U64 => vec![IrType::U64],
         SemType::F64 => vec![IrType::F64],
         SemType::Str => vec![IrType::StrLo, IrType::StrHi],
-        SemType::Slice(_) => vec![IrType::ArcHandle, IrType::I64],
         SemType::DynArray(_)
         | SemType::Map {
             ..
@@ -81,8 +77,7 @@ pub fn drop_masks(ty: &SemType, structs: &SemStructTable) -> Result<(u64, u64), 
         | SemType::Map {
             ..
         }
-        | SemType::RefStruct(_)
-        | SemType::Slice(_) => Ok((1, 0)),
+        | SemType::RefStruct(_) => Ok((1, 0)),
         SemType::Str => Ok((0, 1)),
         SemType::Struct(def) => struct_fields_drop_masks(*def, structs),
         SemType::Optional(inner) => {
@@ -90,7 +85,7 @@ pub fn drop_masks(ty: &SemType, structs: &SemStructTable) -> Result<(u64, u64), 
             shift_drop_masks(am, sm, 1)
                 .ok_or_else(|| "optional ARC/str payload exceeds 64-slot drop mask limit".into())
         }
-        SemType::Unit | SemType::Bool | SemType::I64 | SemType::U64 | SemType::F64 => Ok((0, 0)),
+        SemType::Unit | SemType::Bool | SemType::I64 | SemType::F64 => Ok((0, 0)),
     }
 }
 
@@ -99,14 +94,13 @@ fn sem_to_ir_ret_ty(ty: &SemType, structs: &SemStructTable) -> IrType {
         SemType::Unit => IrType::Unit,
         SemType::Bool => IrType::Bool,
         SemType::I64 => IrType::I64,
-        SemType::U64 => IrType::U64,
         SemType::F64 => IrType::F64,
         SemType::DynArray(_)
         | SemType::Map {
             ..
         }
         | SemType::RefStruct(_) => IrType::ArcHandle,
-        SemType::Str | SemType::Slice(_) => IrType::Struct {
+        SemType::Str => IrType::Struct {
             def: TypeDefId {
                 module: ModuleId(0),
                 index: usize::MAX,
@@ -140,8 +134,7 @@ fn emit_arc_op(
         | SemType::Map {
             ..
         }
-        | SemType::RefStruct(_)
-        | SemType::Slice(_) => {
+        | SemType::RefStruct(_) => {
             if let Some(&h) = slots.first() {
                 let op = if retain {
                     InstOp::Retain(h)
@@ -179,7 +172,7 @@ fn emit_arc_op(
                 }
             }
         }
-        SemType::Unit | SemType::Bool | SemType::I64 | SemType::U64 | SemType::F64 => {}
+        SemType::Unit | SemType::Bool | SemType::I64 | SemType::F64 => {}
     }
 }
 
@@ -265,7 +258,6 @@ fn emit_array_load(
     ir: &mut IrFunc,
     bb: BlockId,
     arr: ValId,
-    slice_meta: Option<ValId>,
     idx: ValId,
     offset: u8,
     slot_tys: &[IrType],
@@ -282,7 +274,6 @@ fn emit_array_load(
         Some(first_ty),
         InstOp::ArrayLoad {
             arr,
-            slice_meta,
             idx,
             offset,
             extra_dsts: extra_dsts.clone(),
@@ -474,9 +465,6 @@ fn expand_inst(
         SemOp::ConstI64(v) => {
             Ok(vec![ir.push_inst(bb, Some(IrType::I64), InstOp::ConstI64(*v)).1.unwrap()])
         }
-        SemOp::ConstU64(v) => {
-            Ok(vec![ir.push_inst(bb, Some(IrType::U64), InstOp::ConstI64(*v as i64)).1.unwrap()])
-        }
         SemOp::ConstF64(bits) => {
             Ok(vec![ir.push_inst(bb, Some(IrType::F64), InstOp::ConstF64(*bits)).1.unwrap()])
         }
@@ -504,7 +492,6 @@ fn expand_inst(
                         lhs: val_map[lhs.0 as usize][0],
                         rhs: val_map[rhs.0 as usize][0],
                         is_float: *lty == SemType::F64,
-                        is_unsigned: *lty == SemType::U64,
                     },
                 )
                 .1
@@ -699,9 +686,6 @@ fn expand_inst(
         }
         | SemOp::ArrFieldSet {
             ..
-        }
-        | SemOp::ArrSlice {
-            ..
         } => expand_arr_op(sem, structs, ir, bb, val_map, &inst.op),
         SemOp::MapNew {
             ..
@@ -716,15 +700,6 @@ fn expand_inst(
             ..
         }
         | SemOp::MapSet {
-            ..
-        }
-        | SemOp::MapNext {
-            ..
-        }
-        | SemOp::MapEntryKey {
-            ..
-        }
-        | SemOp::MapEntryVal {
             ..
         } => expand_map_op(sem, structs, ir, cur_bb, val_map, &inst.op),
         SemOp::LoadStr {
@@ -955,35 +930,28 @@ fn expand_arr_op(
         }
         SemOp::ArrLen {
             arr,
-        } => {
-            let slots = &val_map[arr.0 as usize];
-            let slice_meta = (slots.len() > 1).then(|| slots[1]);
-            Ok(vec![
-                ir.push_inst(
-                    bb,
-                    Some(IrType::I64),
-                    InstOp::ArrayLen {
-                        arr: slots[0],
-                        slice_meta,
-                    },
-                )
-                .1
-                .unwrap(),
-            ])
-        }
+        } => Ok(vec![
+            ir.push_inst(
+                bb,
+                Some(IrType::I64),
+                InstOp::ArrayLen {
+                    arr: val_map[arr.0 as usize][0],
+                },
+            )
+            .1
+            .unwrap(),
+        ]),
         SemOp::ArrGet {
             arr,
             idx,
         } => {
-            let (elem_ty, slice_meta) = match &sem.val_types[arr.0 as usize] {
-                SemType::DynArray(e) => (e.as_ref(), None),
-                SemType::Slice(e) => (e.as_ref(), Some(val_map[arr.0 as usize][1])),
-                _ => return Err("ArrGet on non-array".into()),
+            let SemType::DynArray(elem_ty) = &sem.val_types[arr.0 as usize] else {
+                return Err("ArrGet on non-array".into());
             };
             let arr_v = val_map[arr.0 as usize][0];
             let idx_v = val_map[idx.0 as usize][0];
             let elem_ir_tys = slot_ir_types(elem_ty, structs);
-            let loaded = emit_array_load(ir, bb, arr_v, slice_meta, idx_v, 0, &elem_ir_tys);
+            let loaded = emit_array_load(ir, bb, arr_v, idx_v, 0, &elem_ir_tys);
             if elem_ty.needs_arc(structs) {
                 expand_retain(ir, bb, elem_ty, &loaded, structs);
             }
@@ -994,10 +962,8 @@ fn expand_arr_op(
             idx,
             val,
         } => {
-            let (elem_ty, slice_meta) = match &sem.val_types[arr.0 as usize] {
-                SemType::DynArray(e) => (e.as_ref(), None),
-                SemType::Slice(e) => (e.as_ref(), Some(val_map[arr.0 as usize][1])),
-                _ => return Err("ArrSet on non-array".into()),
+            let SemType::DynArray(elem_ty) = &sem.val_types[arr.0 as usize] else {
+                return Err("ArrSet on non-array".into());
             };
             let arr_v = val_map[arr.0 as usize][0];
             let idx_v = val_map[idx.0 as usize][0];
@@ -1008,14 +974,13 @@ fn expand_arr_op(
                 elem_ty,
                 new_slots,
                 structs,
-                |ir, elem_ir_tys| emit_array_load(ir, bb, arr_v, slice_meta, idx_v, 0, elem_ir_tys),
+                |ir, elem_ir_tys| emit_array_load(ir, bb, arr_v, idx_v, 0, elem_ir_tys),
                 |ir| {
                     ir.push_inst(
                         bb,
                         None,
                         InstOp::ArrayStore {
                             arr: arr_v,
-                            slice_meta,
                             idx: idx_v,
                             offset: 0,
                             vals: new_slots.clone(),
@@ -1030,10 +995,8 @@ fn expand_arr_op(
             idx,
             field_path,
         } => {
-            let (elem_ty, slice_meta) = match &sem.val_types[arr.0 as usize] {
-                SemType::DynArray(e) => (e.as_ref(), None),
-                SemType::Slice(e) => (e.as_ref(), Some(val_map[arr.0 as usize][1])),
-                _ => return Err("ArrFieldGet on non-array".into()),
+            let SemType::DynArray(elem_ty) = &sem.val_types[arr.0 as usize] else {
+                return Err("ArrFieldGet on non-array".into());
             };
             let (off, fty) = resolve_elem_field_path(structs, elem_ty, field_path)?;
             let ir_tys = slot_ir_types(fty, structs);
@@ -1041,7 +1004,6 @@ fn expand_arr_op(
                 ir,
                 bb,
                 val_map[arr.0 as usize][0],
-                slice_meta,
                 val_map[idx.0 as usize][0],
                 off,
                 &ir_tys,
@@ -1057,10 +1019,8 @@ fn expand_arr_op(
             field_path,
             val,
         } => {
-            let (elem_ty, slice_meta) = match &sem.val_types[arr.0 as usize] {
-                SemType::DynArray(e) => (e.as_ref(), None),
-                SemType::Slice(e) => (e.as_ref(), Some(val_map[arr.0 as usize][1])),
-                _ => return Err("ArrFieldSet on non-array".into()),
+            let SemType::DynArray(elem_ty) = &sem.val_types[arr.0 as usize] else {
+                return Err("ArrFieldSet on non-array".into());
             };
             let (off, fty) = resolve_elem_field_path(structs, elem_ty, field_path)?;
             let arr_v = val_map[arr.0 as usize][0];
@@ -1072,14 +1032,13 @@ fn expand_arr_op(
                 fty,
                 new_slots,
                 structs,
-                |ir, ir_tys| emit_array_load(ir, bb, arr_v, slice_meta, idx_v, off, ir_tys),
+                |ir, ir_tys| emit_array_load(ir, bb, arr_v, idx_v, off, ir_tys),
                 |ir| {
                     ir.push_inst(
                         bb,
                         None,
                         InstOp::ArrayStore {
                             arr: arr_v,
-                            slice_meta,
                             idx: idx_v,
                             offset: off,
                             vals: new_slots.clone(),
@@ -1088,43 +1047,6 @@ fn expand_arr_op(
                 },
             );
             Ok(Vec::new())
-        }
-        SemOp::ArrSlice {
-            arr,
-            from_slice,
-            range,
-        } => {
-            let slots = &val_map[arr.0 as usize];
-            let slice_meta = (slots.len() > 1).then(|| slots[1]);
-            let (lo, hi, base_flags) = match range {
-                SliceRange::Full => (None, None, 4u8),
-                SliceRange::Exclusive {
-                    lo,
-                    hi,
-                } => (Some(val_map[lo.0 as usize][0]), Some(val_map[hi.0 as usize][0]), 0u8),
-                SliceRange::Inclusive {
-                    lo,
-                    hi,
-                } => (Some(val_map[lo.0 as usize][0]), Some(val_map[hi.0 as usize][0]), 2u8),
-            };
-            let flags = base_flags | u8::from(*from_slice);
-            let out_meta = ir.new_val(IrType::I64, DEF_PARAM);
-            let (iid, Some(out_arr)) = ir.push_inst(
-                bb,
-                Some(IrType::ArcHandle),
-                InstOp::ArraySlice {
-                    arr: slots[0],
-                    slice_meta,
-                    lo,
-                    hi,
-                    flags,
-                    out_meta,
-                },
-            ) else {
-                return Err("ArraySlice produced no value".into());
-            };
-            ir.val_defs[out_meta.0 as usize] = iid;
-            Ok(vec![out_arr, out_meta])
         }
         _ => unreachable!(),
     }
@@ -1177,7 +1099,6 @@ fn expand_map_op(
                 Some(IrType::I64),
                 InstOp::ArrayLen {
                     arr: val_map[map.0 as usize][0],
-                    slice_meta: None,
                 },
             )
             .1
@@ -1217,7 +1138,7 @@ fn expand_map_op(
                 hit_args
                     .push(ir.push_inst(hit_bb, Some(IrType::I64), InstOp::ConstI64(0)).1.unwrap());
             } else {
-                let loaded = emit_array_load(ir, hit_bb, map_v, None, idx, key_w, &val_ir_tys);
+                let loaded = emit_array_load(ir, hit_bb, map_v, idx, key_w, &val_ir_tys);
                 if val_ty.needs_arc(structs) {
                     expand_retain(ir, hit_bb, val_ty, &loaded, structs);
                 }
@@ -1261,7 +1182,7 @@ fn expand_map_op(
                 },
             );
 
-            let hit_args = emit_array_load(ir, hit_bb, map_v, None, idx, key_w, &val_ir_tys);
+            let hit_args = emit_array_load(ir, hit_bb, map_v, idx, key_w, &val_ir_tys);
             if val_ty.needs_arc(structs) {
                 expand_retain(ir, hit_bb, val_ty, &hit_args, structs);
             }
@@ -1332,7 +1253,7 @@ fn expand_map_op(
                 val_ty,
                 val_slots,
                 structs,
-                |ir, val_ir_tys| emit_array_load(ir, hit_bb, map_v, None, idx, key_w, val_ir_tys),
+                |ir, val_ir_tys| emit_array_load(ir, hit_bb, map_v, idx, key_w, val_ir_tys),
                 |ir| {
                     if !val_slots.is_empty() {
                         ir.push_inst(
@@ -1340,7 +1261,6 @@ fn expand_map_op(
                             None,
                             InstOp::ArrayStore {
                                 arr: map_v,
-                                slice_meta: None,
                                 idx,
                                 offset: key_w,
                                 vals: val_slots.clone(),
@@ -1359,74 +1279,6 @@ fn expand_map_op(
 
             *cur_bb = merge_bb;
             Ok(Vec::new())
-        }
-        SemOp::MapNext {
-            map,
-            cursor,
-        } => Ok(vec![
-            ir.push_inst(
-                bb,
-                Some(IrType::I64),
-                InstOp::MapNext {
-                    map: val_map[map.0 as usize][0],
-                    cursor: val_map[cursor.0 as usize][0],
-                },
-            )
-            .1
-            .unwrap(),
-        ]),
-        SemOp::MapEntryKey {
-            map,
-            entry_idx,
-        } => {
-            let SemType::Map {
-                key: key_ty,
-                ..
-            } = &sem.val_types[map.0 as usize]
-            else {
-                return Err("MapEntryKey on non-Map".into());
-            };
-            let ir_tys = slot_ir_types(key_ty, structs);
-            let loaded = emit_array_load(
-                ir,
-                bb,
-                val_map[map.0 as usize][0],
-                None,
-                val_map[entry_idx.0 as usize][0],
-                0,
-                &ir_tys,
-            );
-            if key_ty.needs_arc(structs) {
-                expand_retain(ir, bb, key_ty, &loaded, structs);
-            }
-            Ok(loaded)
-        }
-        SemOp::MapEntryVal {
-            map,
-            entry_idx,
-        } => {
-            let SemType::Map {
-                key: key_ty,
-                val: val_ty,
-            } = &sem.val_types[map.0 as usize]
-            else {
-                return Err("MapEntryVal on non-Map".into());
-            };
-            let key_w = slot_ir_types(key_ty, structs).len() as u8;
-            let ir_tys = slot_ir_types(val_ty, structs);
-            let loaded = emit_array_load(
-                ir,
-                bb,
-                val_map[map.0 as usize][0],
-                None,
-                val_map[entry_idx.0 as usize][0],
-                key_w,
-                &ir_tys,
-            );
-            if val_ty.needs_arc(structs) {
-                expand_retain(ir, bb, val_ty, &loaded, structs);
-            }
-            Ok(loaded)
         }
         _ => unreachable!(),
     }

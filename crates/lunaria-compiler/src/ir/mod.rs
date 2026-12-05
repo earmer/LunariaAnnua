@@ -80,7 +80,6 @@ pub enum IrType {
     Unit,
     Bool,
     I64,
-    U64,
     F64,
     /// Internal compiler-only place/data pointer (never exposed to user syntax).
     Ptr,
@@ -122,8 +121,6 @@ pub enum CmpOp {
     LeI64,
     GtI64,
     GeI64,
-    LtU64,
-    LeU64,
     EqF64,
     NeF64,
     LtF64,
@@ -151,7 +148,6 @@ pub enum InstOp {
         lhs: ValId,
         rhs: ValId,
         is_float: bool,
-        is_unsigned: bool,
     },
     Neg {
         val: ValId,
@@ -184,7 +180,7 @@ pub enum InstOp {
         val: ValId,
     },
 
-    // --- Arrays, Slices, Maps, Strings & Internal Place Pointers ---
+    // --- Arrays, Maps & Strings ---
     ArrayNew {
         elem_slots: u8,
         arc_mask: u64,
@@ -196,38 +192,23 @@ pub enum InstOp {
     },
     ArrayLen {
         arr: ValId,
-        slice_meta: Option<ValId>,
     },
     ArrayLoad {
         arr: ValId,
-        slice_meta: Option<ValId>,
         idx: ValId,
         offset: u8,
         extra_dsts: Vec<ValId>,
     },
     ArrayStore {
         arr: ValId,
-        slice_meta: Option<ValId>,
         idx: ValId,
         offset: u8,
         vals: Vec<ValId>,
-    },
-    ArraySlice {
-        arr: ValId,
-        slice_meta: Option<ValId>,
-        lo: Option<ValId>,
-        hi: Option<ValId>,
-        flags: u8,
-        out_meta: ValId,
     },
     MapFind {
         map: ValId,
         key_vals: Vec<ValId>,
         is_str: bool,
-    },
-    MapNext {
-        map: ValId,
-        cursor: ValId,
     },
     LoadStr {
         text: String,
@@ -508,57 +489,27 @@ macro_rules! visit_inst_uses {
             | InstOp::Release(v) => ($f)(v),
             InstOp::ArrayLen {
                 arr,
-                slice_meta,
             } => {
                 ($f)(arr);
-                if let Some(m) = slice_meta {
-                    ($f)(m);
-                }
             }
             InstOp::ArrayLoad {
                 arr,
-                slice_meta,
                 idx,
                 ..
             } => {
                 ($f)(arr);
-                if let Some(m) = slice_meta {
-                    ($f)(m);
-                }
                 ($f)(idx);
             }
             InstOp::ArrayStore {
                 arr,
-                slice_meta,
                 idx,
                 vals,
                 ..
             } => {
                 ($f)(arr);
-                if let Some(m) = slice_meta {
-                    ($f)(m);
-                }
                 ($f)(idx);
                 for v in vals {
                     ($f)(v);
-                }
-            }
-            InstOp::ArraySlice {
-                arr,
-                slice_meta,
-                lo,
-                hi,
-                ..
-            } => {
-                ($f)(arr);
-                if let Some(m) = slice_meta {
-                    ($f)(m);
-                }
-                if let Some(l) = lo {
-                    ($f)(l);
-                }
-                if let Some(h) = hi {
-                    ($f)(h);
                 }
             }
             InstOp::MapFind {
@@ -570,13 +521,6 @@ macro_rules! visit_inst_uses {
                 for v in key_vals {
                     ($f)(v);
                 }
-            }
-            InstOp::MapNext {
-                map,
-                cursor,
-            } => {
-                ($f)(map);
-                ($f)(cursor);
             }
             InstOp::CmpEqStr {
                 lhs,

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::ir::opt::sem_cfg::SemDomTree;
 use crate::ir::sem::{
-    SemCastKind, SemFunc, SemInst, SemOp, SemStructTable, SemTerminator, SemType, SliceRange,
+    SemCastKind, SemFunc, SemInst, SemOp, SemStructTable, SemTerminator, SemType,
 };
 use crate::ir::{BlockId, DEF_PARAM, InstId, IrFunc, Terminator, ValId};
 use crate::types::{StructKind, TypeDefId};
@@ -37,7 +37,7 @@ fn expect_type(actual: &SemType, expected: &SemType, ctx: &str) -> Result<(), St
 }
 
 fn is_int(ty: &SemType) -> bool {
-    matches!(ty, SemType::I64 | SemType::U64)
+    matches!(ty, SemType::I64)
 }
 
 fn verify_block_args(
@@ -123,8 +123,8 @@ fn resolve_field_path<'a>(
 
 fn array_elem_ty<'a>(ty: &'a SemType, ctx: &str) -> Result<&'a SemType, String> {
     match ty {
-        SemType::DynArray(elem) | SemType::Slice(elem) => Ok(elem),
-        _ => Err(format!("{ctx}: expected DynArray or Slice, found `{ty:?}`")),
+        SemType::DynArray(elem) => Ok(elem),
+        _ => Err(format!("{ctx}: expected DynArray, found `{ty:?}`")),
     }
 }
 
@@ -169,10 +169,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(rty, &SemType::I64, &ctx)?;
         }
-        SemOp::ConstU64(_) => {
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::U64, &ctx)?;
-        }
         SemOp::ConstF64(_) => {
             let (_, rty) = expect_result(func, iid, inst)?;
             expect_type(rty, &SemType::F64, &ctx)?;
@@ -202,7 +198,7 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             val,
         } => {
             let vty = val_ty(func, *val);
-            if !matches!(vty, SemType::I64 | SemType::U64 | SemType::F64) {
+            if !matches!(vty, SemType::I64 | SemType::F64) {
                 return Err(format!("{ctx}: Neg operand has non-numeric type `{vty:?}`"));
             }
             let (_, rty) = expect_result(func, iid, inst)?;
@@ -232,33 +228,9 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
                     expect_type(src_ty, &SemType::I64, &ctx)?;
                     expect_type(rty, &SemType::F64, &ctx)?;
                 }
-                SemCastKind::U64ToF64 => {
-                    expect_type(src_ty, &SemType::U64, &ctx)?;
-                    expect_type(rty, &SemType::F64, &ctx)?;
-                }
                 SemCastKind::F64ToI64 => {
                     expect_type(src_ty, &SemType::F64, &ctx)?;
                     expect_type(rty, &SemType::I64, &ctx)?;
-                }
-                SemCastKind::F64ToU64 => {
-                    expect_type(src_ty, &SemType::F64, &ctx)?;
-                    expect_type(rty, &SemType::U64, &ctx)?;
-                }
-                SemCastKind::TruncI32 => {
-                    if !is_int(src_ty) && *src_ty != SemType::Bool {
-                        return Err(format!("{ctx}: TruncI32 expects int/bool, got `{src_ty:?}`"));
-                    }
-                    expect_type(rty, &SemType::I64, &ctx)?;
-                }
-                SemCastKind::TruncU8 => {
-                    if !is_int(src_ty) && *src_ty != SemType::Bool {
-                        return Err(format!("{ctx}: TruncU8 expects int/bool, got `{src_ty:?}`"));
-                    }
-                    expect_type(rty, &SemType::U64, &ctx)?;
-                }
-                SemCastKind::F64ToF32 => {
-                    expect_type(src_ty, &SemType::F64, &ctx)?;
-                    expect_type(rty, &SemType::F64, &ctx)?;
                 }
                 SemCastKind::IntToBool => {
                     if !is_int(src_ty) && *src_ty != SemType::Bool {
@@ -454,40 +426,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let fty = resolve_field_path(structs, elem, field_path, &ctx)?;
             expect_type(val_ty(func, *val), fty, &ctx)?;
         }
-        SemOp::ArrSlice {
-            arr,
-            from_slice,
-            range,
-        } => {
-            let arr_ty = val_ty(func, *arr);
-            let is_slice_src = matches!(arr_ty, SemType::Slice(_));
-            if *from_slice != is_slice_src {
-                return Err(format!(
-                    "{ctx}: ArrSlice from_slice={from_slice} mismatches source `{arr_ty:?}`"
-                ));
-            }
-            let elem = array_elem_ty(arr_ty, &ctx)?;
-            match range {
-                SliceRange::Full => {}
-                SliceRange::Exclusive {
-                    lo,
-                    hi,
-                }
-                | SliceRange::Inclusive {
-                    lo,
-                    hi,
-                } => {
-                    if !is_int(val_ty(func, *lo)) {
-                        return Err(format!("{ctx}: ArrSlice lo must be integer"));
-                    }
-                    if !is_int(val_ty(func, *hi)) {
-                        return Err(format!("{ctx}: ArrSlice hi must be integer"));
-                    }
-                }
-            }
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::Slice(Box::new(elem.clone())), &ctx)?;
-        }
         SemOp::MapNew {
             key_ty,
             val_ty: vty,
@@ -535,33 +473,6 @@ fn verify_inst(func: &SemFunc, structs: &SemStructTable, iid: InstId) -> Result<
             let (kty, vty) = map_key_val_ty(val_ty(func, *map), &ctx)?;
             expect_type(val_ty(func, *key), kty, &ctx)?;
             expect_type(val_ty(func, *val), vty, &ctx)?;
-        }
-        SemOp::MapNext {
-            map,
-            cursor,
-        } => {
-            let _ = map_key_val_ty(val_ty(func, *map), &ctx)?;
-            expect_type(val_ty(func, *cursor), &SemType::I64, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, &SemType::I64, &ctx)?;
-        }
-        SemOp::MapEntryKey {
-            map,
-            entry_idx,
-        } => {
-            let (kty, _) = map_key_val_ty(val_ty(func, *map), &ctx)?;
-            expect_type(val_ty(func, *entry_idx), &SemType::I64, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, kty, &ctx)?;
-        }
-        SemOp::MapEntryVal {
-            map,
-            entry_idx,
-        } => {
-            let (_, vty) = map_key_val_ty(val_ty(func, *map), &ctx)?;
-            expect_type(val_ty(func, *entry_idx), &SemType::I64, &ctx)?;
-            let (_, rty) = expect_result(func, iid, inst)?;
-            expect_type(rty, vty, &ctx)?;
         }
         SemOp::LoadStr {
             ..

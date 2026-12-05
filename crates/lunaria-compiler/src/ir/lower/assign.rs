@@ -246,7 +246,7 @@ impl<'a> Lowerer<'a> {
             return Ok(false);
         };
         let arr_ty = self.expr_type(arr_ast);
-        if !matches!(arr_ty, Type::DynArray(_) | Type::Slice(_) | Type::Map(..)) {
+        if !matches!(arr_ty, Type::DynArray(_) | Type::Map(..)) {
             return Ok(false);
         }
         let Some(container) = self.lower_scalar(arr_ast)? else {
@@ -261,7 +261,7 @@ impl<'a> Lowerer<'a> {
         };
 
         match arr_ty {
-            Type::DynArray(_) | Type::Slice(_) => {
+            Type::DynArray(_) => {
                 let val_to_store = if op == AssignOp::Assign {
                     let Some(rhs) = self.lower_expr_as(value, &fty)?.and_then(|v| v.val) else {
                         return Ok(false);
@@ -351,24 +351,18 @@ impl<'a> Lowerer<'a> {
         if let Type::Map(key_ty, val_ty) = self.expr_type(object) {
             return self.lower_assign_map_index(object, index, value, &key_ty, &val_ty);
         }
-        let (elem, is_slice) = match self.expr_type(object) {
-            Type::DynArray(elem) => (*elem, false),
-            Type::Slice(elem) => (*elem, true),
-            _ => return Ok(false),
+        let Type::DynArray(elem) = self.expr_type(object) else {
+            return Ok(false);
         };
-        if is_slice && !self.expr_type(index).is_int() {
-            return Err("array indices and slice endpoints must be integers".into());
-        }
+        let elem = *elem;
         let Some(arr) = self.lower_scalar(object)? else {
             return Ok(false);
         };
         let Some(idx) = self.lower_scalar(index)? else {
             return Ok(false);
         };
-        if !is_slice {
-            let actual = self.expr_type(value);
-            self.check_elem_type(&actual, &elem)?;
-        }
+        let actual = self.expr_type(value);
+        self.check_elem_type(&actual, &elem)?;
         let Some(rhs) = self.lower_expr_as(value, &elem)?.and_then(|v| v.val) else {
             return Ok(false);
         };
@@ -397,7 +391,7 @@ impl<'a> Lowerer<'a> {
             return Ok(false);
         };
         match self.expr_type(object) {
-            Type::DynArray(_) | Type::Slice(_) => {
+            Type::DynArray(_) => {
                 let Some(arr) = self.lower_scalar(object)? else {
                     return Ok(false);
                 };

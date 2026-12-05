@@ -12,7 +12,7 @@ use std::path::Path;
 
 use lunaria_vm::Module;
 
-pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo, check_program};
+pub use checker::{CheckedProgram, FieldInfo, FnId, FnInfo, StructInfo, check_program};
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
 pub use ir::generate_module;
 pub use lunaria_syntax::Severity;

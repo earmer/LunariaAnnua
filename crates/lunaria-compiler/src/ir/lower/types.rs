@@ -11,22 +11,10 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
     match ty {
         Type::Unit => Some(SemType::Unit),
         Type::Bool => Some(SemType::Bool),
-        Type::I32
-        | Type::I64
-        | Type::Enum(_)
-        | Type::Result(_)
-        | Type::Fn {
-            ..
-        }
-        | Type::Weak(_)
-        | Type::Interface(_)
-        | Type::BuiltinNamed(_)
-        | Type::Unknown => Some(SemType::I64),
-        Type::U8 | Type::U64 | Type::Rid => Some(SemType::U64),
-        Type::F32 | Type::F64 => Some(SemType::F64),
+        Type::I64 | Type::Unknown => Some(SemType::I64),
+        Type::F64 => Some(SemType::F64),
         Type::Str => Some(SemType::Str),
         Type::DynArray(elem) => Some(SemType::DynArray(Box::new(lower_type(elem)?))),
-        Type::Slice(elem) => Some(SemType::Slice(Box::new(lower_type(elem)?))),
         Type::Map(k, v) => Some(SemType::Map {
             key: Box::new(lower_type(k)?),
             val: Box::new(lower_type(v)?),
@@ -34,7 +22,7 @@ pub(super) fn lower_type(ty: &Type) -> Option<SemType> {
         Type::Struct(id) => Some(SemType::Struct(*id)),
         Type::RefStruct(id) => Some(SemType::RefStruct(*id)),
         Type::Optional(inner) => Some(SemType::Optional(Box::new(lower_type(inner)?))),
-        Type::Module(_) | Type::Error => None,
+        Type::Error => None,
     }
 }
 
@@ -99,8 +87,7 @@ impl<'a> Lowerer<'a> {
         let val = match ty {
             Type::Unit => self.emit_const_null(SemType::Unit),
             Type::Bool => self.emit_const_bool(false),
-            Type::U8 | Type::U64 | Type::Rid => self.emit_const_u64(0),
-            Type::F32 | Type::F64 => {
+            Type::F64 => {
                 self.func.push_inst(self.cur_bb, Some(SemType::F64), SemOp::ConstF64(0)).1.unwrap()
             }
             Type::Str => self.emit_load_str(String::new()),
@@ -158,7 +145,7 @@ impl<'a> Lowerer<'a> {
                     .1
                     .unwrap()
             }
-            Type::RefStruct(_) | Type::Slice(_) => self.emit_const_null(sem_ty),
+            Type::RefStruct(_) => self.emit_const_null(sem_ty),
             _ => self.emit_const_i64(0),
         };
         Ok(val)

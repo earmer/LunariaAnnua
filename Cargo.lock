@@ -150,7 +150,6 @@ dependencies = [
 name = "lunaria-compiler"
 version = "0.1.0"
 dependencies = [
- "lunaria-handles",
  "lunaria-syntax",
  "lunaria-vm",
  "serde",

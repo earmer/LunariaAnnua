@@ -35,7 +35,6 @@ pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
 pub(super) fn to_cmp_op(
     op: BinOp,
     is_float: bool,
-    is_unsigned: bool,
     l: ValId,
     r: ValId,
 ) -> Option<(CmpOp, ValId, ValId)> {
@@ -61,8 +60,6 @@ pub(super) fn to_cmp_op(
         BinOp::Lt => Some((
             if is_float {
                 CmpOp::LtF64
-            } else if is_unsigned {
-                CmpOp::LtU64
             } else {
                 CmpOp::LtI64
             },
@@ -72,8 +69,6 @@ pub(super) fn to_cmp_op(
         BinOp::Le => Some((
             if is_float {
                 CmpOp::LeF64
-            } else if is_unsigned {
-                CmpOp::LeU64
             } else {
                 CmpOp::LeI64
             },
@@ -83,8 +78,6 @@ pub(super) fn to_cmp_op(
         BinOp::Gt => {
             if is_float {
                 Some((CmpOp::LtF64, r, l))
-            } else if is_unsigned {
-                Some((CmpOp::LtU64, r, l))
             } else {
                 Some((CmpOp::GtI64, l, r))
             }
@@ -92,8 +85,6 @@ pub(super) fn to_cmp_op(
         BinOp::Ge => {
             if is_float {
                 Some((CmpOp::LeF64, r, l))
-            } else if is_unsigned {
-                Some((CmpOp::LeU64, r, l))
             } else {
                 Some((CmpOp::GeI64, l, r))
             }
@@ -127,10 +118,6 @@ impl<'a> Lowerer<'a> {
         self.func.push_inst(self.cur_bb, Some(SemType::I64), SemOp::ConstI64(v)).1.unwrap()
     }
 
-    pub(super) fn emit_const_u64(&mut self, v: u64) -> ValId {
-        self.func.push_inst(self.cur_bb, Some(SemType::U64), SemOp::ConstU64(v)).1.unwrap()
-    }
-
     pub(super) fn emit_const_bool(&mut self, b: bool) -> ValId {
         self.func.push_inst(self.cur_bb, Some(SemType::Bool), SemOp::ConstBool(b)).1.unwrap()
     }
@@ -152,27 +139,7 @@ impl<'a> Lowerer<'a> {
             .unwrap()
     }
 
-    pub(super) fn coerce_int_sem_type(&mut self, val: ValId, target: &SemType) -> ValId {
-        let cur = &self.func.val_types[val.0 as usize];
-        if cur == target {
-            return val;
-        }
-        if matches!(cur, SemType::I64 | SemType::U64)
-            && matches!(target, SemType::I64 | SemType::U64)
-        {
-            return self
-                .func
-                .push_inst(
-                    self.cur_bb,
-                    Some(target.clone()),
-                    SemOp::Cast {
-                        val,
-                        kind: SemCastKind::IntBitcast,
-                    },
-                )
-                .1
-                .unwrap();
-        }
+    pub(super) fn coerce_int_sem_type(&mut self, val: ValId, _target: &SemType) -> ValId {
         val
     }
 
@@ -441,9 +408,6 @@ impl<'a> Lowerer<'a> {
         let Some(dst_sem) = lower_type(dst) else {
             return Ok(None);
         };
-        // CastKind codes matching `OP_CAST` in `csrc/vm_ops.inc`:
-        // 0=I64->F64, 1=U64->F64, 2=F64->I64, 3=F64->U64,
-        // 4=TruncI32, 5=TruncU8, 6=F64->F32, 7=Int->Bool, 8=F64->Bool
         let emit = |this: &mut Self, v: ValId, ty: SemType, kind: SemCastKind| -> ValId {
             this.func
                 .push_inst(
@@ -457,54 +421,18 @@ impl<'a> Lowerer<'a> {
                 .1
                 .unwrap()
         };
-        let is_signed_int = |t: &Type| matches!(t, Type::I64 | Type::I32);
-        let is_unsigned_int = |t: &Type| matches!(t, Type::U64 | Type::U8 | Type::Bool);
-        let is_any_int = |t: &Type| is_signed_int(t) || is_unsigned_int(t);
-        let is_float = |t: &Type| matches!(t, Type::F64 | Type::F32);
 
         let res = match (src, dst) {
-            (s, d) if s == d && !matches!(d, Type::U8 | Type::I32 | Type::F32) => val,
-            (s, Type::F64) if is_signed_int(s) => {
-                emit(self, val, SemType::F64, SemCastKind::I64ToF64)
+            (s, d) if s == d => val,
+            (Type::I64, Type::F64) => emit(self, val, SemType::F64, SemCastKind::I64ToF64),
+            (Type::Bool, Type::F64) => {
+                let i = emit(self, val, SemType::I64, SemCastKind::IntBitcast);
+                emit(self, i, SemType::F64, SemCastKind::I64ToF64)
             }
-            (s, Type::F64) if is_unsigned_int(s) => {
-                emit(self, val, SemType::F64, SemCastKind::U64ToF64)
-            }
-            (s, Type::F32) if is_signed_int(s) => {
-                let f = emit(self, val, SemType::F64, SemCastKind::I64ToF64);
-                emit(self, f, SemType::F64, SemCastKind::F64ToF32)
-            }
-            (s, Type::F32) if is_unsigned_int(s) => {
-                let f = emit(self, val, SemType::F64, SemCastKind::U64ToF64);
-                emit(self, f, SemType::F64, SemCastKind::F64ToF32)
-            }
-            (s, Type::F32) if is_float(s) => emit(self, val, SemType::F64, SemCastKind::F64ToF32),
-            (Type::F32, Type::F64) => val,
-            (s, Type::I64) if is_float(s) => emit(self, val, SemType::I64, SemCastKind::F64ToI64),
-            (s, Type::U64) if is_float(s) => emit(self, val, SemType::U64, SemCastKind::F64ToU64),
-            (s, Type::I32) if is_float(s) => {
-                let i = emit(self, val, SemType::I64, SemCastKind::F64ToI64);
-                emit(self, i, SemType::I64, SemCastKind::TruncI32)
-            }
-            (s, Type::U8) if is_float(s) => {
-                let u = emit(self, val, SemType::U64, SemCastKind::F64ToU64);
-                emit(self, u, SemType::U64, SemCastKind::TruncU8)
-            }
-            (s, Type::I32) if is_any_int(s) => emit(self, val, SemType::I64, SemCastKind::TruncI32),
-            (s, Type::U8) if is_any_int(s) => emit(self, val, SemType::U64, SemCastKind::TruncU8),
-            (s, Type::I64 | Type::U64) if is_any_int(s) => {
-                if self.func.val_types[val.0 as usize] == dst_sem {
-                    self.func.push_inst(self.cur_bb, Some(dst_sem), SemOp::Copy(val)).1.unwrap()
-                } else {
-                    emit(self, val, dst_sem, SemCastKind::IntBitcast)
-                }
-            }
-            (s, Type::Bool) if is_any_int(s) => {
-                emit(self, val, SemType::Bool, SemCastKind::IntToBool)
-            }
-            (s, Type::Bool) if is_float(s) => {
-                emit(self, val, SemType::Bool, SemCastKind::F64ToBool)
-            }
+            (Type::F64, Type::I64) => emit(self, val, SemType::I64, SemCastKind::F64ToI64),
+            (Type::Bool, Type::I64) => emit(self, val, dst_sem, SemCastKind::IntBitcast),
+            (Type::I64, Type::Bool) => emit(self, val, SemType::Bool, SemCastKind::IntToBool),
+            (Type::F64, Type::Bool) => emit(self, val, SemType::Bool, SemCastKind::F64ToBool),
             _ => return Ok(None),
         };
         Ok(Some(res))

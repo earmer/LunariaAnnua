@@ -3,16 +3,12 @@ use std::fmt::{self, Write};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GenType {
     I64,
-    U64,
-    U8,
-    I32,
     F64,
     Bool,
     Str,
     Pt,
     Item,
     Box,
-    Kind,
     OptInt,
     OptStr,
     ArrayInt,
@@ -29,16 +25,12 @@ impl fmt::Display for GenType {
         use GenType::*;
         f.write_str(match self {
             I64 => "i64",
-            U64 => "u64",
-            U8 => "u8",
-            I32 => "i32",
             F64 => "f64",
             Bool => "bool",
             Str => "str",
             Pt => "Pt",
             Item => "Item",
             Box => "Box",
-            Kind => "Kind",
             OptInt => "?i64",
             OptStr => "?str",
             ArrayInt => "[..]i64",
@@ -65,9 +57,9 @@ pub(super) enum GenStmt {
     Assign(GenLValue, &'static str, GenExpr),
     If(GenExpr, Vec<Self>, Vec<Self>),
     Capture(GenExpr, String, Vec<Self>),
-    For(Vec<String>, GenExpr, Vec<Self>),
     While(GenExpr, Vec<Self>),
-    Match(GenExpr, Vec<(&'static str, Self)>),
+    Break,
+    Continue,
     Effect(GenExpr),
     Return(GenExpr),
 }
@@ -203,24 +195,13 @@ fn block(out: &mut String, depth: usize, stmts: &[GenStmt]) -> fmt::Result {
                 block(out, depth + 1, body)?;
                 writeln!(out, "{indent}end")?;
             }
-            GenStmt::For(names, range, body) => {
-                writeln!(out, "for {} in {range} do", names.join(", "))?;
-                block(out, depth + 1, body)?;
-                writeln!(out, "{indent}end")?;
-            }
             GenStmt::While(cond, body) => {
                 writeln!(out, "while {cond} do")?;
                 block(out, depth + 1, body)?;
                 writeln!(out, "{indent}end")?;
             }
-            GenStmt::Match(value, arms) => {
-                writeln!(out, "match {value}")?;
-                for (pattern, stmt) in arms {
-                    writeln!(out, "{indent}    case {pattern} =>")?;
-                    block(out, depth + 2, std::slice::from_ref(stmt))?;
-                }
-                writeln!(out, "{indent}end")?;
-            }
+            GenStmt::Break => writeln!(out, "break")?,
+            GenStmt::Continue => writeln!(out, "continue")?,
             GenStmt::Effect(expr) => writeln!(out, "{expr}")?,
             GenStmt::Return(expr) => writeln!(out, "return {expr}")?,
         }
@@ -231,7 +212,7 @@ fn block(out: &mut String, depth: usize, stmts: &[GenStmt]) -> fmt::Result {
 impl GenProgram {
     pub fn pretty_print(&self) -> String {
         let mut out = String::from(
-            "struct Pt\n x: i64\n y: i64\nend\nstruct Item\n tag: i64\n name: str\nend\nref struct Box\n val: i64\n text: str\n arr: [..]i64\nend\nenum Kind\n A\n B\n C\nend\n",
+            "struct Pt\n x: i64\n y: i64\nend\nstruct Item\n tag: i64\n name: str\nend\nref struct Box\n val: i64\n text: str\n arr: [..]i64\nend\n",
         );
         for function in &self.0 {
             if function.name == "main" {

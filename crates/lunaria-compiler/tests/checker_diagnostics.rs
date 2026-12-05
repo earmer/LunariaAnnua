@@ -6,80 +6,49 @@ use common::assert_compile_err_code;
 use lunaria_compiler::compile_source;
 
 #[test]
-fn negative_capability_no_alloc_direct_and_transitive() {
-    assert_compile_err_code(
-        "no_alloc_direct",
-        r#"
-@no_alloc
-fn bad_drag_alloc() -> [..]i64
-    return [1, 2, 3]
-end
-"#,
-        "E3201",
-    );
-    assert_compile_err_code(
-        "no_alloc_trans",
-        r#"
-ref struct Node
-    id: i64
-end
-fn make_node() -> Node
-    return Node{ id = 1 }
-end
-@no_alloc
-fn fast_path() -> Node
-    return make_node()
-end
-"#,
-        "E3201",
-    );
-}
-
-#[test]
-fn negative_capability_readonly_append_and_sandbox_io() {
-    assert_compile_err_code(
-        "ro_mut",
-        r#"
-@transactional
-fn commit_counter(current: i64, delta: i64) -> i64
-    return current + delta
-end
-@readonly_append
-fn bad_idle_mutate() -> i64
-    return commit_counter(1, 2)
-end
-"#,
-        "E3202",
-    );
-
-    let err = compile_source(
-        "sandbox_io",
-        r#"
-import std.fs
-fn helper() -> str
-    return fs.read_text("secret.txt")
-end
-@sandbox
-fn untrusted() -> str
-    return helper()
-end
-"#,
-    )
-    .expect_err("sandbox_io");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3203"));
-    let json = err.to_json().expect("json serialization");
-    assert!(json.contains("\"code\":\"E3203\""));
-    assert!(json.contains("\"file\":\"<memory>\""));
-}
-
-#[test]
-fn collection_defaults_and_recursive_struct_rejected() {
-    for (code, src) in [
-        ("E3201", "@no_alloc\npub fn main() -> i64\n var a: [..]i64\n return a.len\nend"),
-        ("E3105", "struct Box\n next: ?Box\nend"),
-    ] {
-        assert_compile_err_code("allocation_rules", src, code);
+fn removed_peripheral_features_rejected_at_checker_front_door() {
+    let cases = [
+        ("u64_ty", "pub fn main(x: u64) -> u64\n    return x\nend\n"),
+        ("i32_ty", "pub fn main(x: i32) -> i32\n    return x\nend\n"),
+        ("u8_ty", "pub fn main(x: u8) -> u8\n    return x\nend\n"),
+        ("f32_ty", "pub fn main(x: f32) -> f32\n    return x\nend\n"),
+        ("slice_ty", "pub fn main(x: []i64) -> i64\n    return 0\nend\n"),
+        (
+            "slice_expr",
+            "pub fn main() -> i64\n    let a = [1, 2, 3]\n    let _ = a[0..2]\n    return 0\nend\n",
+        ),
+        (
+            "for_loop",
+            "pub fn main() -> i64\n    for i in 0..3 do\n        let _ = i\n    end\n    return 0\nend\n",
+        ),
+        (
+            "enum_decl",
+            "enum Color\n    Red\n    Blue\nend\npub fn main() -> i64\n    return 0\nend\n",
+        ),
+        (
+            "match_expr",
+            "pub fn main() -> i64\n    match 1\n        case 1 => return 1\n        case _ => return 0\n    end\nend\n",
+        ),
+        (
+            "named_arg",
+            "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(b = 1, a = 2)\nend\n",
+        ),
+        (
+            "method_recv",
+            "struct Pt\n    x: i64\nend\nfn (p: Pt) get() -> i64\n    return p.x\nend\npub fn main() -> i64\n    return 0\nend\n",
+        ),
+        ("import_decl", "import std.fs\npub fn main() -> i64\n    return 0\nend\n"),
+        ("cap_no_alloc", "@no_alloc\npub fn main() -> i64\n    return 0\nend\n"),
+        ("cap_sandbox", "@sandbox\npub fn main() -> i64\n    return 0\nend\n"),
+    ];
+    for (name, src) in cases {
+        assert_compile_err_code(name, src, "E3900");
     }
+}
+
+#[test]
+fn recursive_value_struct_rejected() {
+    assert_compile_err_code("recursive_struct", "struct Box\n next: ?Box\nend", "E3105");
 }
 
 #[test]
@@ -178,34 +147,6 @@ fn invalid_collection_indexing_and_literal_types_rejected() {
 }
 
 #[test]
-fn duplicate_and_unknown_named_arguments_rejected() {
-    let dup = compile_source(
-        "dup_named_arg",
-        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, a = 2)\nend\n",
-    )
-    .expect_err("duplicate named argument must fail");
-    assert!(
-        dup.diagnostics
-            .items
-            .iter()
-            .any(|d| d.code == "E3002" && d.message.contains("duplicate argument"))
-    );
-
-    let unknown = compile_source(
-        "unknown_named_arg",
-        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, z = 2)\nend\n",
-    )
-    .expect_err("unknown named argument must fail");
-    assert!(
-        unknown
-            .diagnostics
-            .items
-            .iter()
-            .any(|d| d.code == "E3002" && d.message.contains("unknown parameter name `z`"))
-    );
-}
-
-#[test]
 fn temporary_value_struct_field_assignment_rejected() {
     assert_compile_err_code(
         "temp_struct_call_field_assign",
@@ -220,7 +161,7 @@ fn temporary_value_struct_field_assignment_rejected() {
 }
 
 #[test]
-fn phase3_immutability_type_checks_and_sandbox_host_rejected() {
+fn immutability_and_type_checks_rejected() {
     assert_compile_err_code(
         "let_reassign_rejected",
         "pub fn main() -> i64\n    let x = 1\n    x = 2\n    return x\nend\n",
@@ -232,11 +173,6 @@ fn phase3_immutability_type_checks_and_sandbox_host_rejected() {
         "E3005",
     );
     assert_compile_err_code(
-        "for_binding_reassign_rejected",
-        "pub fn main() -> i64\n    for i in 0..3 do\n        i = 9\n    end\n    return 0\nend\n",
-        "E3005",
-    );
-    assert_compile_err_code(
         "str_plus_assign_rejected",
         "pub fn main() -> i64\n    var s = \"a\"\n    s += \"b\"\n    return s.len\nend\n",
         "E3013",
@@ -245,10 +181,5 @@ fn phase3_immutability_type_checks_and_sandbox_host_rejected() {
         "wrong_arg_type_rejected",
         "fn add1(x: i64) -> i64\n    return x + 1\nend\npub fn main() -> i64\n    return add1(\"bad\")\nend\n",
         "E3002",
-    );
-    assert_compile_err_code(
-        "sandbox_calling_host_rejected",
-        "@host\nfn host_ping() -> i64\n    return 0\nend\n@sandbox\npub fn main() -> i64\n    return host_ping()\nend\n",
-        "E3203",
     );
 }

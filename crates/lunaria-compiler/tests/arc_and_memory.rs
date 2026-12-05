@@ -96,22 +96,6 @@ end
 }
 
 #[test]
-fn arc_escaping_slice_alias_zero_leaks() {
-    let src = r#"
-pub fn main() -> i64
-    let a = [10, 20, 30, 40]
-    let s = a[1..3]
-    var sum: i64 = 0
-    if s.len == 2 then
-        sum = s[0] + s[1]
-    end
-    return sum
-end
-"#;
-    assert_eq!(run_source(src), 50);
-}
-
-#[test]
 fn side_effecting_receiver_evaluated_once() {
     let src = r#"
 ref struct Counter

@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use super::ast::{GenExpr as E, GenFn, GenLValue as L, GenProgram, GenStmt as S, GenType as T};
 use T::*;
 
-const TYPES: [T; 20] = [
-    I64, U64, U8, I32, F64, Bool, Str, Pt, Item, Box, Kind, OptInt, OptStr, ArrayInt, ArrayItem,
-    IntInt, IntStr, StrInt, StrItem, StrStr,
+const TYPES: [T; 16] = [
+    I64, F64, Bool, Str, Pt, Item, Box, OptInt, OptStr, ArrayInt, ArrayItem, IntInt, IntStr,
+    StrInt, StrItem, StrStr,
 ];
 const INTS: [i64; 10] = [0, 1, -1, 2, 7, 100, 200, 255, i64::MAX, i64::MIN];
 const STRINGS: [&str; 7] = [
@@ -50,6 +52,7 @@ struct Generator {
     rng: SplitMix64,
     scopes: Vec<Vec<Local>>,
     next: usize,
+    loop_depth: usize,
 }
 
 fn int(value: i64) -> E {
@@ -100,16 +103,6 @@ fn payload(ty: T) -> T {
 fn accumulate(value: E) -> S {
     S::Assign(L::Local("acc".into()), "+=", value)
 }
-fn range(lo: i64, inclusive: bool, hi: i64) -> E {
-    int(lo).binary(
-        if inclusive {
-            "..="
-        } else {
-            ".."
-        },
-        int(hi),
-    )
-}
 
 impl Generator {
     fn name(&mut self) -> String {
@@ -126,13 +119,37 @@ impl Generator {
     }
 
     fn bind(&mut self, ty: T, mutable: bool, value: E) -> S {
-        let name = self.name();
+        let name = if self.scopes.len() > 1 && self.rng.pick(3) == 0 {
+            let current: HashSet<&str> =
+                self.scopes.last().unwrap().iter().map(|v| v.name.as_str()).collect();
+            let outer: Vec<String> = self.scopes[..self.scopes.len() - 1]
+                .iter()
+                .flatten()
+                .filter(|v| v.name != "acc" && !current.contains(v.name.as_str()))
+                .map(|v| v.name.clone())
+                .collect();
+            if outer.is_empty() {
+                self.name()
+            } else {
+                outer[self.rng.pick(outer.len())].clone()
+            }
+        } else {
+            self.name()
+        };
         self.add(name.clone(), ty, mutable);
         S::Bind(name, ty, mutable, value)
     }
 
     fn local(&mut self, filter: impl Fn(&Local) -> bool) -> Option<Local> {
-        let choices: Vec<_> = self.scopes.iter().flatten().filter(|v| filter(v)).collect();
+        let mut seen = HashSet::new();
+        let mut choices = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for v in scope.iter().rev() {
+                if seen.insert(v.name.as_str()) && filter(v) {
+                    choices.push(v);
+                }
+            }
+        }
         (!choices.is_empty()).then(|| choices[self.rng.pick(choices.len())].clone())
     }
 
@@ -140,11 +157,9 @@ impl Generator {
         let mut val = |ty| self.expr(ty, depth.saturating_sub(1));
         match ty {
             I64 => int(self.rng.choose(&INTS)),
-            U64 | U8 | I32 => int(self.rng.choose(&[0, 1, 2, 7, 100, 200, 255])).cast(ty),
             F64 => E::atom(self.rng.choose(&["0.0", "0.5", "-1.25", "7.75", "200.25"])),
             Bool => E::atom(self.rng.pick(2) == 0),
             Str => string(self.rng.choose(&STRINGS)),
-            Kind => E::atom(self.rng.choose(&["Kind.A", "Kind.B", "Kind.C"])),
             Pt => E::Struct(Pt, vec![("x", val(I64)), ("y", val(I64))]),
             Item => E::Struct(Item, vec![("tag", val(I64)), ("name", val(Str))]),
             Box => {
@@ -205,7 +220,7 @@ impl Generator {
                     },
                 )
             }
-            U64 | U8 | I32 | F64 => {
+            F64 => {
                 if self.rng.pick(3) == 0 {
                     return self.expr(I64, next).cast(ty);
                 }
@@ -251,7 +266,7 @@ impl Generator {
         // Equal-length strings in the pool make the content comparisons observable.
         match ty {
             I64 => e,
-            U64 | U8 | I32 | F64 | Bool => e.cast(I64),
+            F64 | Bool => e.cast(I64),
             Str => STRINGS.iter().copied().fold(e.clone().field("len"), |acc, candidate| {
                 acc.binary("*", int(3))
                     .binary("+", e.clone().binary("==", string(candidate)).cast(I64))
@@ -263,11 +278,6 @@ impl Generator {
                 .field("val")
                 .binary("+", self.observe(e.clone().field("text"), Str))
                 .binary("+", self.observe(e.field("arr"), ArrayInt)),
-            Kind => e
-                .clone()
-                .binary("==", E::atom("Kind.A"))
-                .cast(I64)
-                .binary("+", e.binary("==", E::atom("Kind.B")).cast(I64).binary("*", int(2))),
             OptInt | OptStr => {
                 let vt = payload(ty);
                 self.observe(
@@ -331,9 +341,13 @@ impl Generator {
 
     fn statement(&mut self, depth: usize) -> Vec<S> {
         let stmt = match self.rng.pick(if depth == 0 {
-            3
+            if self.loop_depth > 0 {
+                4
+            } else {
+                3
+            }
         } else {
-            9
+            7
         }) {
             0 => {
                 let ty = self.rng.choose(&TYPES);
@@ -354,6 +368,13 @@ impl Generator {
                     accumulate(self.expr(I64, 2))
                 }
             }
+            3 if depth == 0 => {
+                if self.rng.pick(2) == 0 {
+                    S::Break
+                } else {
+                    S::Continue
+                }
+            }
             3 => {
                 let (cond, invert) = if self.rng.pick(100) < 15 {
                     self.short_circuit()
@@ -370,62 +391,29 @@ impl Generator {
             }
             4 => {
                 let name = self.name();
-                if self.rng.pick(100) < 15 {
-                    let trap = int(1).binary("/", int(0));
-                    return vec![S::For(vec![name], range(5, false, 2), vec![accumulate(trap)])];
-                }
-                let count = self.rng.pick(4) as i64;
-                let inclusive = self.rng.pick(2) == 0;
-                let body = self.nested(depth - 1, vec![(name.clone(), I64)]);
-                S::For(vec![name], range(0, inclusive, count), body)
-            }
-            5 => {
-                let name = self.name();
                 let condition =
-                    E::atom(&name).binary("<", int(2)).binary("and", self.expr(Bool, 2));
+                    E::atom(&name).binary("<", int(3)).binary("and", self.expr(Bool, 2));
+                self.loop_depth += 1;
                 let mut body = vec![S::Assign(L::Local(name.clone()), "+=", int(1))];
                 body.extend(self.nested(depth - 1, vec![]));
+                self.loop_depth -= 1;
                 return vec![S::Bind(name, I64, true, int(0)), S::While(condition, body)];
             }
-            6 => {
+            5 => {
                 let ty = self.rng.choose(&[OptInt, OptStr]);
                 let value = self.expr(ty, 2);
-                let capture = self.name();
-                let body = self.nested(depth - 1, vec![(capture.clone(), payload(ty))]);
                 let binding = self.bind(ty, false, value);
                 let opt = self.scopes.last().unwrap().last().unwrap().value();
+                let capture = self.name();
+                let body = self.nested(depth - 1, vec![(capture.clone(), payload(ty))]);
                 return vec![binding, S::Capture(opt, capture, body)];
             }
-            7 => {
-                let ty = self.rng.choose(&[I64, Kind]);
-                let pattern = if ty == I64 {
-                    "-1"
-                } else {
-                    ".B"
-                };
-                S::Match(
-                    self.expr(ty, 2),
-                    vec![(pattern, accumulate(int(3))), ("_", accumulate(int(5)))],
-                )
-            }
             _ => {
-                if let Some(coll) = self.local(|v| {
-                    matches!(
-                        v.ty,
-                        ArrayInt | ArrayItem | IntInt | IntStr | StrInt | StrItem | StrStr
-                    )
-                }) {
-                    let value = self.name();
-                    if let Some((kt, vt)) = map_types(coll.ty) {
-                        let k = self.name();
-                        let body = vec![
-                            accumulate(self.observe(E::atom(&k), kt)),
-                            accumulate(self.observe(E::atom(&value), vt)),
-                        ];
-                        S::For(vec![k, value], coll.value(), body)
+                if self.loop_depth > 0 && self.rng.pick(2) == 0 {
+                    if self.rng.pick(2) == 0 {
+                        S::Break
                     } else {
-                        let body = self.nested(depth - 1, vec![(value.clone(), element(coll.ty))]);
-                        S::For(vec![value], coll.value(), body)
+                        S::Continue
                     }
                 } else {
                     accumulate(self.expr(I64, 2))
@@ -455,10 +443,11 @@ impl Generator {
         let map = self.scopes.last().unwrap().last().unwrap().value();
         let index = self.name();
         let new = string("heap string prefix ").binary("+", string("1"));
-        body.push(S::For(
-            vec![index],
-            range(0, false, 3),
+        body.push(S::Bind(index.clone(), I64, true, int(0)));
+        body.push(S::While(
+            E::atom(&index).binary("<", int(3)),
             vec![
+                S::Assign(L::Local(index), "+=", int(1)),
                 S::Assign(L::Index(map.clone(), key.clone()), "=", new),
                 accumulate(
                     map.clone()
@@ -476,6 +465,7 @@ pub(super) fn generate(seed: u64) -> GenProgram {
         rng: SplitMix64(seed),
         scopes: vec![Vec::new()],
         next: 0,
+        loop_depth: 0,
     };
     let helper_count = 1 + g.rng.pick(3);
     let mut functions = Vec::new();
@@ -489,9 +479,7 @@ pub(super) fn generate(seed: u64) -> GenProgram {
             body: vec![S::Return(E::atom("a").binary(op, E::atom("b")))],
         });
         let args = vec![g.expr(I64, 2), g.expr(I64, 2)];
-        let named = vec![(Some("b"), args[1].clone()), (Some("a"), args[0].clone())];
         body.push(accumulate(E::atom(name).call(args)));
-        body.push(accumulate(E::Call(std::boxed::Box::new(E::atom(name)), named)));
     }
     functions.push(GenFn {
         name: "point",

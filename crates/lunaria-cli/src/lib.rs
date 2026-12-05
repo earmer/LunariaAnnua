@@ -384,9 +384,7 @@ fn resolve_entry_pc(out: &CompileOutput, entry: Option<&str>) -> Result<u32, Cli
             .functions
             .iter()
             .enumerate()
-            .find(|(_, f)| {
-                f.module == out.graph.entry && f.receiver_type.is_none() && f.name == name
-            })
+            .find(|(_, f)| f.module == out.graph.entry && f.name == name)
             .and_then(|(i, _)| out.module.functions.get(usize::from(main_fn.is_some()) + i))
             .map(|m| m.entry_pc)
             .ok_or_else(|| CliError::EntryNotFound(name.to_owned())),

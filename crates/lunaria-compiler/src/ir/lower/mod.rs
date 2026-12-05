@@ -101,7 +101,6 @@ pub fn lower_function(
     let f = &checked.functions[fn_id.0];
     let module = graph.get(f.module);
     let AstNode::FnDecl {
-        receiver,
         params,
         body,
         ..
@@ -118,18 +117,6 @@ pub fn lower_function(
     let entry = func.new_block();
 
     let mut env: BTreeMap<LocalId, LoweredVal> = BTreeMap::new();
-    if let Some(rid) = receiver
-        && let Some(rty) = &f.receiver_type
-    {
-        let lid = *checked
-            .decl_locals
-            .get(&(f.module, rid))
-            .ok_or_else(|| LowerError::at(f.module, f.span, "missing LocalId for receiver"))?;
-        let Some(ev) = bind_param(&mut func, rty) else {
-            return Ok(None);
-        };
-        env.insert(lid, ev);
-    }
     let param_ids = module.arena.slice(params);
     for (p, &pid) in f.params.iter().zip(param_ids.iter()) {
         let lid = *checked.decl_locals.get(&(f.module, pid)).ok_or_else(|| {

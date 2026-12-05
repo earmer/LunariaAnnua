@@ -201,9 +201,8 @@ pub fn emit_function(
                     lhs,
                     rhs,
                     is_float,
-                    is_unsigned,
                 } => {
-                    let opc = bin_opcode(*op, *is_float, *is_unsigned)?;
+                    let opc = bin_opcode(*op, *is_float)?;
                     ctx.emit(Instruction::abc(opc, dst, reg(*lhs), reg(*rhs)));
                 }
                 InstOp::Neg {
@@ -258,37 +257,20 @@ pub fn emit_function(
                 }
                 InstOp::ArrayLen {
                     arr,
-                    slice_meta,
                 } => {
-                    if let Some(meta) = slice_meta {
-                        let tmp = frame.alloc_temp(2)?;
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
-                        ctx.abc(Opcode::ArrayLen, dst, tmp, 1);
-                    } else {
-                        ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, reg(*arr), 0));
-                    }
+                    ctx.emit(Instruction::abc(Opcode::ArrayLen, dst, reg(*arr), 0));
                 }
                 InstOp::ArrayLoad {
                     arr,
-                    slice_meta,
                     idx,
                     offset,
                     extra_dsts,
                 } => {
                     let width = u8::try_from(1 + extra_dsts.len())
                         .map_err(|_| "ArrayLoad width exceeds u8::MAX".to_string())?;
-                    let obj_reg = if let Some(meta) = slice_meta {
-                        let s = frame.alloc_temp(2)?;
-                        ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
-                        s
-                    } else {
-                        reg(*arr)
-                    };
                     let out_base = frame.alloc_temp(width)?;
-                    ctx.abc(Opcode::ArrayLoad, out_base, obj_reg, reg(*idx));
-                    ctx.abc(Opcode::Nop, width, *offset, u8::from(slice_meta.is_some()));
+                    ctx.abc(Opcode::ArrayLoad, out_base, reg(*arr), reg(*idx));
+                    ctx.abc(Opcode::Nop, width, *offset, 0);
                     ctx.abc(Opcode::Mov, dst, out_base, 0);
                     for (i, &ed) in extra_dsts.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, reg(ed), out_base + 1 + i as u8, 0));
@@ -296,57 +278,18 @@ pub fn emit_function(
                 }
                 InstOp::ArrayStore {
                     arr,
-                    slice_meta,
                     idx,
                     offset,
                     vals,
                 } => {
                     let width = u8::try_from(vals.len())
                         .map_err(|_| "ArrayStore width exceeds u8::MAX".to_string())?;
-                    let obj_reg = if let Some(meta) = slice_meta {
-                        let s = frame.alloc_temp(2)?;
-                        ctx.emit(Instruction::abc(Opcode::Mov, s, reg(*arr), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, s + 1, reg(*meta), 0));
-                        s
-                    } else {
-                        reg(*arr)
-                    };
                     let val_base = frame.alloc_temp(width)?;
                     for (i, &v) in vals.iter().enumerate() {
                         ctx.emit(Instruction::abc(Opcode::Mov, val_base + i as u8, reg(v), 0));
                     }
-                    ctx.abc(Opcode::ArrayStore, val_base, obj_reg, reg(*idx));
-                    ctx.abc(Opcode::Nop, width, *offset, u8::from(slice_meta.is_some()));
-                }
-                InstOp::ArraySlice {
-                    arr,
-                    slice_meta,
-                    lo,
-                    hi,
-                    flags,
-                    out_meta,
-                } => {
-                    let obj_reg = if let Some(meta) = slice_meta {
-                        let tmp = frame.alloc_temp(2)?;
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp, reg(*arr), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, tmp + 1, reg(*meta), 0));
-                        tmp
-                    } else {
-                        reg(*arr)
-                    };
-                    let bounds_reg = if let (Some(l), Some(h)) = (lo, hi) {
-                        let b_base = frame.alloc_temp(2)?;
-                        ctx.emit(Instruction::abc(Opcode::Mov, b_base, reg(*l), 0));
-                        ctx.emit(Instruction::abc(Opcode::Mov, b_base + 1, reg(*h), 0));
-                        b_base
-                    } else {
-                        0
-                    };
-                    let out_base = frame.alloc_temp(2)?;
-                    ctx.abc(Opcode::ArraySlice, out_base, obj_reg, bounds_reg);
-                    ctx.abc(Opcode::Nop, *flags, 0, 0);
-                    ctx.abc(Opcode::Mov, dst, out_base, 0);
-                    ctx.emit(Instruction::abc(Opcode::Mov, reg(*out_meta), out_base + 1, 0));
+                    ctx.abc(Opcode::ArrayStore, val_base, reg(*arr), reg(*idx));
+                    ctx.abc(Opcode::Nop, width, *offset, 0);
                 }
                 InstOp::MapFind {
                     map,
@@ -361,12 +304,6 @@ pub fn emit_function(
                     }
                     ctx.emit(Instruction::abc(Opcode::MapFind, dst, reg(*map), k_base));
                     ctx.emit(Instruction::abc(Opcode::Nop, u8::from(*is_str), 0, 0));
-                }
-                InstOp::MapNext {
-                    map,
-                    cursor,
-                } => {
-                    ctx.abc(Opcode::MapNext, dst, reg(*map), reg(*cursor));
                 }
                 InstOp::LoadStr {
                     text,
@@ -747,12 +684,6 @@ fn emit_cmp(
         CmpOp::GeI64 => {
             ctx.abc(Opcode::CmpLeI64, dst, rhs, lhs);
         }
-        CmpOp::LtU64 => {
-            ctx.abc(Opcode::CmpLtU64, dst, lhs, rhs);
-        }
-        CmpOp::LeU64 => {
-            ctx.abc(Opcode::CmpLeU64, dst, lhs, rhs);
-        }
         CmpOp::EqF64 => {
             ctx.abc(Opcode::CmpEqF64, dst, lhs, rhs);
         }
@@ -772,14 +703,12 @@ fn emit_cmp(
     Ok(())
 }
 
-fn bin_opcode(op: BinOp, is_float: bool, is_unsigned: bool) -> Result<Opcode, String> {
+fn bin_opcode(op: BinOp, is_float: bool) -> Result<Opcode, String> {
     Ok(match (op, is_float) {
         (BinOp::Add, false) => Opcode::AddI64,
         (BinOp::Sub, false) => Opcode::SubI64,
         (BinOp::Mul, false) => Opcode::MulI64,
-        (BinOp::Div, false) if is_unsigned => Opcode::DivU64,
         (BinOp::Div, false) => Opcode::DivI64,
-        (BinOp::Rem, false) if is_unsigned => Opcode::RemU64,
         (BinOp::Rem, false) => Opcode::RemI64,
         (BinOp::Add, true) => Opcode::AddF64,
         (BinOp::Sub, true) => Opcode::SubF64,
@@ -789,7 +718,6 @@ fn bin_opcode(op: BinOp, is_float: bool, is_unsigned: bool) -> Result<Opcode, St
         (BinOp::BitOr, false) => Opcode::BitOr,
         (BinOp::BitXor, false) => Opcode::BitXor,
         (BinOp::Shl, false) => Opcode::Shl,
-        (BinOp::Shr, false) if is_unsigned => Opcode::ShrU64,
         (BinOp::Shr, false) => Opcode::Shr,
         _ => return Err(format!("unsupported IR binary op {op:?}")),
     })

@@ -1,6 +1,6 @@
 //! Unified single-track expression lowering (`lower_expr`, `lower_expr_as`, `lower_scalar`).
 
-use lunaria_syntax::{AstId, AstNode, BinOp, Symbol, UnaryOp};
+use lunaria_syntax::{AstId, AstNode, BinOp, UnaryOp};
 
 use super::helpers::to_cmp_op;
 use super::types::lower_type;
@@ -67,11 +67,7 @@ impl<'a> Lowerer<'a> {
         match *self.module.arena.get(expr_id) {
             AstNode::IntLit(v) => {
                 let ty = self.expr_type(expr_id);
-                let val = if lower_type(&ty) == Some(SemType::U64) {
-                    self.emit_const_u64(v as u64)
-                } else {
-                    self.emit_const_i64(v)
-                };
+                let val = self.emit_const_i64(v);
                 Ok(Some(LoweredVal::new(val, ty)))
             }
             AstNode::FloatLit(v) => {
@@ -97,7 +93,7 @@ impl<'a> Lowerer<'a> {
                             .unwrap();
                         Ok(Some(LoweredVal::new(v, ty)))
                     }
-                    Type::Rid | Type::RefStruct(_) | Type::DynArray(_) | Type::Unknown => {
+                    Type::RefStruct(_) | Type::DynArray(_) | Type::Unknown => {
                         let Some(sem_ty) = lower_type(&ty) else {
                             return Ok(None);
                         };
@@ -111,9 +107,6 @@ impl<'a> Lowerer<'a> {
                 let v = self.emit_load_str(text);
                 Ok(Some(LoweredVal::new(v, Type::Str)))
             }
-            AstNode::EnumShorthand {
-                name,
-            } => self.lower_enum_shorthand(expr_id, name),
             AstNode::Ident(_) => {
                 match self.checked.ident_resolutions.get(&(self.mod_id, expr_id)).cloned() {
                     Some(IdentTarget::Local(lid)) => Ok(self.env.get(&lid).cloned()),
@@ -168,7 +161,6 @@ impl<'a> Lowerer<'a> {
             AstNode::ArrayLit {
                 elems,
             } => match self.expr_type(expr_id) {
-                Type::Slice(_) => self.lower_slice_lit(expr_id, elems),
                 Type::DynArray(_) => self.lower_array_lit(expr_id, elems),
                 _ => Ok(None),
             },
@@ -179,22 +171,6 @@ impl<'a> Lowerer<'a> {
             } => self.lower_call(expr_id, callee, args),
             ref node => Err(format!("unsupported expression {node:?}")),
         }
-    }
-
-    fn lower_enum_shorthand(
-        &mut self,
-        expr_id: AstId,
-        name: Symbol,
-    ) -> Result<Option<LoweredVal>, String> {
-        let ty = self.expr_type(expr_id);
-        let Type::Enum(eid) = ty else {
-            return Ok(None);
-        };
-        let vname = self.module.interner.resolve(name);
-        let Some(tag) = self.checked.enum_variant_tag(eid, vname) else {
-            return Ok(None);
-        };
-        Ok(Some(LoweredVal::new(self.emit_const_i64(i64::from(tag)), ty)))
     }
 
     fn lower_unary(&mut self, op: UnaryOp, operand: AstId) -> Result<Option<LoweredVal>, String> {
@@ -257,13 +233,6 @@ impl<'a> Lowerer<'a> {
         };
         let field_ty = self.expr_type(expr_id);
         match target {
-            FieldTarget::EnumVariant {
-                tag,
-            } => Ok(Some(LoweredVal::new(self.emit_const_i64(i64::from(tag)), field_ty))),
-            FieldTarget::ModuleConst {
-                module: target_mod,
-                name,
-            } => self.lower_module_const(target_mod, &name),
             FieldTarget::BuiltinLen => {
                 let obj_ty = self.expr_type(object);
                 Ok(self
@@ -328,7 +297,7 @@ impl<'a> Lowerer<'a> {
                     object: arr_ast,
                     index: idx_ast,
                 } = *self.module.arena.get(object)
-                    && matches!(self.expr_type(arr_ast), Type::DynArray(_) | Type::Slice(_))
+                    && matches!(self.expr_type(arr_ast), Type::DynArray(_))
                 {
                     let Some(arr) = self.lower_scalar(arr_ast)? else {
                         return Ok(None);
@@ -379,9 +348,6 @@ impl<'a> Lowerer<'a> {
         lhs: AstId,
         rhs: AstId,
     ) -> Result<Option<LoweredVal>, String> {
-        if matches!(op, BinOp::Range | BinOp::RangeInclusive) {
-            return Ok(None);
-        }
         if op == BinOp::Coalesce {
             return self.lower_coalesce(lhs, rhs);
         }
@@ -489,18 +455,7 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         };
         let lty = self.expr_type(lhs);
-        let rty = self.expr_type(rhs);
-        let is_unsigned = lty.is_unsigned_int() || rty.is_unsigned_int();
-        if let Some((cmp_op, mut cl, mut cr)) = to_cmp_op(op, lty.is_float(), is_unsigned, l, r) {
-            if self.func.val_types[cl.0 as usize] != self.func.val_types[cr.0 as usize] {
-                let target = if is_unsigned {
-                    SemType::U64
-                } else {
-                    SemType::I64
-                };
-                cl = self.coerce_int_sem_type(cl, &target);
-                cr = self.coerce_int_sem_type(cr, &target);
-            }
+        if let Some((cmp_op, cl, cr)) = to_cmp_op(op, lty.is_float(), l, r) {
             return Ok(self
                 .func
                 .push_inst(
@@ -690,7 +645,7 @@ impl<'a> Lowerer<'a> {
         obj_ty: &Type,
     ) -> Result<Option<Option<ValId>>, String> {
         match obj_ty {
-            Type::DynArray(_) | Type::Slice(_) => {
+            Type::DynArray(_) => {
                 let Some(arr) = self.lower_scalar(object)? else {
                     return Ok(Some(None));
                 };

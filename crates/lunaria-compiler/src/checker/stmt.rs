@@ -1,12 +1,12 @@
-//! Function body checking (Pass 4), statement checking, and pattern binding.
+//! Function body checking (Pass 4) and statement checking.
 
-use lunaria_syntax::{AssignOp, AstId, AstNode, UnaryOp};
+use lunaria_syntax::{AssignOp, AstId, AstNode};
 
 use super::{FnId, TypeChecker, types_compatible};
 use crate::types::Type;
 
 impl<'a> TypeChecker<'a> {
-    /// Pass 4: Type-check all function bodies and collect direct allocations and call-graph edges.
+    /// Pass 4: Type-check all function bodies.
     pub(super) fn check_all_bodies(&mut self) {
         for idx in 0..self.program.functions.len() {
             let f = &self.program.functions[idx];
@@ -17,7 +17,6 @@ impl<'a> TypeChecker<'a> {
             self.scopes.clear();
 
             let AstNode::FnDecl {
-                receiver,
                 params: param_range,
                 body,
                 ..
@@ -28,18 +27,6 @@ impl<'a> TypeChecker<'a> {
             let param_ids = self.module(mod_id).arena.slice(param_range).to_vec();
 
             self.with_scope(|this| {
-                if let Some(rid) = receiver
-                    && let AstNode::Param {
-                        name,
-                        ..
-                    } = *this.module(mod_id).arena.get(rid)
-                    && let Some(rty) = this.program.functions[idx].receiver_type.clone()
-                {
-                    let rname = this.sym(mod_id, name);
-                    let rspan = this.module(mod_id).arena.span(rid);
-                    let lid = this.define_local(rname, rty, false, false, rspan);
-                    this.program.decl_locals.insert((mod_id, rid), lid);
-                }
                 for (p, pid) in
                     this.program.functions[idx].params.clone().into_iter().zip(param_ids)
                 {
@@ -97,9 +84,6 @@ impl<'a> TypeChecker<'a> {
                     (Some(t), None) | (None, Some(t)) => t,
                     (None, None) => Type::Unknown,
                 };
-                if init.is_none() && matches!(final_ty, Type::DynArray(_) | Type::Map(_, _)) {
-                    self.mark_current_alloc();
-                }
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
                 let lid =
                     self.define_local(var_name, final_ty, is_mut && !is_const, is_const, span);
@@ -183,17 +167,6 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                 }
-                if let AstNode::Index {
-                    object,
-                    ..
-                } = *self.module(mod_id).arena.get(target)
-                    && self
-                        .program
-                        .expr_type(mod_id, object)
-                        .is_some_and(|ty| matches!(ty, Type::Map(_, _)))
-                {
-                    self.mark_current_alloc();
-                }
             }
             AstNode::Return {
                 value,
@@ -235,33 +208,9 @@ impl<'a> TypeChecker<'a> {
                 self.check_stmt(body);
             }
             AstNode::For {
-                index,
-                binding,
-                iter,
-                body,
+                ..
             } => {
-                let (index_ty, elem_ty) = match self.check_expr(iter, None) {
-                    Type::Slice(e) | Type::DynArray(e) => (Type::I64, *e),
-                    Type::Map(k, v) => {
-                        if index.is_some() {
-                            (*k, *v)
-                        } else {
-                            (Type::I64, *k)
-                        }
-                    }
-                    _ => (Type::I64, Type::I64),
-                };
-                self.with_scope(|this| {
-                    if let Some(idx_sym) = index {
-                        let name = this.sym(mod_id, idx_sym);
-                        let lid = this.define_local(name, index_ty, false, false, span);
-                        this.program.for_key_locals.insert((mod_id, stmt_id), lid);
-                    }
-                    let bname = this.sym(mod_id, binding);
-                    let lid = this.define_local(bname, elem_ty, false, false, span);
-                    this.program.decl_locals.insert((mod_id, stmt_id), lid);
-                    this.check_stmt(body);
-                });
+                self.err(mod_id, "E3900", "unsupported syntax: `for` loops (use `while`)", span);
             }
             AstNode::ExprStmt {
                 expr,
@@ -284,103 +233,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    pub(super) fn bind_pattern(&mut self, pat_id: AstId, scrutinee_ty: &Type) {
-        let mod_id = self.current_module;
-        let m = self.module(mod_id);
-        let pspan = m.arena.span(pat_id);
-        let pnode = m.arena.get(pat_id).clone();
-        match pnode {
-            AstNode::Ident(sym) => {
-                let name = self.sym(mod_id, sym);
-                if name == "_" {
-                    return;
-                }
-                if let Some(c) = self.program.module_consts.get(&(mod_id, name.clone())).cloned() {
-                    if !types_compatible(scrutinee_ty, &c.ty) {
-                        self.err(
-                            mod_id,
-                            "E3002",
-                            format!(
-                                "match pattern type mismatch: expected `{scrutinee_ty}`, found `{}`",
-                                c.ty
-                            ),
-                            pspan,
-                        );
-                    }
-                    self.program.ident_resolutions.insert(
-                        (mod_id, pat_id),
-                        super::IdentTarget::ModuleConst {
-                            module: mod_id,
-                            name,
-                        },
-                    );
-                } else {
-                    let lid = self.define_local(name, scrutinee_ty.clone(), false, false, pspan);
-                    self.program.decl_locals.insert((mod_id, pat_id), lid);
-                }
-            }
-            AstNode::IntLit(_)
-            | AstNode::Unary {
-                op: UnaryOp::Neg,
-                ..
-            } => {
-                if !matches!(scrutinee_ty, Type::Unknown | Type::Error) && !scrutinee_ty.is_int() {
-                    self.err(
-                        mod_id,
-                        "E3002",
-                        format!(
-                            "integer match pattern incompatible with scrutinee type `{scrutinee_ty}`"
-                        ),
-                        pspan,
-                    );
-                }
-            }
-            AstNode::BoolLit(_) => {
-                if !types_compatible(scrutinee_ty, &Type::Bool) {
-                    self.err(
-                        mod_id,
-                        "E3002",
-                        format!(
-                            "bool match pattern incompatible with scrutinee type `{scrutinee_ty}`"
-                        ),
-                        pspan,
-                    );
-                }
-            }
-            AstNode::StrLit(_) => {
-                if !types_compatible(scrutinee_ty, &Type::Str) {
-                    self.err(
-                        mod_id,
-                        "E3002",
-                        format!(
-                            "string match pattern incompatible with scrutinee type `{scrutinee_ty}`"
-                        ),
-                        pspan,
-                    );
-                }
-            }
-            AstNode::EnumShorthand {
-                ..
-            }
-            | AstNode::FieldAccess {
-                ..
-            } => {
-                let pty = self.check_expr(pat_id, Some(scrutinee_ty));
-                if !types_compatible(scrutinee_ty, &pty) {
-                    self.err(
-                        mod_id,
-                        "E3002",
-                        format!(
-                            "match pattern type mismatch: expected `{scrutinee_ty}`, found `{pty}`"
-                        ),
-                        pspan,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn is_assignable_target(&self, target: AstId) -> bool {
         let mod_id = self.current_module;
         let m = self.module(mod_id);
@@ -391,7 +243,7 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => matches!(
                 self.program.expr_type(mod_id, object),
-                Some(Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _) | Type::Unknown) | None
+                Some(Type::DynArray(_) | Type::Map(_, _) | Type::Unknown) | None
             ),
             AstNode::FieldAccess {
                 object,

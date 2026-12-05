@@ -1,13 +1,12 @@
-//! Static type checker, Arena POD isolation verifier, and transitive call-graph capability guards.
+//! Static type checker and value-struct recursion verifier.
 
-mod capabilities;
 mod decls;
 mod expr;
 mod stmt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use lunaria_syntax::{AstId, CapabilityKind, Span};
+use lunaria_syntax::{AstId, Span};
 
 use crate::diagnostic::CompilerDiagnostics;
 use crate::resolver::{LoadedModule, ModuleGraph};
@@ -40,19 +39,11 @@ pub enum IdentTarget {
         module: ModuleId,
         name: String,
     },
-    EnumType(TypeDefId),
-    ModuleAlias(ModuleId),
 }
 
 /// Builtin function/method calls resolved once by the type checker.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BuiltinCall {
-    IoPrint,
-    IoPrintln,
-    MathAbs,
-    MathMin,
-    MathMax,
-    MathClamp,
     Len,
     StrSlice,
     ArrayPush,
@@ -64,12 +55,10 @@ pub enum BuiltinCall {
 pub enum ResolvedCall {
     UserFn {
         fn_id: FnId,
-        arg_order: Vec<usize>,
     },
     HostFn {
         fn_id: FnId,
         host_name: String,
-        arg_order: Vec<usize>,
     },
     Builtin(BuiltinCall),
 }
@@ -80,13 +69,6 @@ pub enum FieldTarget {
     StructField {
         struct_ty: Type,
         field_idx: u16,
-    },
-    EnumVariant {
-        tag: u32,
-    },
-    ModuleConst {
-        module: ModuleId,
-        name: String,
     },
     BuiltinLen,
 }
@@ -111,33 +93,6 @@ pub struct StructInfo {
     pub span: Span,
 }
 
-/// Enum variant metadata.
-#[derive(Clone, Debug)]
-pub struct VariantInfo {
-    pub name: String,
-    pub tag: u32,
-    pub payload: Vec<Type>,
-}
-
-/// Enum declaration metadata.
-#[derive(Clone, Debug)]
-pub struct EnumInfo {
-    pub id: TypeDefId,
-    pub name: String,
-    pub is_pub: bool,
-    pub variants: Vec<VariantInfo>,
-    pub span: Span,
-}
-
-/// Interface declaration metadata.
-#[derive(Clone, Debug)]
-pub struct InterfaceInfo {
-    pub id: TypeDefId,
-    pub name: String,
-    pub is_pub: bool,
-    pub methods: Vec<String>,
-}
-
 /// Function parameter metadata.
 #[derive(Clone, Debug)]
 pub struct ParamInfo {
@@ -145,33 +100,18 @@ pub struct ParamInfo {
     pub ty: Type,
 }
 
-/// Function or receiver method metadata.
+/// Top-level function metadata.
 #[derive(Clone, Debug)]
 pub struct FnInfo {
     pub id: FnId,
     pub module: ModuleId,
     pub ast_id: AstId,
     pub name: String,
-    pub receiver_type: Option<Type>,
     pub is_pub: bool,
     pub is_host: bool,
-    pub caps: Vec<CapabilityKind>,
     pub params: Vec<ParamInfo>,
     pub ret: Type,
     pub span: Span,
-    /// Direct heap/ARC allocation detected in this function's body.
-    pub direct_alloc: bool,
-    /// Direct forbidden host/IO call detected in this function's body.
-    pub direct_host_io: bool,
-    /// Direct callees invoked by this function.
-    pub callees: Vec<FnId>,
-}
-
-impl FnInfo {
-    /// Returns `true` if this function carries the given capability annotation.
-    pub fn has_cap(&self, cap: CapabilityKind) -> bool {
-        self.caps.contains(&cap)
-    }
 }
 
 /// Top-level `const` declaration metadata.
@@ -187,21 +127,11 @@ pub struct ConstInfo {
 }
 
 /// Explicit resolution of an `AstNode::FieldAccess` recorded by the type checker.
-///
-/// Only the cases the lowerer actually dispatches on are recorded; everything else is
-/// fully checked (with its own diagnostic) and lowers to "unsupported construct".
 #[derive(Clone, Debug)]
 pub enum FieldAccessKind {
     StructField {
         struct_ty: Type,
         field: String,
-    },
-    EnumVariant {
-        tag: u32,
-    },
-    ModuleConst {
-        module: ModuleId,
-        name: String,
     },
     BuiltinLen,
 }
@@ -210,17 +140,13 @@ pub enum FieldAccessKind {
 #[derive(Debug, Default)]
 pub struct CheckedProgram {
     pub structs: Vec<StructInfo>,
-    pub enums: Vec<EnumInfo>,
-    pub interfaces: Vec<InterfaceInfo>,
     pub functions: Vec<FnInfo>,
     pub struct_map: HashMap<TypeDefId, usize>,
-    pub enum_map: HashMap<TypeDefId, usize>,
     pub expr_types: HashMap<(ModuleId, AstId), Type>,
     pub call_targets: HashMap<(ModuleId, AstId), FnId>,
     pub field_accesses: HashMap<(ModuleId, AstId), FieldAccessKind>,
     pub local_defs: Vec<LocalDef>,
     pub decl_locals: HashMap<(ModuleId, AstId), LocalId>,
-    pub for_key_locals: HashMap<(ModuleId, AstId), LocalId>,
     pub ident_resolutions: HashMap<(ModuleId, AstId), IdentTarget>,
     pub resolved_calls: HashMap<(ModuleId, AstId), ResolvedCall>,
     pub field_targets: HashMap<(ModuleId, AstId), FieldTarget>,
@@ -230,27 +156,12 @@ pub struct CheckedProgram {
     pub module_fns: HashMap<(ModuleId, String), FnId>,
     /// Per-module top-level `const` declarations: `(ModuleId, name) -> ConstInfo`.
     pub module_consts: HashMap<(ModuleId, String), ConstInfo>,
-    /// Receiver methods: `(Type, method_name) -> FnId`.
-    pub methods: HashMap<(Type, String), FnId>,
 }
 
 impl CheckedProgram {
     /// Looks up a struct definition by `TypeDefId`.
     pub fn get_struct(&self, id: TypeDefId) -> Option<&StructInfo> {
         self.struct_map.get(&id).map(|&i| &self.structs[i])
-    }
-
-    /// Looks up an enum definition by `TypeDefId`.
-    pub fn get_enum(&self, id: TypeDefId) -> Option<&EnumInfo> {
-        self.enum_map.get(&id).map(|&i| &self.enums[i])
-    }
-
-    /// Tag of `variant` in enum `id`.
-    ///
-    /// Single variant-name resolution shared by `FieldAccessKind::EnumVariant` recording
-    /// and `EnumShorthand` lowering.
-    pub fn enum_variant_tag(&self, id: TypeDefId, variant: &str) -> Option<u32> {
-        self.get_enum(id)?.variants.iter().find(|v| v.name == variant).map(|v| v.tag)
     }
 
     /// Returns the inferred type of an AST node if recorded.
@@ -269,15 +180,13 @@ impl CheckedProgram {
     }
 }
 
-/// Runs full static type checking, Arena POD isolation verification, and
-/// transitive call-graph capability checking over `graph`.
+/// Runs static type checking and value-struct recursion verification over `graph`.
 pub fn check_program(graph: &ModuleGraph, diags: &mut CompilerDiagnostics) -> CheckedProgram {
     let mut checker = TypeChecker::new(graph, diags);
     checker.collect_type_names();
     checker.collect_declarations();
     checker.check_arena_pod_isolation();
     checker.check_all_bodies();
-    checker.check_capability_guards();
     checker.program
 }
 
@@ -322,103 +231,40 @@ impl<'a> TypeChecker<'a> {
         self.diags.error(&m.path, m.source.as_bytes(), code, msg, span);
     }
 
-    pub(super) fn fn_signature_type(&self, fid: FnId) -> Type {
-        let f = &self.program.functions[fid.0];
-        Type::Fn {
-            params: f.params.iter().map(|p| p.ty.clone()).collect(),
-            ret: Box::new(f.ret.clone()),
-        }
-    }
-
-    pub(super) fn check_fn_visibility(
-        &mut self,
-        mod_id: ModuleId,
-        target_mod: ModuleId,
-        is_pub: bool,
-        name: &str,
-        span: Span,
-    ) {
-        if !is_pub && target_mod != mod_id {
-            self.err(mod_id, "E3004", format!("function `{name}` is private"), span);
-        }
-    }
-
-    pub(super) fn check_type_visibility(&mut self, mod_id: ModuleId, ty: &Type, span: Span) {
-        let (target_mod, is_pub, kind, name) = match *ty {
-            Type::Struct(id) | Type::RefStruct(id) => {
-                if let Some(info) = self.program.get_struct(id) {
-                    (id.module, info.is_pub, "struct", info.name.clone())
-                } else {
-                    return;
+    pub(super) fn check_arena_pod_isolation(&mut self) {
+        let structs_snapshot: Vec<StructInfo> = self.program.structs.clone();
+        for s in &structs_snapshot {
+            if s.kind == StructKind::Value {
+                for f in &s.fields {
+                    if self.has_recursive_layout(&f.ty, s.id) {
+                        self.err(
+                            s.id.module,
+                            "E3105",
+                            format!("struct `{}` embeds itself inline", s.name),
+                            f.span,
+                        );
+                    }
                 }
             }
-            Type::Enum(id) => {
-                if let Some(info) = self.program.get_enum(id) {
-                    (id.module, info.is_pub, "enum", info.name.clone())
-                } else {
-                    return;
+        }
+    }
+
+    fn has_recursive_layout(&self, ty: &Type, id: TypeDefId) -> bool {
+        let mut pending = vec![ty];
+        let mut visited = HashSet::new();
+        while let Some(field) = pending.pop() {
+            match field {
+                Type::Struct(target) if *target == id => return true,
+                Type::Struct(target) if visited.insert(*target) => {
+                    if let Some(info) = self.program.get_struct(*target) {
+                        pending.extend(info.fields.iter().map(|field| &field.ty));
+                    }
                 }
-            }
-            Type::Interface(id) => {
-                if let Some(info) = self.program.interfaces.iter().find(|i| i.id == id) {
-                    (id.module, info.is_pub, "interface", info.name.clone())
-                } else {
-                    return;
-                }
-            }
-            _ => return,
-        };
-        if !is_pub && target_mod != mod_id {
-            self.err(mod_id, "E3004", format!("{kind} `{name}` is private"), span);
-        }
-    }
-
-    pub(super) fn check_field_visibility(
-        &mut self,
-        mod_id: ModuleId,
-        struct_ty: &Type,
-        field_name: &str,
-        span: Span,
-    ) {
-        let id = match *struct_ty {
-            Type::Struct(id) | Type::RefStruct(id) => id,
-            _ => return,
-        };
-        if id.module == mod_id {
-            return;
-        }
-        if let Some(info) = self.program.get_struct(id)
-            && let Some(f) = info.fields.iter().find(|f| f.name == field_name)
-            && !f.is_pub
-        {
-            self.err(
-                mod_id,
-                "E3004",
-                format!("field `{field_name}` of struct `{}` is private", info.name),
-                span,
-            );
-        }
-    }
-
-    pub(super) fn mark_current_alloc(&mut self) {
-        if let Some(fid) = self.current_fn {
-            self.program.functions[fid.0].direct_alloc = true;
-        }
-    }
-
-    pub(super) fn mark_current_host_io(&mut self) {
-        if let Some(fid) = self.current_fn {
-            self.program.functions[fid.0].direct_host_io = true;
-        }
-    }
-
-    pub(super) fn record_call_edge(&mut self, callee: FnId) {
-        if let Some(fid) = self.current_fn {
-            let list = &mut self.program.functions[fid.0].callees;
-            if !list.contains(&callee) {
-                list.push(callee);
+                Type::Optional(inner) => pending.push(inner),
+                _ => {}
             }
         }
+        false
     }
 
     pub(super) fn with_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -471,7 +317,7 @@ pub(super) fn types_compatible(expected: &Type, found: &Type) -> bool {
         || (expected.is_int() && found.is_int())
         || (expected.is_float() && found.is_float())
         || match expected {
-            Type::Optional(inner) | Type::Result(inner) => types_compatible(inner, found),
+            Type::Optional(inner) => types_compatible(inner, found),
             _ => false,
         }
 }

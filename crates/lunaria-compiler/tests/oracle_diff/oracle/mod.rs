@@ -121,7 +121,7 @@ fn compare_ok_values(
     vm: VmExec,
 ) -> DiffOutcome {
     match ret_ty {
-        Some(Type::F64 | Type::F32) => {
+        Some(Type::F64) => {
             let Val::F64(expected) = *val else {
                 return DiffOutcome::Mismatch {
                     detail: format!("expected float return value, got {val:?}"),
@@ -278,14 +278,6 @@ fn validate_core_ast(arena: &AstArena, interner: &Interner) -> Result<(), String
             | AstNode::While {
                 body,
                 ..
-            }
-            | AstNode::For {
-                body,
-                ..
-            }
-            | AstNode::MatchArm {
-                body,
-                ..
             } => {
                 stmt_positions.insert(*body);
             }
@@ -336,22 +328,10 @@ fn validate_core_ast(arena: &AstArena, interner: &Interner) -> Result<(), String
                 default: Some(_),
                 ..
             } => return Err("field default value is outside [CORE]".into()),
-            AstNode::EnumVariant {
-                payload,
-                ..
-            } if !payload.is_empty() => {
-                return Err("enum payload is outside [CORE]".into());
-            }
             AstNode::Break {
                 value: Some(_),
             } => {
                 return Err("valued break is outside [CORE]".into());
-            }
-            AstNode::MatchArm {
-                guard: Some(_),
-                ..
-            } => {
-                return Err("match guard is outside [CORE]".into());
             }
             AstNode::Call {
                 trailing_block: Some(_),
@@ -364,11 +344,8 @@ fn validate_core_ast(arena: &AstArena, interner: &Interner) -> Result<(), String
             }
             AstNode::If {
                 ..
-            }
-            | AstNode::Match {
-                ..
             } if !stmt_positions.contains(&id) => {
-                return Err("if/match in expression position is outside [CORE]".into());
+                return Err("if in expression position is outside [CORE]".into());
             }
             _ => {}
         }
@@ -377,11 +354,8 @@ fn validate_core_ast(arena: &AstArena, interner: &Interner) -> Result<(), String
 }
 
 fn validate_core_checked(checked: &CheckedProgram) -> Result<(), String> {
-    if !checked.interfaces.is_empty() {
-        return Err("interfaces are outside [CORE]".into());
-    }
     for f in &checked.functions {
-        if f.direct_host_io {
+        if f.is_host {
             return Err("@host IO function is outside [CORE]".into());
         }
     }
@@ -393,16 +367,7 @@ fn validate_core_checked(checked: &CheckedProgram) -> Result<(), String> {
 
 fn check_core_type(ty: &Type) -> Result<(), String> {
     match ty {
-        Type::Result(_) => Err("!T result type is outside [CORE]".into()),
-        Type::Weak(_) => Err("weak type is outside [CORE]".into()),
-        Type::Interface(_) => Err("interface type is outside [CORE]".into()),
-        Type::Fn {
-            ..
-        } => Err("function type is outside [CORE]".into()),
-        Type::Rid | Type::BuiltinNamed(_) => Err(format!("host/builtin type outside [CORE]: {ty}")),
-        Type::Optional(inner) | Type::Slice(inner) | Type::DynArray(inner) => {
-            check_core_type(inner)
-        }
+        Type::Optional(inner) | Type::DynArray(inner) => check_core_type(inner),
         Type::Map(k, v) => {
             check_core_type(k)?;
             check_core_type(v)

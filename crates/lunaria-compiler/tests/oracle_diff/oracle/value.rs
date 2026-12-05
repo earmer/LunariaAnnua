@@ -31,10 +31,8 @@ pub enum Val {
     Unit,
     Bool(bool),
     I64(i64),
-    U64(u64),
     F64(f64),
     Str(String),
-    Enum(i64),
     Struct {
         type_id: TypeDefId,
         fields: Vec<Val>,
@@ -42,11 +40,6 @@ pub enum Val {
     Opt(Option<Box<Val>>),
     RefStruct(Option<usize>),
     Array(usize),
-    Slice {
-        heap_id: Option<usize>,
-        start: usize,
-        len: usize,
-    },
     Map(usize),
     /// Uncoerced `nil` literal prior to contextual typing.
     Nil,
@@ -56,20 +49,16 @@ pub enum Val {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum MapKey {
     I64(i64),
-    U64(u64),
     Bool(bool),
     Str(String),
-    Enum(i64),
 }
 
 impl Val {
     pub fn to_map_key(&self) -> Option<MapKey> {
         match self {
             Self::I64(n) => Some(MapKey::I64(*n)),
-            Self::U64(n) => Some(MapKey::U64(*n)),
             Self::Bool(b) => Some(MapKey::Bool(*b)),
             Self::Str(s) => Some(MapKey::Str(s.clone())),
-            Self::Enum(tag) => Some(MapKey::Enum(*tag)),
             _ => None,
         }
     }
@@ -77,16 +66,6 @@ impl Val {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::I64(n) => Some(*n),
-            Self::U64(n) => Some(*n as i64),
-            Self::Enum(tag) => Some(*tag),
-            _ => None,
-        }
-    }
-
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::U64(n) => Some(*n),
-            Self::I64(n) => Some(*n as u64),
             _ => None,
         }
     }
@@ -97,9 +76,7 @@ impl Val {
             Self::Unit => Some(0),
             Self::Bool(b) => Some(u64::from(*b)),
             Self::I64(n) => Some(*n as u64),
-            Self::U64(n) => Some(*n),
             Self::F64(x) => Some(x.to_bits()),
-            Self::Enum(tag) => Some(*tag as u64),
             _ => None,
         }
     }
@@ -160,18 +137,11 @@ pub fn default_val(
     match ty {
         Type::Unit => Ok(Val::Unit),
         Type::Bool => Ok(Val::Bool(false)),
-        Type::I64 | Type::I32 => Ok(Val::I64(0)),
-        Type::U64 | Type::U8 => Ok(Val::U64(0)),
-        Type::F64 | Type::F32 => Ok(Val::F64(0.0)),
+        Type::I64 => Ok(Val::I64(0)),
+        Type::F64 => Ok(Val::F64(0.0)),
         Type::Str => Ok(Val::Str(String::new())),
-        Type::Enum(_) => Ok(Val::Enum(0)),
         Type::Optional(_) => Ok(Val::Opt(None)),
         Type::RefStruct(_) => Ok(Val::RefStruct(None)),
-        Type::Slice(_) => Ok(Val::Slice {
-            heap_id: None,
-            start: 0,
-            len: 0,
-        }),
         Type::DynArray(_) => {
             let id = heap.len();
             heap.push(HeapObj::Array(Vec::new()));
@@ -246,10 +216,8 @@ pub fn vals_equal(lhs: &Val, rhs: &Val) -> Result<bool, String> {
     match (lhs, rhs) {
         (Val::Bool(a), Val::Bool(b)) => Ok(a == b),
         (Val::I64(a), Val::I64(b)) => Ok(a == b),
-        (Val::U64(a), Val::U64(b)) => Ok(a == b),
         (Val::F64(a), Val::F64(b)) => Ok(a == b),
         (Val::Str(a), Val::Str(b)) => Ok(a == b),
-        (Val::Enum(a), Val::Enum(b)) => Ok(a == b),
         (Val::RefStruct(a), Val::RefStruct(b)) => Ok(a == b),
         (Val::RefStruct(a), Val::Nil) | (Val::Nil, Val::RefStruct(a)) => Ok(a.is_none()),
         (Val::Opt(a), Val::Nil) | (Val::Nil, Val::Opt(a)) => Ok(a.is_none()),

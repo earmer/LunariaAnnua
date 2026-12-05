@@ -2,9 +2,7 @@
 
 use lunaria_syntax::{AstId, AstNode, AstRange, CapabilityKind, Span};
 
-use super::{
-    ConstInfo, EnumInfo, FieldInfo, FnId, FnInfo, ParamInfo, StructInfo, TypeChecker, VariantInfo,
-};
+use super::{ConstInfo, FieldInfo, FnId, FnInfo, ParamInfo, StructInfo, TypeChecker};
 use crate::resolver::LoadedModule;
 use crate::types::{ModuleId, StructKind, Type, TypeDefId};
 
@@ -38,13 +36,6 @@ impl<'a> TypeChecker<'a> {
                         };
                         Some((name, ty))
                     }
-                    AstNode::EnumDecl {
-                        name,
-                        ..
-                    } => Some((name, Type::Enum(id))),
-                    AstNode::InterfaceDecl {
-                        ..
-                    } => None,
                     _ => None,
                 };
                 if let Some((name, ty)) = entry {
@@ -67,12 +58,26 @@ impl<'a> TypeChecker<'a> {
             };
             for item_id in m.arena.slice(items).to_vec() {
                 match *self.module(mod_id).arena.get(item_id) {
+                    AstNode::Import {
+                        ..
+                    } => {
+                        let span = self.module(mod_id).arena.span(item_id);
+                        self.err(
+                            mod_id,
+                            "E3900",
+                            "unsupported syntax: `import` declarations",
+                            span,
+                        );
+                    }
                     AstNode::StructDecl {
                         ..
                     } => self.collect_struct_decl(mod_id, item_id),
                     AstNode::EnumDecl {
                         ..
-                    } => self.collect_enum_decl(mod_id, item_id),
+                    } => {
+                        let span = self.module(mod_id).arena.span(item_id);
+                        self.err(mod_id, "E3900", "unsupported syntax: `enum` declarations", span);
+                    }
                     AstNode::InterfaceDecl {
                         ..
                     } => {
@@ -168,58 +173,6 @@ impl<'a> TypeChecker<'a> {
         self.program.struct_map.insert(id, idx);
     }
 
-    fn collect_enum_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
-        let m = self.module(mod_id);
-        let span = m.arena.span(item_id);
-        let AstNode::EnumDecl {
-            is_pub,
-            name,
-            variants,
-        } = *m.arena.get(item_id)
-        else {
-            return;
-        };
-        let name_str = self.sym(mod_id, name);
-        let Some(Type::Enum(id)) =
-            self.program.module_types.get(&(mod_id, name_str.clone())).cloned()
-        else {
-            return;
-        };
-        let var_ids = m.arena.slice(variants).to_vec();
-        let variants = var_ids
-            .into_iter()
-            .enumerate()
-            .filter_map(|(tag, vid)| {
-                let AstNode::EnumVariant {
-                    name: vname,
-                    payload,
-                } = *self.module(mod_id).arena.get(vid)
-                else {
-                    return None;
-                };
-                let p_ids = self.module(mod_id).arena.slice(payload).to_vec();
-                if !p_ids.is_empty() {
-                    let vspan = self.module(mod_id).arena.span(vid);
-                    self.err(mod_id, "E3900", "unsupported syntax: enum variant payloads", vspan);
-                }
-                Some(VariantInfo {
-                    name: self.sym(mod_id, vname),
-                    tag: tag as u32,
-                    payload: Vec::new(),
-                })
-            })
-            .collect();
-        let idx = self.program.enums.len();
-        self.program.enums.push(EnumInfo {
-            id,
-            name: name_str,
-            is_pub,
-            variants,
-            span,
-        });
-        self.program.enum_map.insert(id, idx);
-    }
-
     fn collect_fn_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
         let m = self.module(mod_id);
         let span = m.arena.span(item_id);
@@ -248,10 +201,7 @@ impl<'a> TypeChecker<'a> {
                 _ => None,
             })
             .collect();
-        let has_inline_cap = caps.iter().any(|c| {
-            matches!(c, CapabilityKind::Custom(sym) if self.module(mod_id).interner.resolve(*sym) == "inline")
-        });
-        if is_inline || has_inline_cap {
+        if is_inline {
             self.err(
                 mod_id,
                 "E3900",
@@ -259,13 +209,24 @@ impl<'a> TypeChecker<'a> {
                 span,
             );
         }
-        let recv_ty = receiver.and_then(|rid| match *m.arena.get(rid) {
-            AstNode::Param {
-                ty: Some(ty_id),
-                ..
-            } => Some(self.resolve_type(mod_id, ty_id)),
-            _ => None,
-        });
+        if receiver.is_some() {
+            self.err(
+                mod_id,
+                "E3900",
+                format!("unsupported syntax: method receiver on `{fn_name}`"),
+                span,
+            );
+        }
+        for &cap in &caps {
+            if cap != CapabilityKind::Host {
+                self.err(
+                    mod_id,
+                    "E3900",
+                    format!("unsupported capability annotation on `{fn_name}`"),
+                    span,
+                );
+            }
+        }
         let param_ids = self.module(mod_id).arena.slice(params).to_vec();
         let params: Vec<ParamInfo> = param_ids
             .into_iter()
@@ -296,20 +257,8 @@ impl<'a> TypeChecker<'a> {
         let ret = ret_type.map_or(Type::Unit, |tid| self.resolve_type(mod_id, tid));
         let is_host = caps.contains(&CapabilityKind::Host);
         if is_host {
-            let is_valid_host_param = |t: &Type| {
-                matches!(
-                    t,
-                    Type::I64
-                        | Type::U64
-                        | Type::I32
-                        | Type::U8
-                        | Type::F64
-                        | Type::F32
-                        | Type::Bool
-                        | Type::Str
-                        | Type::Rid
-                )
-            };
+            let is_valid_host_param =
+                |t: &Type| matches!(t, Type::I64 | Type::F64 | Type::Bool | Type::Str);
             let is_valid_host_ret = |t: &Type| matches!(t, Type::Unit) || is_valid_host_param(t);
             for p in &params {
                 if !is_valid_host_param(&p.ty) {
@@ -331,28 +280,18 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let fn_id = FnId(self.program.functions.len());
-        let is_host_io = m.is_builtin && matches!(m.name.as_str(), "std.fs" | "std.io");
         self.program.functions.push(FnInfo {
             id: fn_id,
             module: mod_id,
             ast_id: item_id,
             name: fn_name.clone(),
-            receiver_type: recv_ty.clone(),
             is_pub,
             is_host,
-            caps,
             params,
             ret,
             span,
-            direct_alloc: false,
-            direct_host_io: is_host_io || is_host,
-            callees: Vec::new(),
         });
-        if let Some(rty) = recv_ty {
-            self.program.methods.insert((rty, fn_name), fn_id);
-        } else {
-            self.program.module_fns.insert((mod_id, fn_name), fn_id);
-        }
+        self.program.module_fns.insert((mod_id, fn_name), fn_id);
     }
 
     fn collect_const_decl(&mut self, mod_id: ModuleId, item_id: AstId) {
@@ -411,8 +350,12 @@ impl<'a> TypeChecker<'a> {
                 self.resolve_named_type(mod_id, &segs, m.arena.span(ty_id))
             }
             AstNode::TypeSlice {
-                elem,
-            } => Type::Slice(Box::new(self.resolve_type(mod_id, elem))),
+                ..
+            } => {
+                let span = m.arena.span(ty_id);
+                self.err(mod_id, "E3900", "unsupported type: slice `[]T`", span);
+                Type::Error
+            }
             AstNode::TypeDynArray {
                 elem,
             } => Type::DynArray(Box::new(self.resolve_type(mod_id, elem))),
@@ -454,20 +397,19 @@ impl<'a> TypeChecker<'a> {
     fn resolve_named_type(&mut self, mod_id: ModuleId, segs: &[String], span: Span) -> Type {
         const PRIMS: &[(&str, Type)] = &[
             ("bool", Type::Bool),
-            ("u8", Type::U8),
-            ("u32", Type::U64),
-            ("i32", Type::I32),
             ("i64", Type::I64),
-            ("u64", Type::U64),
-            ("f32", Type::F32),
             ("f64", Type::F64),
             ("str", Type::Str),
-            ("RID", Type::Rid),
             ("unit", Type::Unit),
             ("void", Type::Unit),
         ];
+        const REMOVED_PRIMS: &[&str] = &["u8", "u32", "i32", "u64", "f32", "RID"];
         if segs.len() == 1 {
             let name = segs[0].as_str();
+            if REMOVED_PRIMS.contains(&name) {
+                self.err(mod_id, "E3900", format!("unsupported type `{name}`"), span);
+                return Type::Error;
+            }
             if let Some((_, ty)) = PRIMS.iter().find(|(n, _)| *n == name) {
                 return ty.clone();
             }
@@ -476,13 +418,6 @@ impl<'a> TypeChecker<'a> {
             }
             self.err(mod_id, "E3001", format!("unknown type `{name}`"), span);
             return Type::Error;
-        }
-        if segs.len() == 2
-            && let Some(&target_mod) = self.module(mod_id).imports.get(&segs[0])
-            && let Some(ty) = self.program.module_types.get(&(target_mod, segs[1].clone())).cloned()
-        {
-            self.check_type_visibility(mod_id, &ty, span);
-            return ty;
         }
         let joined = segs.join(".");
         self.err(mod_id, "E3001", format!("unknown type `{joined}`"), span);

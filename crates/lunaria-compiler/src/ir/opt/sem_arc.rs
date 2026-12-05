@@ -82,12 +82,6 @@ fn collect_owned(func: &SemFunc, needs_arc: &[bool]) -> Vec<(ValId, BlockId)> {
                 | SemOp::MapIndex {
                     ..
                 }
-                | SemOp::MapEntryKey {
-                    ..
-                }
-                | SemOp::MapEntryVal {
-                    ..
-                }
                 | SemOp::RefFieldGet {
                     ..
                 } => true,
@@ -122,11 +116,7 @@ fn build_alias_parents(func: &SemFunc, needs_arc: &[bool]) -> Vec<Vec<ValId>> {
                 ..
             }
             | SemOp::OptSome(src)
-            | SemOp::OptUnwrap(src)
-            | SemOp::ArrSlice {
-                arr: src,
-                ..
-            } => {
+            | SemOp::OptUnwrap(src) => {
                 if needs_arc[src.0 as usize] {
                     p.push(*src);
                 }

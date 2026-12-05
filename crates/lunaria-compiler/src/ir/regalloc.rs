@@ -99,10 +99,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     hi_val: len_val,
                     ..
                 } => record_def(*len_val, pos, &mut start, &mut end),
-                InstOp::ArraySlice {
-                    out_meta,
-                    ..
-                } => record_def(*out_meta, pos, &mut start, &mut end),
                 InstOp::ArrayLoad {
                     extra_dsts,
                     ..
