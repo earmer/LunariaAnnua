@@ -21,20 +21,11 @@ extern "C" {
 #define ARC_KIND_BYTES    0u
 #define ARC_KIND_STRUCT   1u
 #define ARC_KIND_ARRAY    2u
-#define ARC_KIND_MAP      3u
 #define ARC_KIND_STRING   4u
 
 #define ARC_FLAG_HAS_RC_FIELDS 2u
 #define ARC_FLAG_IMMORTAL      4u
 #define ARC_FLAG_INLINE_DATA   8u
-
-/* Open-addressing ArcMap constants */
-#define MAP_CTRL_EMPTY        0x00u
-#define MAP_CTRL_TOMBSTONE    0x01u
-#define MAP_CTRL_OCCUPIED_BIT 0x80u
-#define MAP_HASH_MUL          0x517cc1b727220a95ULL
-#define MAP_KEY_U64           0u
-#define MAP_KEY_STR           1u
 
 /* Drop-mask encoding constant */
 #define DROP_MASK_NONE        0xFFFFu
@@ -103,7 +94,6 @@ enum LunariaOpcode {
     OP_ARRAY_LOAD            = 0x2F,
     OP_ARRAY_STORE           = 0x30,
     OP_ARRAY_LEN             = 0x31,
-    OP_ARRAY_SLICE           = 0x32,
     OP_ARRAY_PUSH            = 0x33,
     OP_LOAD_STR              = 0x34,
     OP_CMP_EQ_STR            = 0x35,
@@ -111,27 +101,15 @@ enum LunariaOpcode {
     OP_CMP_LT_F64            = 0x37,
     OP_CMP_LE_F64            = 0x38,
     OP_MAP_FIND              = 0x39,
-    OP_REM_U64               = 0x3A,
-    OP_SHR_U64               = 0x3B,
-    OP_DIV_U64               = 0x3C,
-    OP_CMP_LT_U64            = 0x3D,
-    OP_CMP_LE_U64            = 0x3E,
-    OP_PTR_ADD8              = 0x43,
-    OP_PTR_ADD16             = 0x44,
     OP_RETAIN                = 0x52,
     OP_RELEASE               = 0x53,
-    OP_PTR_ADD_SCALED        = 0x54,
-    OP_MAP_NEW               = 0x55,
-    OP_MAP_INSERT            = 0x56,
-    OP_MAP_GET               = 0x57,
     OP_CAST                  = 0x58,
     OP_STR_RETAIN            = 0x59,
     OP_STR_RELEASE           = 0x5A,
     OP_STR_LEN               = 0x5B,
     OP_STR_CONCAT            = 0x5C,
     OP_STR_SLICE             = 0x5D,
-    OP_MAP_NEXT              = 0x61,
-    OP_COUNT                 = 0x62
+    OP_COUNT                 = 0x5E
 };
 
 typedef struct VmContext VmContext;
@@ -163,19 +141,6 @@ typedef struct ArcArray {
     uint32_t  arr_flags;
     uint64_t  _pad;
 } ArcArray;
-
-typedef struct ArcMap {
-    ArcHeader header;
-    uint8_t  *ctrl;
-    uint64_t *entries;
-    uint32_t  len;
-    uint32_t  cap_mask;
-    uint32_t  tombstones;
-    uint8_t   key_kind;
-    uint8_t   val_width;
-    uint8_t   entry_stride;
-    uint8_t   _pad;
-} ArcMap;
 
 typedef uint32_t (*HostFn)(VmContext *ctx, uint32_t base_offset);
 
@@ -219,21 +184,15 @@ struct VmContext {
 /* Measured fuel weights (release median ns/op on Apple Silicon, normalized to 1.23 ns/op ALU baseline):
  *   ALU / register / branch :  1.23 ns ->  1 (charged on back-edges as loop-body instruction count)
  *   OP_CALL (+ OP_RET)      :  4.30 ns ->  4
- *   OP_MAP_GET              :  4.93 ns ->  4
  *   OP_CALL_HOST            :  7.13 ns ->  6
  *   OP_ARC_ALLOC            : 20.82 ns -> 17
- *   OP_MAP_NEW              : 21.09 ns -> 17
- *   OP_MAP_INSERT           : 24.12 ns -> 20
  *   OP_STR_SLICE            : 26.25 ns -> 21
  *   OP_STR_CONCAT           : 66.01 ns -> 54
  */
 enum {
     FUEL_COST_CALL       = 4u,
-    FUEL_COST_MAP_GET    = 4u,
     FUEL_COST_CALL_HOST  = 6u,
     FUEL_COST_ARC_ALLOC  = 17u,
-    FUEL_COST_MAP_NEW    = 17u,
-    FUEL_COST_MAP_INSERT = 20u,
     FUEL_COST_STR_SLICE  = 21u,
     FUEL_COST_STR_CONCAT = 54u,
 };
@@ -242,7 +201,6 @@ enum {
 _Static_assert(sizeof(ArcHeader) == 32, "ArcHeader size must be 32 bytes");
 _Static_assert(sizeof(ArcBytes) == 48, "ArcBytes size must be 48 bytes");
 _Static_assert(sizeof(ArcArray) == 64, "ArcArray size must be 64 bytes");
-_Static_assert(sizeof(ArcMap) == 64, "ArcMap size must be 64 bytes");
 
 _Static_assert(sizeof(CallFrame) == 16, "CallFrame size must be 16 bytes");
 _Static_assert(offsetof(CallFrame, func_id) == 0, "CallFrame.func_id offset");
@@ -276,8 +234,6 @@ uint32_t lunaria_rt_arc_alloc(VmContext *ctx, uint64_t size, uint64_t arc_mask, 
 void     lunaria_rt_arc_drop(VmContext *ctx, ArcHeader *hdr);
 uint32_t lunaria_rt_array_new(VmContext *ctx, uint8_t width, uint64_t arc_mask, uint64_t str_mask, uint64_t *out_ptr);
 uint32_t lunaria_rt_array_push(VmContext *ctx, uint64_t obj, const uint64_t *slots, uint8_t width);
-uint32_t lunaria_rt_map_new(VmContext *ctx, uint8_t key_kind, uint8_t val_width, uint64_t *out_ptr);
-uint32_t lunaria_rt_map_insert_u64(VmContext *ctx, uint64_t obj, uint64_t key, const uint64_t *val);
 uint32_t lunaria_rt_load_str(VmContext *ctx, uint16_t constant, uint64_t *dst);
 uint32_t lunaria_rt_str_eq(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs);
 uint32_t lunaria_rt_str_concat(VmContext *ctx, const uint64_t *lhs, const uint64_t *rhs, uint64_t *dst);

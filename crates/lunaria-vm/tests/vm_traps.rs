@@ -174,7 +174,6 @@ fn host_panic_reclaims_arc_objects() {
             ad(LoadConst, 0, 0),
             abc(ArcAlloc, 1, 0, 0),
             abc(ArrayNew, 2, 1, 0),
-            abc(MapNew, 3, 1, 0),
             ad(CallHost, 7, 0),
             halt(),
         ],
@@ -227,20 +226,11 @@ fn vm_reset_clears_arc_heap_and_zeroes_regs() {
 }
 
 #[test]
-fn fast_path_nested_callee_traps_sync_frames_and_preserve_func_id() {
+fn nested_callee_traps_sync_frames_and_preserve_func_id() {
     let cases: &[(&str, Instruction, VmConfig, VmStatus)] = &[
         (
             "OP_ARRAY_NEW OOM",
             abc(ArrayNew, 0, 1, 0),
-            VmConfig {
-                max_heap_bytes: 0,
-                ..VmConfig::default()
-            },
-            VmStatus::TrapOom,
-        ),
-        (
-            "OP_MAP_INSERT OOM",
-            abc(MapInsert, 0, 1, 2),
             VmConfig {
                 max_heap_bytes: 0,
                 ..VmConfig::default()
@@ -282,12 +272,12 @@ fn fast_path_nested_callee_traps_sync_frames_and_preserve_func_id() {
 
 #[test]
 fn load_store_field_rejects_non_bytes_arc_handles() {
-    for ctor in [abc(ArrayNew, 1, 1, 0), abc(MapNew, 1, 1, 0)] {
-        for op in [LoadField, StoreField] {
-            let vm =
-                run_code(vec![ctor, imm(2, 0x1234), abc(op, 2, 1, 0), halt()], VmStatus::TrapOob);
-            assert_eq!(vm.arc_live_count(), 0);
-        }
+    for op in [LoadField, StoreField] {
+        let vm = run_code(
+            vec![abc(ArrayNew, 1, 1, 0), imm(2, 0x1234), abc(op, 2, 1, 0), halt()],
+            VmStatus::TrapOob,
+        );
+        assert_eq!(vm.arc_live_count(), 0);
     }
 }
 
@@ -318,34 +308,7 @@ fn checked_recursive_countdown_and_max_call_depth() {
 }
 
 #[test]
-fn map_opcodes_reject_oob_slot_and_mismatched_key_kind() {
-    let map_oob_insert = Module::new(
-        vec![],
-        vec![],
-        vec![abc(MapNew, 0, 2, 0), imm(1, 42), abc(MapInsert, 0, 1, 15), halt()],
-    );
-    let mut mvm = Vm::with_config(
-        &map_oob_insert,
-        VmConfig {
-            regs_cap: 16,
-            ..VmConfig::default()
-        },
-    );
-    assert_eq!(mvm.run(0), VmStatus::TrapOob);
-
-    run_code(
-        vec![abc(MapNew, 0, 2, 0), imm(1, 42), abc(MapGet, 2, 0, 1), halt()],
-        VmStatus::TrapOob,
-    );
-
-    run_code(
-        vec![abc(MapNew, 0, 1, 0), abc(MapFind, 1, 0, 2), abc(Nop, 1, 0, 0), halt()],
-        VmStatus::TrapOob,
-    );
-}
-
-#[test]
-fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
+fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_and_ctx() {
     let mut constants = Vec::new();
     let s = "heap_string_over_14_bytes_for_arc_tracking";
     constants.push(s.len() as u64);
@@ -355,14 +318,12 @@ fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
         constants.push(u64::from_le_bytes(word));
     }
 
-    // Entry 0: allocates array + map + heap str + pushes ctx, then divides by zero -> TrapOob.
-    // Entry 10: clean run returning 77.
+    // Entry 0: allocates array + heap str + pushes ctx, then divides by zero -> TrapOob.
+    // Second entry: clean run returning 77.
     let mut code = vec![
         abc(ArrayNew, 2, 1, 0),
         imm(3, 123),
         abc(ArrayPush, 2, 3, 1),
-        abc(MapNew, 4, 0, 1),
-        abc(MapInsert, 4, 3, 3),
         ad(LoadStr, 5, 0),
         abc(CtxPush, 3, 0, 0),
         imm(7, 0),
@@ -389,7 +350,7 @@ fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
 }
 
 #[test]
-fn load_store_field_rejects_heap_string_and_array_ops_reject_map() {
+fn load_store_field_rejects_heap_string() {
     let mut constants = Vec::new();
     let s = "immutable_heap_string_1234567890";
     constants.push(s.len() as u64);
@@ -415,34 +376,6 @@ fn load_store_field_rejects_heap_string_and_array_ops_reject_map() {
     );
     let mut vm2 = Vm::new(&store_str_field);
     assert_eq!(vm2.run(0), VmStatus::TrapOob);
-
-    // ArrayLoad / ArrayStore / ArraySlice on ARC_KIND_MAP must trap OOB.
-    run_code(
-        vec![abc(MapNew, 0, 0, 1), imm(1, 0), abc(ArrayLoad, 2, 0, 1), abc(Nop, 1, 0, 0), halt()],
-        VmStatus::TrapOob,
-    );
-    run_code(
-        vec![
-            abc(MapNew, 0, 0, 1),
-            imm(1, 0),
-            imm(2, 42),
-            abc(ArrayStore, 0, 1, 2),
-            abc(Nop, 1, 0, 0),
-            halt(),
-        ],
-        VmStatus::TrapOob,
-    );
-    run_code(
-        vec![
-            abc(MapNew, 0, 0, 1),
-            imm(1, 0),
-            imm(2, 1),
-            abc(ArraySlice, 3, 0, 1),
-            abc(Nop, 2, 0, 0),
-            halt(),
-        ],
-        VmStatus::TrapOob,
-    );
 }
 
 #[test]

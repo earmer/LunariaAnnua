@@ -1,4 +1,4 @@
-//! Non-atomic `u32` intrusive ARC heap, `ArcArray`, O(1) open-addressing `ArcMap`,
+//! Non-atomic `u32` intrusive ARC heap, `ArcArray`,
 //! and heap-allocated `LunaStr` strings.
 
 use std::{
@@ -9,15 +9,11 @@ use std::{
 pub const ARC_KIND_BYTES: u8 = 0;
 pub const ARC_KIND_STRUCT: u8 = 1;
 pub const ARC_KIND_ARRAY: u8 = 2;
-pub const ARC_KIND_MAP: u8 = 3;
 pub const ARC_KIND_STRING: u8 = 4;
 
 pub const ARC_FLAG_HAS_RC_FIELDS: u8 = 2;
 pub const ARC_FLAG_IMMORTAL: u8 = 4;
 pub const ARC_FLAG_INLINE_DATA: u8 = 8;
-
-pub const MAP_CTRL_EMPTY: u8 = 0x00;
-pub const MAP_CTRL_TOMBSTONE: u8 = 0x01;
 
 /// 32-byte intrusive `#[repr(C)]` ARC header synchronized with `csrc/vm_context.h`.
 #[repr(C)]
@@ -55,21 +51,6 @@ pub struct ArcArray {
     pub _pad: u64,
 }
 
-/// 64-byte `#[repr(C)]` O(1) open-addressing hash map synchronized with `csrc/vm_context.h`.
-#[repr(C)]
-pub struct ArcMap {
-    pub header: ArcHeader,
-    pub ctrl: *mut u8,
-    pub entries: *mut u64,
-    pub len: u32,
-    pub cap_mask: u32,
-    pub tombstones: u32,
-    pub key_kind: u8,
-    pub val_width: u8,
-    pub entry_stride: u8,
-    pub _pad: u8,
-}
-
 const _: () = {
     assert!(std::mem::size_of::<ArcHeader>() == 32);
     assert!(std::mem::offset_of!(ArcHeader, rc) == 0);
@@ -89,16 +70,6 @@ const _: () = {
     assert!(std::mem::offset_of!(ArcArray, cap) == 44);
     assert!(std::mem::offset_of!(ArcArray, elem_width) == 48);
     assert!(std::mem::offset_of!(ArcArray, arr_flags) == 52);
-
-    assert!(std::mem::size_of::<ArcMap>() == 64);
-    assert!(std::mem::offset_of!(ArcMap, ctrl) == 32);
-    assert!(std::mem::offset_of!(ArcMap, entries) == 40);
-    assert!(std::mem::offset_of!(ArcMap, len) == 48);
-    assert!(std::mem::offset_of!(ArcMap, cap_mask) == 52);
-    assert!(std::mem::offset_of!(ArcMap, tombstones) == 56);
-    assert!(std::mem::offset_of!(ArcMap, key_kind) == 60);
-    assert!(std::mem::offset_of!(ArcMap, val_width) == 61);
-    assert!(std::mem::offset_of!(ArcMap, entry_stride) == 62);
 };
 
 impl ArcHeader {
@@ -117,18 +88,6 @@ impl ArcHeader {
     pub fn ref_count(&self) -> u32 {
         self.rc
     }
-}
-
-#[inline]
-pub fn hash_u64(k: u64) -> u64 {
-    let mut x = k.wrapping_mul(0x517cc1b727220a95);
-    x ^= x >> 32;
-    x
-}
-
-#[inline]
-pub fn h2_tag(hash: u64) -> u8 {
-    0x80 | ((hash >> 57) as u8)
 }
 
 /// Bitmasks of u64 slot offsets containing child ARC handles (`arc_mask`) or
@@ -476,173 +435,6 @@ impl ArcHeap {
         Ok(())
     }
 
-    /// Fallibly allocates an empty O(1) open-addressing `ArcMap`.
-    pub fn try_alloc_map(&mut self, key_kind: u8, val_width: u8) -> Option<*mut ArcHeader> {
-        let key_width: u8 = if key_kind == 0 {
-            1
-        } else {
-            2
-        };
-        let entry_stride = key_width.checked_add(val_width)?;
-        let total = std::mem::size_of::<ArcMap>();
-        self.try_reserve_bytes(total)?;
-        let raw = unsafe { alloc(Layout::new::<ArcMap>()) };
-        if raw.is_null() {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(total);
-            return None;
-        }
-        let map = raw.cast::<ArcMap>();
-        unsafe {
-            ptr::write(
-                map,
-                ArcMap {
-                    header: ArcHeader::new(ARC_KIND_MAP),
-                    ctrl: ptr::null_mut(),
-                    entries: ptr::null_mut(),
-                    len: 0,
-                    cap_mask: 0,
-                    tombstones: 0,
-                    key_kind,
-                    val_width,
-                    entry_stride,
-                    _pad: 0,
-                },
-            );
-            self.link(&raw mut (*map).header);
-        }
-        Some(raw.cast::<ArcHeader>())
-    }
-
-    /// Allocates an empty O(1) open-addressing `ArcMap`.
-    pub fn alloc_map(&mut self, key_kind: u8, val_width: u8) -> *mut ArcHeader {
-        self.try_alloc_map(key_kind, val_width).expect("ARC heap OOM")
-    }
-
-    /// Inserts or updates a scalar `u64` key in an `ArcMap`.
-    ///
-    /// # Safety
-    /// `map` must be a live `ArcMap` with `key_kind == 0`, and `val` valid for `val_width` slots.
-    #[allow(clippy::result_unit_err)]
-    pub unsafe fn map_insert_u64(
-        &mut self,
-        map: *mut ArcMap,
-        key: u64,
-        val: *const u64,
-    ) -> Result<(), ()> {
-        let m = unsafe { &mut *map };
-        // Grow at 7/8 load factor.
-        let cap: u64 = if m.ctrl.is_null() {
-            0
-        } else {
-            u64::from(m.cap_mask) + 1
-        };
-        let used = u64::from(m.len) + u64::from(m.tombstones) + 1;
-        if cap == 0 || used * 8 >= cap * 7 {
-            let new_cap = if cap == 0 {
-                16
-            } else {
-                u32::try_from(cap.checked_mul(2).ok_or(())?).map_err(|_| ())?
-            };
-            unsafe { self.map_rehash_u64(m, new_cap)? };
-        }
-        let h = hash_u64(key);
-        let tag = h2_tag(h);
-        let mask = m.cap_mask as usize;
-        let stride = m.entry_stride as usize;
-        let vw = m.val_width as usize;
-        let mut idx = (h as usize) & mask;
-        let mut first_tomb: Option<usize> = None;
-        loop {
-            let c = unsafe { *m.ctrl.add(idx) };
-            if c == MAP_CTRL_EMPTY {
-                let dst = first_tomb.unwrap_or(idx);
-                if first_tomb.is_some() {
-                    m.tombstones -= 1;
-                }
-                unsafe {
-                    *m.ctrl.add(dst) = tag;
-                    let slot = m.entries.add(dst * stride);
-                    *slot = key;
-                    if vw > 0 {
-                        ptr::copy_nonoverlapping(val, slot.add(1), vw);
-                    }
-                }
-                m.len += 1;
-                return Ok(());
-            } else if c == MAP_CTRL_TOMBSTONE {
-                if first_tomb.is_none() {
-                    first_tomb = Some(idx);
-                }
-            } else if c == tag {
-                let slot = unsafe { m.entries.add(idx * stride) };
-                if unsafe { *slot } == key {
-                    if vw > 0 {
-                        unsafe { ptr::copy_nonoverlapping(val, slot.add(1), vw) };
-                    }
-                    return Ok(());
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    unsafe fn map_rehash_u64(&mut self, m: &mut ArcMap, new_cap: u32) -> Result<(), ()> {
-        let nc = new_cap as usize;
-        let stride = m.entry_stride as usize;
-        let entries_slots = nc.checked_mul(stride).ok_or(())?;
-        let ctrl_layout = Layout::array::<u8>(nc).map_err(|_| ())?;
-        let entries_layout = Layout::array::<u64>(entries_slots).map_err(|_| ())?;
-        let new_bytes = ctrl_layout.size().checked_add(entries_layout.size()).ok_or(())?;
-        self.try_reserve_bytes(new_bytes).ok_or(())?;
-        let new_ctrl = unsafe { alloc_zeroed(ctrl_layout) };
-        if new_ctrl.is_null() {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(new_bytes);
-            return Err(());
-        }
-        let new_entries = unsafe { alloc(entries_layout) }.cast::<u64>();
-        if new_entries.is_null() {
-            unsafe { dealloc(new_ctrl, ctrl_layout) };
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(new_bytes);
-            return Err(());
-        }
-        let new_mask = nc - 1;
-        if !m.ctrl.is_null() {
-            let old_cap = usize::try_from(u64::from(m.cap_mask) + 1).map_err(|_| ())?;
-            for i in 0..old_cap {
-                let c = unsafe { *m.ctrl.add(i) };
-                if c >= 0x80 {
-                    let old_slot = unsafe { m.entries.add(i * stride) };
-                    let key = unsafe { *old_slot };
-                    let h = hash_u64(key);
-                    let mut idx = (h as usize) & new_mask;
-                    while unsafe { *new_ctrl.add(idx) } != MAP_CTRL_EMPTY {
-                        idx = (idx + 1) & new_mask;
-                    }
-                    unsafe {
-                        *new_ctrl.add(idx) = c;
-                        ptr::copy_nonoverlapping(old_slot, new_entries.add(idx * stride), stride);
-                    }
-                }
-            }
-            if let Ok(old_ctrl_layout) = Layout::array::<u8>(old_cap) {
-                self.allocated_bytes = self.allocated_bytes.saturating_sub(old_ctrl_layout.size());
-                unsafe { dealloc(m.ctrl, old_ctrl_layout) };
-            }
-            if let Some(old_slots) = old_cap.checked_mul(stride)
-                && let Ok(old_entries_layout) = Layout::array::<u64>(old_slots)
-            {
-                self.allocated_bytes =
-                    self.allocated_bytes.saturating_sub(old_entries_layout.size());
-                unsafe { dealloc(m.entries.cast::<u8>(), old_entries_layout) };
-            }
-        }
-        m.ctrl = new_ctrl;
-        m.entries = new_entries;
-        m.cap_mask = new_cap - 1;
-        m.tombstones = 0;
-        Ok(())
-    }
-
     /// Borrows the payload of a live `ARC_KIND_BYTES`/`ARC_KIND_STRUCT`/`ARC_KIND_STRING` object.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn payload(&self, ptr: *const ArcHeader) -> Option<&[u8]> {
@@ -651,7 +443,7 @@ impl ArcHeap {
         }
         // SAFETY: caller passes a live `ArcBytes` pointer.
         unsafe {
-            if (*ptr).kind == ARC_KIND_ARRAY || (*ptr).kind == ARC_KIND_MAP {
+            if (*ptr).kind == ARC_KIND_ARRAY {
                 return None;
             }
             let obj = ptr.cast::<ArcBytes>();
@@ -793,18 +585,6 @@ impl ArcHeap {
                         }
                     }
                 }
-                ARC_KIND_MAP => {
-                    let map = cur.cast::<ArcMap>();
-                    if !(*map).ctrl.is_null() {
-                        let cap = ((*map).cap_mask + 1) as usize;
-                        let stride = (*map).entry_stride as usize;
-                        for i in 0..cap {
-                            if *(*map).ctrl.add(i) >= 0x80 {
-                                release_slots((*map).entries.add(i * stride), stride);
-                            }
-                        }
-                    }
-                }
                 _ => {
                     let obj = cur.cast::<ArcBytes>();
                     let slots = (*obj).byte_len / std::mem::size_of::<u64>();
@@ -833,26 +613,6 @@ unsafe fn free_arc_object(ptr: *mut ArcHeader) -> usize {
                     }
                 }
                 let obj_layout = Layout::new::<ArcArray>();
-                freed += obj_layout.size();
-                dealloc(ptr.cast::<u8>(), obj_layout);
-            }
-            ARC_KIND_MAP => {
-                let map = ptr.cast::<ArcMap>();
-                if !(*map).ctrl.is_null() {
-                    let cap = (u64::from((*map).cap_mask) + 1) as usize;
-                    let stride = (*map).entry_stride as usize;
-                    if let Ok(ctrl_layout) = Layout::array::<u8>(cap) {
-                        freed += ctrl_layout.size();
-                        dealloc((*map).ctrl, ctrl_layout);
-                    }
-                    if let Some(slots) = cap.checked_mul(stride)
-                        && let Ok(entries_layout) = Layout::array::<u64>(slots)
-                    {
-                        freed += entries_layout.size();
-                        dealloc((*map).entries.cast::<u8>(), entries_layout);
-                    }
-                }
-                let obj_layout = Layout::new::<ArcMap>();
                 freed += obj_layout.size();
                 dealloc(ptr.cast::<u8>(), obj_layout);
             }

@@ -2,9 +2,7 @@
 
 use std::{ffi::c_void, mem::offset_of};
 
-use crate::arc::{
-    ARC_KIND_ARRAY, ARC_KIND_MAP, ArcArray, ArcHeader, ArcHeap, ArcMap, DropDesc, LunaStr,
-};
+use crate::arc::{ARC_KIND_ARRAY, ArcArray, ArcHeader, ArcHeap, DropDesc, LunaStr};
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_TRAP_FUEL: u32 = 2;
@@ -249,54 +247,6 @@ pub unsafe extern "C" fn lunaria_rt_array_push(
     let arr = hdr.cast::<ArcArray>();
     // SAFETY: `arr` is a live `ArcArray` and `slots` has `width` valid u64s.
     match unsafe { heap.array_push(arr, slots, width) } {
-        Ok(()) => STATUS_OK,
-        Err(()) => STATUS_TRAP_OOM,
-    }
-}
-
-/// Creates an empty O(1) open-addressing `ArcMap`.
-///
-/// # Safety
-/// The dispatch kernel must provide a valid context and output slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_map_new(
-    ctx: *mut VmContext,
-    key_kind: u8,
-    val_width: u8,
-    out: *mut u64,
-) -> u32 {
-    // SAFETY: the dispatch kernel supplies the active context and an in-bounds output register.
-    unsafe {
-        with_ctx_out(ctx, out, |c| {
-            let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
-            let ptr = heap.try_alloc_map(key_kind, val_width).ok_or(STATUS_TRAP_OOM)?;
-            Ok(ptr as usize as u64)
-        })
-    }
-}
-
-/// Inserts or updates a scalar `u64` key in a live `ArcMap` (cold path for growth/rehash).
-///
-/// # Safety
-/// `ctx` must be valid, `obj` must point to a live `ArcMap`, and `val` must be valid for `val_width` u64s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_map_insert_u64(
-    ctx: *mut VmContext,
-    obj: u64,
-    key: u64,
-    val: *const u64,
-) -> u32 {
-    if obj == 0 {
-        return STATUS_TRAP_OOB;
-    }
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
-        return STATUS_TRAP_OOB;
-    };
-    let hdr = obj as usize as *mut ArcHeader;
-    if unsafe { (*hdr).kind } != ARC_KIND_MAP {
-        return STATUS_TRAP_OOB;
-    }
-    match unsafe { heap.map_insert_u64(hdr.cast::<ArcMap>(), key, val) } {
         Ok(()) => STATUS_OK,
         Err(()) => STATUS_TRAP_OOM,
     }

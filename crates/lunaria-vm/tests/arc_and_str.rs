@@ -72,7 +72,7 @@ fn arc_max_heap_bytes_traps_oom() {
 
 #[test]
 fn bounded_memory_arc_loop_ten_thousand_iters() {
-    // Allocate and release an array, map, and 32-byte ARC struct 10,000 times in a loop.
+    // Allocate and release an array and 32-byte ARC struct 10,000 times in a loop.
     let vm = run_code(
         vec![
             imm(0, 0),     // 0: i = 0
@@ -80,17 +80,14 @@ fn bounded_memory_arc_loop_ten_thousand_iters() {
             imm(2, 32),    // 2: struct byte size
             imm(7, 1),     // 3: step = 1
             abc(CmpLtI64, 6, 0, 1),
-            Instruction::ad_signed(JmpIfNot, 6, 11),
+            Instruction::ad_signed(JmpIfNot, 6, 8),
             abc(ArrayNew, 3, 1, 0),
             abc(ArrayPush, 3, 0, 1),
             abc(Release, 3, 0, 0),
-            abc(MapNew, 4, 1, 0),
-            abc(MapInsert, 4, 0, 0),
-            abc(Release, 4, 0, 0),
             abc(ArcAlloc, 5, 2, 0),
             abc(Release, 5, 0, 0),
             abc(AddI64, 0, 0, 7),
-            Instruction::e(JmpBack, -11),
+            Instruction::e(JmpBack, -8),
             halt(),
         ],
         VmStatus::Ok,

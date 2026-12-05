@@ -133,37 +133,3 @@ fn ctx_push_and_pop_lifo_order() {
     assert_eq!(vm.reg(2), Some(222));
     assert_eq!(vm.reg(3), Some(111));
 }
-
-#[test]
-fn map_new_insert_find_get_rehash_and_miss() {
-    let vm = run_code(
-        vec![
-            abc(MapNew, 0, 1, 0),
-            imm(1, 0),
-            imm(2, 2500),
-            imm(12, 1),
-            abc(CmpLtI64, 11, 1, 2),
-            Instruction::ad_signed(JmpIfNot, 11, 5),
-            abc(AddI64, 3, 1, 1),
-            abc(MapInsert, 0, 1, 3),
-            abc(AddI64, 1, 1, 12),
-            Instruction::e(JmpBack, -5),
-            imm(4, 42),
-            imm(5, 9999),
-            abc(MapInsert, 0, 4, 5),
-            abc(MapGet, 6, 0, 4),
-            abc(MapGet, 8, 0, 5),
-            abc(MapFind, 10, 0, 4),
-            abc(Nop, 0, 0, 0), // aux word: str_key = 0
-            abc(Release, 0, 0, 0),
-            halt(),
-        ],
-        VmStatus::Ok,
-    );
-    assert_eq!(vm.reg(6), Some(9999));
-    assert_eq!(vm.reg(7), Some(1));
-    assert_eq!(vm.reg(8), Some(0));
-    assert_eq!(vm.reg(9), Some(0));
-    assert_ne!(vm.reg(10), Some(u64::MAX));
-    assert_eq!(vm.arc_heap().live_count(), 0);
-}
