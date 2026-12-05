@@ -1294,3 +1294,226 @@ end
 "#,
     );
 }
+
+#[test]
+fn phase5_shadowing_across_blocks_if_cap_while_for() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var acc: i64 = 0
+    let x: i64 = 100
+    if true then
+        let x: str = "shadowed-heap-string"
+        acc += x.len
+    end
+    acc += x
+
+    let cap: i64 = 11
+    let opt: ?i64 = 22
+    if opt |cap| then
+        acc += cap
+    end
+    acc += cap
+
+    var i: i64 = 50
+    for i in 0..5 do
+        acc += i
+    end
+    acc += i
+
+    var w: i64 = 0
+    while w < 3 do
+        let i: str = "abc"
+        acc += i.len
+        w += 1
+    end
+    acc += i
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_loop_break_continue_early_return_live_arc() {
+    assert_three_way(
+        r#"
+ref struct Node
+    tag: i64
+    label: str
+end
+fn worker(limit: i64) -> i64
+    var sum: i64 = 0
+    for i in 0..limit do
+        let s = "heap-prefix-" + "suffix"
+        let arr: [..]i64 = [i, i + 1, i + 2]
+        let node = Node{ tag = i, label = s }
+        if i == 2 then
+            continue
+        end
+        if i == 5 then
+            break
+        end
+        if i == 4 and limit == 10 then
+            return sum + arr.len + node.label.len
+        end
+        sum += node.tag + arr[1] + s.len
+    end
+    return sum
+end
+pub fn main() -> i64
+    return worker(4) + worker(10)
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_cross_fn_arc_struct_and_optional_passing() {
+    assert_three_way(
+        r#"
+struct Item
+    label: str
+    count: i64
+end
+fn make_opt(flag: bool, s: str) -> ?Item
+    if !flag then
+        return nil
+    end
+    return Item{ label = s + "-ok", count = s.len }
+end
+fn consume(x: ?Item) -> i64
+    if x |it| then
+        return it.label.len + it.count
+    end
+    return -1
+end
+pub fn main() -> i64
+    let a = make_opt(true, "long-heap-string-payload")
+    let b = make_opt(false, "ignored")
+    return consume(a) + consume(b)
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_self_assign_and_nested_arc_containers() {
+    assert_three_way(
+        r#"
+struct Item
+    name: str
+    val: i64
+end
+struct Bundle
+    list: [..]str
+    dict: [str]str
+end
+ref struct Chain
+    val: i64
+    child: ?Chain
+end
+pub fn main() -> i64
+    var arr: [..]Item = [
+        Item{ name = "heap-item-" + "zero", val = 10 },
+        Item{ name = "heap-item-" + "one", val = 20 }
+    ]
+    arr[0] = arr[0]
+    arr[1] = arr[0]
+
+    let c2 = Chain{ val = 2, child = nil }
+    let c1 = Chain{ val = 1, child = c2 }
+    c1.child = c1.child
+
+    var nested: [..][..]str = [["a", "heap-string-" + "01"], ["b"]]
+    nested[0].push("heap-string-" + "02")
+    let b = Bundle{
+        list = ["x", "heap-string-" + "bundle"],
+        dict = { "k" = "heap-map-" + "val" }
+    }
+    var child_sum: i64 = 0
+    if c1.child |ch| then
+        child_sum = ch.val
+    end
+    return arr[0].name.len + arr[1].val + child_sum + nested[0][2].len + b.list[1].len + b.dict["k"].len
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_optional_str_containers_nil_and_heap_overwrites() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var arr: [..]?str = [nil, "sso", "heap-str-" + "initial"]
+    arr[0] = "heap-str-" + "fill-nil"
+    arr[1] = nil
+    arr[2] = "heap-str-" + "replaced"
+
+    var mp: [str]?str = {
+        "a" = nil,
+        "b" = "heap-map-" + "init"
+    }
+    mp["a"] = "heap-map-" + "filled"
+    mp["b"] = nil
+    mp["c"] = "sso"
+
+    var acc: i64 = 0
+    for item in arr do
+        acc += (item ?? "none").len
+    end
+    for k, v in mp do
+        acc += k.len + (v ?? "nil").len
+    end
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_slice_escaping_and_map_rehash_64_plus() {
+    assert_three_way(
+        r#"
+fn make_tail_slice() -> []i64
+    var src: [..]i64 = [10, 20, 30, 40, 50]
+    return src[2..5]
+end
+pub fn main() -> i64
+    let sl = make_tail_slice()
+    var sum: i64 = 0
+    for v in sl do
+        sum += v
+    end
+
+    var m: [i64]str = nil
+    for i in 0..80 do
+        m[i] = "heap-entry-" + "payload"
+    end
+    for i in 0..40 do
+        m[i] = "updated"
+    end
+    var map_acc: i64 = 0
+    for k, v in m do
+        map_acc += k + v.len
+    end
+    return sum + m.len + map_acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_high_register_pressure_245() {
+    let mut src = String::from("pub fn main() -> i64\n");
+    for i in 0..180 {
+        src.push_str(&format!("    let v{i}: i64 = {}\n", i + 1));
+    }
+    src.push_str("    var sum: i64 = 0\n");
+    for i in 0..180 {
+        src.push_str(&format!("    sum += v{i}\n"));
+    }
+    src.push_str("    return sum\nend\n");
+    assert_three_way(&src);
+}
