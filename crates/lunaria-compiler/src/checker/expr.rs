@@ -25,7 +25,7 @@ impl<'a> TypeChecker<'a> {
             AstNode::IntLit(_) => expected.filter(|e| e.is_int()).cloned().unwrap_or(Type::I64),
             AstNode::FloatLit(_) => expected.filter(|e| e.is_float()).cloned().unwrap_or(Type::F64),
             AstNode::StrLit(sym) => {
-                if m.interner.resolve(sym).len() > lunaria_vm::SSO_MAX_LEN {
+                if !m.interner.resolve(sym).is_empty() {
                     self.mark_current_alloc();
                 }
                 Type::Str

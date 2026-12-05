@@ -1,17 +1,10 @@
 //! Non-atomic `u32` intrusive ARC heap, `ArcArray`, O(1) open-addressing `ArcMap`,
-//! `SlotMap` weak references, and 14-byte SSO strings.
+//! and heap-allocated `LunaStr` strings.
 
 use std::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc},
     ptr, str,
 };
-
-use lunaria_handles::{HandleKey, SlotMap};
-
-/// Maximum inline byte length for Small String Optimization (SSO).
-pub const SSO_MAX_LEN: usize = 14;
-
-const HEAP_STR_TAG: u8 = 0xFF;
 
 pub const ARC_KIND_BYTES: u8 = 0;
 pub const ARC_KIND_STRUCT: u8 = 1;
@@ -19,7 +12,6 @@ pub const ARC_KIND_ARRAY: u8 = 2;
 pub const ARC_KIND_MAP: u8 = 3;
 pub const ARC_KIND_STRING: u8 = 4;
 
-pub const ARC_FLAG_HAS_WEAK: u8 = 1;
 pub const ARC_FLAG_HAS_RC_FIELDS: u8 = 2;
 pub const ARC_FLAG_IMMORTAL: u8 = 4;
 pub const ARC_FLAG_INLINE_DATA: u8 = 8;
@@ -34,7 +26,7 @@ pub struct ArcHeader {
     pub kind: u8,
     pub flags: u8,
     pub drop_desc_idx: u16,
-    pub weak_key: u64,
+    pub _pad: u64,
     pub prev: *mut ArcHeader,
     pub next: *mut ArcHeader,
 }
@@ -84,7 +76,7 @@ const _: () = {
     assert!(std::mem::offset_of!(ArcHeader, kind) == 4);
     assert!(std::mem::offset_of!(ArcHeader, flags) == 5);
     assert!(std::mem::offset_of!(ArcHeader, drop_desc_idx) == 6);
-    assert!(std::mem::offset_of!(ArcHeader, weak_key) == 8);
+    assert!(std::mem::offset_of!(ArcHeader, _pad) == 8);
     assert!(std::mem::offset_of!(ArcHeader, prev) == 16);
     assert!(std::mem::offset_of!(ArcHeader, next) == 24);
 
@@ -116,7 +108,7 @@ impl ArcHeader {
             kind,
             flags: 0,
             drop_desc_idx: 0,
-            weak_key: 0,
+            _pad: 0,
             prev: ptr::null_mut(),
             next: ptr::null_mut(),
         }
@@ -159,7 +151,7 @@ impl DropDesc {
     }
 }
 
-/// Non-atomic `u32` intrusive ARC heap integrated with [`SlotMap`] for weak references.
+/// Non-atomic `u32` intrusive ARC heap.
 ///
 /// Tracks all live objects via an O(1) intrusive doubly-linked list (zero HashMap overhead).
 pub struct ArcHeap {
@@ -167,12 +159,9 @@ pub struct ArcHeap {
     live_count: usize,
     allocated_bytes: usize,
     max_heap_bytes: usize,
-    weak_slots: SlotMap<*mut ArcHeader>,
     /// Drop descriptors describing child ARC/string slots (index 0 = POD).
     drop_descs: Vec<DropDesc>,
     drop_worklist: Vec<*mut ArcHeader>,
-    /// In-flight `OP_FMT_NEW` string builders, reclaimed on trap or `ArcHeap::drop`.
-    fmt_builders: Vec<*mut Vec<u8>>,
 }
 
 // SAFETY: `ArcHeap` uniquely owns all allocations on its intrusive list.
@@ -190,48 +179,13 @@ impl ArcHeap {
             live_count: 0,
             allocated_bytes: 0,
             max_heap_bytes,
-            weak_slots: SlotMap::new(),
             drop_descs: vec![DropDesc::POD],
             drop_worklist: Vec::new(),
-            fmt_builders: Vec::new(),
         }
     }
 
-    /// Allocates a tracked `f"..."` string builder freed automatically on trap or heap drop.
-    pub fn alloc_fmt_builder(&mut self) -> *mut Vec<u8> {
-        let ptr = Box::into_raw(Box::new(Vec::with_capacity(64)));
-        self.fmt_builders.push(ptr);
-        ptr
-    }
-
-    /// Removes and returns a live `f"..."` string builder created by [`Self::alloc_fmt_builder`].
-    ///
-    /// # Safety
-    /// `ptr` must be a valid pointer returned by `alloc_fmt_builder` on this heap.
-    pub unsafe fn take_fmt_builder(&mut self, ptr: *mut Vec<u8>) -> Option<Box<Vec<u8>>> {
-        let pos = self.fmt_builders.iter().rposition(|&p| p == ptr)?;
-        self.fmt_builders.swap_remove(pos);
-        // SAFETY: `ptr` was created via `Box::into_raw` in `alloc_fmt_builder` and just removed.
-        Some(unsafe { Box::from_raw(ptr) })
-    }
-
-    /// Number of currently in-flight `f"..."` string builders.
-    pub fn live_fmt_builders(&self) -> usize {
-        self.fmt_builders.len()
-    }
-
-    /// Frees all in-flight `f"..."` string builders (called on VM trap and `ArcHeap::drop`).
-    pub fn clear_fmt_builders(&mut self) {
-        for ptr in self.fmt_builders.drain(..) {
-            // SAFETY: every pointer in `fmt_builders` was created via `Box::into_raw`.
-            unsafe { drop(Box::from_raw(ptr)) };
-        }
-    }
-
-    /// Frees all live ARC objects, weak slots, and in-flight `f"..."` builders,
-    /// resetting the heap to empty (called on VM trap and `ArcHeap::drop`).
+    /// Frees all live ARC objects, resetting the heap to empty (called on VM trap and `ArcHeap::drop`).
     pub fn clear(&mut self) {
-        self.clear_fmt_builders();
         let mut cur = self.head;
         while !cur.is_null() {
             // SAFETY: every node on `self.head` was allocated by `self`.
@@ -245,7 +199,6 @@ impl ArcHeap {
         self.head = ptr::null_mut();
         self.live_count = 0;
         self.allocated_bytes = 0;
-        self.weak_slots = SlotMap::new();
         self.drop_worklist.clear();
     }
 
@@ -771,12 +724,6 @@ impl ArcHeap {
             // SAFETY: `cur` is a live `ArcHeader` with `rc == 0`.
             unsafe {
                 self.unlink(cur);
-                let wk = (*cur).weak_key;
-                if wk != 0
-                    && let Some(key) = HandleKey::from_raw(wk)
-                {
-                    let _ = self.weak_slots.remove(key);
-                }
                 if ((*cur).flags & ARC_FLAG_HAS_RC_FIELDS) != 0 {
                     let desc = self
                         .drop_descs
@@ -867,33 +814,6 @@ impl ArcHeap {
             }
         }
     }
-
-    /// Creates or retrieves the [`HandleKey`] weak reference for a live object.
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn make_weak(&mut self, ptr: *mut ArcHeader) -> Option<HandleKey> {
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: `ptr` is a live `ArcHeader`.
-        unsafe {
-            if (*ptr).weak_key != 0 {
-                return HandleKey::from_raw((*ptr).weak_key);
-            }
-            let key = self.weak_slots.insert(ptr);
-            (*ptr).weak_key = key.raw();
-            (*ptr).flags |= ARC_FLAG_HAS_WEAK;
-            Some(key)
-        }
-    }
-
-    /// Upgrades a raw 64-bit weak handle (`0` = nil). If the target object is still alive,
-    /// synchronously increments its reference count and returns its pointer.
-    pub fn upgrade_weak(&mut self, raw_key: u64) -> Option<*mut ArcHeader> {
-        let key = HandleKey::from_raw(raw_key)?;
-        let ptr = *self.weak_slots.upgrade(key)?;
-        self.rc_inc(ptr);
-        Some(ptr)
-    }
 }
 
 unsafe fn free_arc_object(ptr: *mut ArcHeader) -> usize {
@@ -960,117 +880,96 @@ impl Drop for ArcHeap {
     }
 }
 
-/// 16-byte Lunaria string value with 14-byte Small String Optimization (SSO).
+/// 16-byte Lunaria string value: `[ptr: u64, len: u64]`.
 ///
-/// Layout:
-/// - Inline (`raw[15] <= 14`): `raw[0..len]` holds UTF-8 bytes, `raw[15]` is `len`.
-/// - Heap (`raw[15] == 0xFF`): `raw[0..8]` holds `*mut ArcHeader` (LE), `raw[8..12]` holds `len: u32` (LE).
+/// Empty string `""` is `[0, 0]`; non-empty strings point to an `ARC_KIND_STRING` heap object.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LunaStr {
-    raw: [u8; 16],
+    ptr: u64,
+    len: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<LunaStr>() == 16);
 
 impl LunaStr {
-    /// Creates a `LunaStr` from a Rust `&str`, storing inline if `<= 14` bytes
-    /// or allocating on `heap` otherwise. Returns `None` on heap OOM.
+    /// Creates a `LunaStr` from a Rust `&str`. Empty strings use `[0, 0]`;
+    /// non-empty strings allocate an `ARC_KIND_STRING` object on `heap`. Returns `None` on OOM.
     pub fn try_from_str(s: &str, heap: &mut ArcHeap) -> Option<Self> {
         let bytes = s.as_bytes();
-        let mut raw = [0_u8; 16];
-        if bytes.len() <= SSO_MAX_LEN {
-            raw[..bytes.len()].copy_from_slice(bytes);
-            raw[15] = bytes.len() as u8;
-        } else {
-            let ptr = heap.try_alloc_bytes_raw(bytes.len(), false, ARC_KIND_STRING)?;
-            // SAFETY: `ptr` was just allocated with `bytes.len()` payload bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    ptr.cast::<u8>().add(std::mem::size_of::<ArcBytes>()),
-                    bytes.len(),
-                );
-            }
-            raw[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
-            raw[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            raw[15] = HEAP_STR_TAG;
+        if bytes.is_empty() {
+            return Some(Self {
+                ptr: 0,
+                len: 0,
+            });
+        }
+        let ptr = heap.try_alloc_bytes_raw(bytes.len(), false, ARC_KIND_STRING)?;
+        // SAFETY: `ptr` was just allocated with `bytes.len()` payload bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                ptr.cast::<u8>().add(std::mem::size_of::<ArcBytes>()),
+                bytes.len(),
+            );
         }
         Some(Self {
-            raw,
+            ptr: ptr as usize as u64,
+            len: bytes.len() as u64,
         })
     }
 
-    /// Creates a `LunaStr` from a Rust `&str`, storing inline if `<= 14` bytes
-    /// or allocating on `heap` otherwise.
+    /// Creates a `LunaStr` from a Rust `&str`.
     pub fn from_str(s: &str, heap: &mut ArcHeap) -> Self {
         Self::try_from_str(s, heap).expect("ARC heap OOM")
     }
 
     /// Constructs a `LunaStr` from two 64-bit VM register slots.
-    pub fn from_slots(slots: &[u64; 2]) -> Self {
-        let mut raw = [0; 16];
-        raw[..8].copy_from_slice(&slots[0].to_le_bytes());
-        raw[8..].copy_from_slice(&slots[1].to_le_bytes());
+    pub const fn from_slots(slots: &[u64; 2]) -> Self {
         Self {
-            raw,
+            ptr: slots[0],
+            len: slots[1],
         }
     }
 
     /// Converts this `LunaStr` into two 64-bit VM register slots.
-    pub fn slots(self) -> [u64; 2] {
-        [
-            u64::from_le_bytes(self.raw[..8].try_into().unwrap()),
-            u64::from_le_bytes(self.raw[8..].try_into().unwrap()),
-        ]
+    pub const fn slots(self) -> [u64; 2] {
+        [self.ptr, self.len]
     }
 
-    pub const fn is_inline(&self) -> bool {
-        self.raw[15] <= SSO_MAX_LEN as u8
+    pub const fn len(&self) -> usize {
+        self.len as usize
     }
 
-    pub const fn is_heap(&self) -> bool {
-        self.raw[15] == HEAP_STR_TAG
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    pub fn len(&self) -> usize {
-        if self.is_inline() {
-            self.raw[15] as usize
+    /// Returns the heap object pointer if this string is heap-allocated (non-empty).
+    pub const fn heap_ptr(&self) -> Option<*mut ArcHeader> {
+        if self.ptr != 0 {
+            Some(self.ptr as usize as *mut ArcHeader)
         } else {
-            u32::from_le_bytes(self.raw[8..12].try_into().expect("4 bytes")) as usize
+            None
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Returns the heap object pointer if this is a heap-allocated string.
-    pub fn heap_ptr(&self) -> Option<*mut ArcHeader> {
-        self.is_heap().then(|| {
-            let addr = u64::from_le_bytes(self.raw[0..8].try_into().expect("8 bytes"));
-            addr as usize as *mut ArcHeader
-        })
     }
 
     /// Borrows the UTF-8 string contents.
     pub fn as_str<'a>(&'a self, heap: &'a ArcHeap) -> Option<&'a str> {
-        let bytes = if self.is_inline() {
-            &self.raw[..self.raw[15] as usize]
-        } else {
-            heap.payload(self.heap_ptr()?)?
-        };
+        if self.ptr == 0 {
+            return (self.len == 0).then_some("");
+        }
+        let bytes = heap.payload(self.ptr as usize as *mut ArcHeader)?;
         str::from_utf8(bytes).ok()
     }
 
-    /// Retains a heap string by incrementing its reference count. No-op for SSO strings.
+    /// Retains a heap string by incrementing its reference count. No-op for empty strings.
     pub fn retain(&self, heap: &mut ArcHeap) {
         if let Some(ptr) = self.heap_ptr() {
             heap.rc_inc(ptr);
         }
     }
 
-    /// Releases a heap string by decrementing its reference count. No-op for SSO strings.
+    /// Releases a heap string by decrementing its reference count. No-op for empty strings.
     pub fn release(self, heap: &mut ArcHeap) {
         if let Some(ptr) = self.heap_ptr() {
             heap.rc_dec(ptr);

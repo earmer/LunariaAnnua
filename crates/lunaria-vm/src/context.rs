@@ -1,16 +1,12 @@
 //! `#[repr(C)]` VM context, call frame, status codes, and C99 kernel FFI bridge.
 
-use std::{alloc::Layout, ffi::c_void, mem::offset_of};
-
-use lunaria_handles::FrameArena;
+use std::{ffi::c_void, mem::offset_of};
 
 use crate::arc::{
-    ARC_KIND_ARRAY, ARC_KIND_MAP, ArcArray, ArcHeader, ArcHeap, ArcMap, ArcObject, DropDesc,
-    LunaStr, SSO_MAX_LEN,
+    ARC_KIND_ARRAY, ARC_KIND_MAP, ArcArray, ArcHeader, ArcHeap, ArcMap, DropDesc, LunaStr,
 };
 
 pub const STATUS_OK: u32 = 0;
-pub const STATUS_YIELDED: u32 = 1;
 pub const STATUS_TRAP_FUEL: u32 = 2;
 pub const STATUS_TRAP_OOB: u32 = 3;
 pub const STATUS_TRAP_OOM: u32 = 4;
@@ -22,7 +18,6 @@ pub const MAX_CALL_DEPTH: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VmStatus {
     Ok = STATUS_OK,
-    Yielded = STATUS_YIELDED,
     TrapFuel = STATUS_TRAP_FUEL,
     TrapOob = STATUS_TRAP_OOB,
     TrapOom = STATUS_TRAP_OOM,
@@ -32,7 +27,6 @@ impl VmStatus {
     pub const fn from_u32(raw: u32) -> Self {
         match raw {
             STATUS_OK => Self::Ok,
-            STATUS_YIELDED => Self::Yielded,
             STATUS_TRAP_FUEL => Self::TrapFuel,
             STATUS_TRAP_OOM => Self::TrapOom,
             _ => Self::TrapOob,
@@ -72,9 +66,7 @@ pub struct VmContext {
     pub host_fns: *const HostFn,
     pub func_table: *const FuncEntry,
     pub arc_heap: *mut c_void,
-    pub frame_arena: *mut c_void,
     pub ctx_stack: *mut u64,
-    pub yield_value: u64,
     pub fuel: u64,
     pub code_len: u32,
     pub pc_idx: u32,
@@ -84,12 +76,10 @@ pub struct VmContext {
     pub frames_cap: u32,
     pub frame_count: u32,
     pub status: u32,
-    pub yield_reg: u32,
     pub host_fns_len: u32,
     pub func_table_len: u32,
     pub ctx_cap: u32,
     pub ctx_len: u32,
-    pub _pad: u32,
 }
 
 const _: () = {
@@ -105,14 +95,13 @@ const _: () = {
 
     let ptr_size = std::mem::size_of::<*const u8>();
     assert!(offset_of!(VmContext, code_base) == 0);
-    assert!(offset_of!(VmContext, yield_value) == 9 * ptr_size);
-    assert!(offset_of!(VmContext, fuel) == 9 * ptr_size + 8);
-    assert!(offset_of!(VmContext, code_len) == 9 * ptr_size + 16);
-    assert!(std::mem::size_of::<VmContext>() == 9 * ptr_size + 16 + 14 * 4);
+    assert!(offset_of!(VmContext, fuel) == 8 * ptr_size);
+    assert!(offset_of!(VmContext, code_len) == 8 * ptr_size + 8);
+    assert!(std::mem::size_of::<VmContext>() == 8 * ptr_size + 8 + 12 * 4);
 };
 
 unsafe extern "C" {
-    /// Enters the C99 `musttail` (or Computed Goto / switch fallback) dispatch kernel.
+    /// Enters the C99 checked dispatch kernel.
     pub fn lunaria_vm_run(ctx: *mut VmContext) -> u32;
 }
 
@@ -342,21 +331,15 @@ pub unsafe extern "C" fn lunaria_rt_load_str(
     let Some(words) = words.get(..len.div_ceil(8)) else {
         return STATUS_TRAP_OOB;
     };
-    let mut inline = [0; SSO_MAX_LEN];
-    let mut heap_bytes = Vec::new();
-    let bytes = if len <= inline.len() {
-        &mut inline[..len]
-    } else {
-        if heap_bytes.try_reserve_exact(len).is_err() {
-            return STATUS_TRAP_OOM;
-        }
-        heap_bytes.resize(len, 0);
-        heap_bytes.as_mut_slice()
-    };
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len).is_err() {
+        return STATUS_TRAP_OOM;
+    }
+    bytes.resize(len, 0);
     for (chunk, word) in bytes.chunks_mut(8).zip(words) {
         chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
     }
-    let Ok(str) = std::str::from_utf8(bytes) else {
+    let Ok(str) = std::str::from_utf8(&bytes) else {
         return STATUS_TRAP_OOB;
     };
     // SAFETY: the active VM context owns the heap exclusively during this allocation.
@@ -456,155 +439,4 @@ pub unsafe extern "C" fn lunaria_rt_str_slice(
     };
     unsafe { dst.write(out.slots()) };
     STATUS_OK
-}
-
-/// Allocates a temporary `Vec<u8>` string builder tracked on `ctx->arc_heap`.
-///
-/// # Safety
-/// `ctx` and `out_buf` must be valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_fmt_new(ctx: *mut VmContext, out_buf: *mut u64) -> u32 {
-    let (Some(heap), Some(slot)) = (unsafe { arc_heap_mut(ctx) }, unsafe { out_buf.as_mut() })
-    else {
-        return STATUS_TRAP_OOB;
-    };
-    *slot = heap.alloc_fmt_builder() as usize as u64;
-    STATUS_OK
-}
-
-/// Appends one statically-typed formatted value to a `FmtNew` builder.
-///
-/// # Safety
-/// `ctx` must be valid, `buf` must be a live builder from `lunaria_rt_fmt_new`, and `val` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_fmt_push(
-    ctx: *mut VmContext,
-    buf: u64,
-    val: *const u64,
-    kind: u8,
-    spec_raw: u32,
-) -> u32 {
-    if buf == 0 || val.is_null() {
-        return STATUS_TRAP_OOB;
-    }
-    let out = unsafe { &mut *(buf as usize as *mut Vec<u8>) };
-    let spec = crate::fmt::FmtSpec::unpack(spec_raw);
-    let res = match kind {
-        crate::fmt::FMT_KIND_I64 => crate::fmt::fmt_i64(out, unsafe { *val } as i64, spec),
-        crate::fmt::FMT_KIND_U64 => crate::fmt::fmt_u64(out, unsafe { *val }, spec),
-        crate::fmt::FMT_KIND_F64 => crate::fmt::fmt_f64(out, f64::from_bits(unsafe { *val }), spec),
-        crate::fmt::FMT_KIND_BOOL => crate::fmt::fmt_bool(out, unsafe { *val } != 0, spec),
-        crate::fmt::FMT_KIND_STR => {
-            let Some(heap) =
-                (unsafe { ctx.as_ref().and_then(|c| c.arc_heap.cast::<ArcHeap>().as_ref()) })
-            else {
-                return STATUS_TRAP_OOB;
-            };
-            let slots = unsafe { &*val.cast::<[u64; 2]>() };
-            let lstr = LunaStr::from_slots(slots);
-            let Some(s) = lstr.as_str(heap) else {
-                return STATUS_TRAP_OOB;
-            };
-            crate::fmt::fmt_str(out, s, spec)
-        }
-        _ => return STATUS_TRAP_OOB,
-    };
-    if res.is_some() {
-        STATUS_OK
-    } else {
-        STATUS_TRAP_OOM
-    }
-}
-
-/// Finalizes a `FmtNew` builder into a 2-slot `LunaStr` and frees the temporary buffer.
-///
-/// # Safety
-/// `ctx` and `dst` must be valid, and `buf` must be a live builder from `lunaria_rt_fmt_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_fmt_finish(
-    ctx: *mut VmContext,
-    buf: u64,
-    dst: *mut [u64; 2],
-) -> u32 {
-    if buf == 0 {
-        return STATUS_TRAP_OOB;
-    }
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
-        return STATUS_TRAP_OOM;
-    };
-    let Some(bytes) = (unsafe { heap.take_fmt_builder(buf as usize as *mut Vec<u8>) }) else {
-        return STATUS_TRAP_OOB;
-    };
-    let Ok(s) = std::str::from_utf8(&bytes) else {
-        return STATUS_TRAP_OOB;
-    };
-    let Some(out) = LunaStr::try_from_str(s, heap) else {
-        return STATUS_TRAP_OOM;
-    };
-    unsafe { dst.write(out.slots()) };
-    STATUS_OK
-}
-
-/// Creates a `SlotMap` weak reference (`HandleKey`) for a live ARC object.
-///
-/// # Safety
-/// `ctx` must be a valid `VmContext` pointer and `out_key` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_weak_new(
-    ctx: *mut VmContext,
-    obj_ptr: u64,
-    out_key: *mut u64,
-) -> u32 {
-    // SAFETY: caller upholds `ctx` and `out_key` validity.
-    unsafe {
-        with_ctx_out(ctx, out_key, |c| {
-            // SAFETY: `c.arc_heap` is uniquely accessed while the VM is running.
-            let heap = c.arc_heap.cast::<ArcHeap>().as_mut().ok_or(STATUS_TRAP_OOM)?;
-            Ok(heap.make_weak(obj_ptr as usize as *mut ArcObject).map_or(0, |k| k.raw()))
-        })
-    }
-}
-
-/// Upgrades a `SlotMap` weak handle; returns the strong pointer (with `rc += 1`) or `0` if dead.
-///
-/// # Safety
-/// `ctx` must be a valid `VmContext` pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_weak_upgrade(ctx: *mut VmContext, raw_key: u64) -> u64 {
-    if raw_key == 0 {
-        return 0;
-    }
-    // SAFETY: `ctx` is null or a valid active `VmContext` pointer.
-    let Some(heap) = (unsafe { arc_heap_mut(ctx) }) else {
-        return 0;
-    };
-    heap.upgrade_weak(raw_key).map_or(0, |p| p as usize as u64)
-}
-
-/// Allocates raw aligned bytes from `ctx->frame_arena`, returning `STATUS_TRAP_OOM` on exhaustion.
-///
-/// # Safety
-/// `ctx` must be a valid `VmContext` pointer and `out_ptr` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lunaria_rt_arena_alloc(
-    ctx: *mut VmContext,
-    size: u64,
-    align_shift: u64,
-    out_ptr: *mut u64,
-) -> u32 {
-    // SAFETY: caller upholds `ctx` and `out_ptr` validity.
-    unsafe {
-        with_ctx_out(ctx, out_ptr, |c| {
-            // SAFETY: `c.frame_arena` is valid for the duration of the VM invocation.
-            let arena = c.frame_arena.cast::<FrameArena>().as_ref().ok_or(STATUS_TRAP_OOM)?;
-            let byte_len = usize::try_from(size).map_err(|_| STATUS_TRAP_OOM)?;
-            let align = u32::try_from(align_shift)
-                .ok()
-                .and_then(|s| 1_usize.checked_shl(s))
-                .ok_or(STATUS_TRAP_OOB)?;
-            let layout = Layout::from_size_align(byte_len, align).map_err(|_| STATUS_TRAP_OOB)?;
-            let ptr = arena.alloc_layout(layout).ok_or(STATUS_TRAP_OOM)?;
-            Ok(ptr.as_ptr() as usize as u64)
-        })
-    }
 }

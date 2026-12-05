@@ -93,7 +93,7 @@ fn collect_owned(func: &SemFunc, needs_arc: &[bool]) -> Vec<(ValId, BlockId)> {
                 } => true,
                 SemOp::LoadStr {
                     text,
-                } => text.len() > lunaria_vm::SSO_MAX_LEN,
+                } => !text.is_empty(),
                 _ => false,
             };
             if is_owned_op {

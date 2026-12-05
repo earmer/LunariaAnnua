@@ -80,7 +80,7 @@ pub fn diff_three_way(src: &str) -> DiffOutcome {
         Err(error) => return DiffOutcome::VmCompileError(error),
     };
 
-    if vm.status != VmStatus::Yielded && vm.arc_live != 0 {
+    if vm.arc_live != 0 {
         return DiffOutcome::ArcLeak {
             live_count: vm.arc_live,
         };
@@ -195,7 +195,7 @@ fn compare_ok_values(
 
 fn vm_status_matches_trap(status: VmStatus, trap: TrapKind) -> bool {
     match status {
-        VmStatus::Ok | VmStatus::Yielded | VmStatus::TrapOom => false,
+        VmStatus::Ok | VmStatus::TrapOom => false,
         VmStatus::TrapOob => matches!(trap, TrapKind::TrapOob | TrapKind::TrapNull),
         VmStatus::TrapFuel => matches!(trap, TrapKind::Fuel | TrapKind::StackOverflow),
     }

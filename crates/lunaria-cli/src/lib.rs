@@ -396,7 +396,6 @@ fn resolve_entry_pc(out: &CompileOutput, entry: Option<&str>) -> Result<u32, Cli
 fn status_label(status: VmStatus) -> &'static str {
     match status {
         VmStatus::Ok => "OK",
-        VmStatus::Yielded => "YIELDED",
         VmStatus::TrapFuel => "TRAP_FUEL",
         VmStatus::TrapOob => "TRAP_OOB",
         VmStatus::TrapOom => "TRAP_OOM",

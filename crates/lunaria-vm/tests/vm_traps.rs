@@ -6,8 +6,8 @@ use common::{abc, ad, fn_meta, halt, imm, run_code};
 use lunaria_vm::Opcode::*;
 use lunaria_vm::arc::ARC_FLAG_IMMORTAL;
 use lunaria_vm::{
-    DEFAULT_CTX_CAP, DebugInfo, FMT_KIND_I64, FmtSpec, HostRegistry, Instruction, LunaStr,
-    MAX_CALL_DEPTH, Module, STATUS_TRAP_OOB, STATUS_YIELDED, Vm, VmConfig, VmStatus,
+    DEFAULT_CTX_CAP, DebugInfo, HostRegistry, Instruction, LunaStr, MAX_CALL_DEPTH, Module,
+    STATUS_TRAP_OOB, Vm, VmConfig, VmStatus,
 };
 
 fn build_two_frame_debug_module() -> Module {
@@ -41,15 +41,17 @@ fn build_two_frame_debug_module() -> Module {
 
 fn build_recursive_countdown_module() -> Module {
     Module::new(
-        vec![fn_meta(0, 1, 4)],
+        vec![fn_meta(0, 1, 8)],
         vec![],
         vec![
-            abc(JmpUnlessEqImm, 0, 0, 3),
             imm(1, 0),
+            abc(CmpEq, 2, 0, 1),
+            Instruction::ad_signed(JmpIfNot, 2, 2),
             abc(Ret, 1, 0, 0),
-            abc(AddI64Imm, 4, 0, (-1_i8) as u8),
+            imm(3, 1),
+            abc(SubI64, 4, 0, 3),
             abc(Call, 4, 0, 1),
-            abc(AddI64Imm, 1, 1, 1),
+            abc(AddI64, 1, 1, 3),
             abc(Ret, 1, 0, 0),
         ],
     )
@@ -96,37 +98,6 @@ fn dispatch_checks_shifted_register_window_bounds() {
             },
         );
         assert_eq!(vm.run(0), status);
-    }
-}
-
-#[test]
-fn compare_branches_check_aux_and_taken_target() {
-    let branch = abc(JmpUnlessLtI64, 0, 1, 0);
-    let bad_target = Instruction::ad_signed(Nop, 0, i16::MAX);
-    run_code(vec![branch], VmStatus::TrapOob);
-    run_code(vec![branch, bad_target, halt()], VmStatus::TrapOob);
-    run_code(vec![imm(0, -1), branch, bad_target, halt()], VmStatus::Ok);
-}
-
-#[test]
-fn conditional_backedge_charges_fuel_before_fallthrough() {
-    let code = vec![abc(LoopIfLtI64, 0, 1, 0), halt()];
-    let mut vm = Vm::new(&Module::new(vec![], vec![], code));
-    vm.set_fuel(0);
-    assert_eq!(vm.run(0), VmStatus::TrapFuel);
-    assert_eq!(vm.fuel(), 0);
-    vm.set_fuel(2);
-    assert_eq!(vm.run(0), VmStatus::Ok);
-    assert_eq!(vm.fuel(), 1);
-
-    run_code(vec![abc(LoopIfLtI64Const, 0, 0, 0), halt()], VmStatus::TrapOob);
-}
-
-#[test]
-fn jmp_unless_imm_oob_and_zero_offset_trap() {
-    for op in [JmpUnlessLtI64Imm, JmpUnlessEqImm] {
-        run_code(vec![imm(0, 5), abc(op, 0, 2, 50), halt()], VmStatus::TrapOob);
-        run_code(vec![imm(0, 5), abc(op, 0, 0, 0), halt()], VmStatus::TrapOob);
     }
 }
 
@@ -195,8 +166,7 @@ fn recursion_overflow_reclaims_arc_and_zeroes_regs() {
 }
 
 #[test]
-fn host_panic_reclaims_arc_and_fmt_builders() {
-    let spec_plain = FmtSpec::default().pack();
+fn host_panic_reclaims_arc_objects() {
     let panic_mod = Module::new(
         vec![fn_meta(0, 0, 16)],
         vec![32, 123_456_789_012_345_i64 as u64],
@@ -205,12 +175,6 @@ fn host_panic_reclaims_arc_and_fmt_builders() {
             abc(ArcAlloc, 1, 0, 0),
             abc(ArrayNew, 2, 1, 0),
             abc(MapNew, 3, 1, 0),
-            abc(FmtNew, 4, 0, 0),
-            abc(FmtPush, 4, 1, FMT_KIND_I64),
-            Instruction(spec_plain),
-            abc(FmtPush, 4, 1, FMT_KIND_I64),
-            Instruction(spec_plain),
-            abc(FmtFinish, 5, 4, 0),
             ad(CallHost, 7, 0),
             halt(),
         ],
@@ -222,7 +186,6 @@ fn host_panic_reclaims_arc_and_fmt_builders() {
     vm.bind_hosts(&reg).unwrap();
     assert_eq!(vm.run(0), VmStatus::TrapOob);
     assert_eq!(vm.arc_live_count(), 0);
-    assert_eq!(vm.arc_heap().live_fmt_builders(), 0);
 }
 
 #[test]
@@ -249,25 +212,6 @@ fn ctx_stack_underflow_and_overflow_traps() {
     let mut push_code = vec![abc(CtxPush, 0, 0, 0); DEFAULT_CTX_CAP + 1];
     push_code.push(halt());
     run_code(push_code, VmStatus::TrapOom);
-}
-
-#[test]
-fn vm_reuse_after_yield_preserves_host_staged_str() {
-    let m = Module::new(
-        vec![fn_meta(0, 0, 4), fn_meta(2, 2, 4)],
-        vec![],
-        vec![abc(Yield, 1, 0, 0), halt(), abc(StrLen, 2, 0, 0), abc(StrRelease, 0, 0, 0), halt()],
-    );
-    let mut vm = Vm::new(&m);
-    assert_eq!(vm.run(0), VmStatus::Yielded);
-
-    let s = "host_staged_heap_string_over_14b";
-    let [lo, hi] = LunaStr::from_str(s, vm.arc_heap_mut()).slots();
-    vm.set_reg(0, lo);
-    vm.set_reg(1, hi);
-    assert_eq!(vm.run(2), VmStatus::Ok);
-    assert_eq!(vm.reg(2), Some(s.len() as u64));
-    assert_eq!(vm.arc_live_count(), 0);
 }
 
 #[test]
@@ -367,37 +311,29 @@ fn arr_get1_set1_rejects_multi_slot_array() {
 }
 
 #[test]
-fn fast_and_checked_path_parity_on_recursive_countdown() {
+fn checked_recursive_countdown_and_max_call_depth() {
     let module = build_recursive_countdown_module();
-    for regs_cap in [128_usize, 520, 4096] {
-        let mut vm = Vm::with_config(
-            &module,
-            VmConfig {
-                regs_cap,
-                ..VmConfig::default()
-            },
-        );
-        vm.set_reg(0, 20);
-        assert_eq!(vm.run(0), VmStatus::Ok, "regs_cap={regs_cap}");
-        assert_eq!(vm.reg(0), Some(20), "regs_cap={regs_cap}");
-    }
-}
+    let mut vm = Vm::with_config(
+        &module,
+        VmConfig {
+            regs_cap: 128,
+            ..VmConfig::default()
+        },
+    );
+    vm.set_reg(0, 20);
+    assert_eq!(vm.run(0), VmStatus::Ok);
+    assert_eq!(vm.reg(0), Some(20));
 
-#[test]
-fn fast_and_checked_path_parity_on_max_call_depth() {
-    let module = build_recursive_countdown_module();
-    for regs_cap in [4096_usize, 256] {
-        let mut vm = Vm::with_config(
-            &module,
-            VmConfig {
-                regs_cap,
-                frames_cap: MAX_CALL_DEPTH,
-                ..VmConfig::default()
-            },
-        );
-        vm.set_reg(0, 300);
-        assert_eq!(vm.run(0), VmStatus::TrapOob, "regs_cap={regs_cap}");
-    }
+    let mut deep_vm = Vm::with_config(
+        &module,
+        VmConfig {
+            regs_cap: 4096,
+            frames_cap: MAX_CALL_DEPTH,
+            ..VmConfig::default()
+        },
+    );
+    deep_vm.set_reg(0, 300);
+    assert_eq!(deep_vm.run(0), VmStatus::TrapOob);
 }
 
 #[test]
@@ -438,11 +374,9 @@ fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
         constants.push(u64::from_le_bytes(word));
     }
 
-    // Entry 0: allocates arena + array + map + heap str + pushes ctx, then divides by zero -> TrapOob.
+    // Entry 0: allocates array + map + heap str + pushes ctx, then divides by zero -> TrapOob.
     // Entry 10: clean run returning 77.
     let mut code = vec![
-        imm(0, 32),
-        abc(ArenaAlloc, 1, 0, 3),
         abc(ArrayNew, 2, 1, 0),
         imm(3, 123),
         abc(ArrayPush, 2, 3, 1),
@@ -464,7 +398,6 @@ fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
     assert_eq!(vm.run(0), VmStatus::TrapOob);
     assert_eq!(vm.arc_heap().live_count(), 0);
     assert_eq!(vm.arc_heap().allocated_bytes(), 0);
-    assert_eq!(vm.frame_arena().used(), 0);
 
     // Second run on the same VM after reset must succeed cleanly with zero leaked state.
     vm.reset();
@@ -472,7 +405,6 @@ fn vm_multi_run_and_trap_recovery_zeroes_arc_heap_arena_and_ctx() {
     assert_eq!(vm.reg(0), Some(77));
     assert_eq!(vm.arc_heap().live_count(), 0);
     assert_eq!(vm.arc_heap().allocated_bytes(), 0);
-    assert_eq!(vm.frame_arena().used(), 0);
 }
 
 #[test]
@@ -557,15 +489,4 @@ fn arc_refcount_saturates_to_immortal_and_guards_underflow() {
         assert_eq!((*ptr2).rc, 0);
     }
     assert_eq!(heap.live_count(), 2);
-}
-
-#[test]
-fn host_fn_returning_status_yielded_is_rejected() {
-    let mut host = HostRegistry::new();
-    host.register("bad_yield", |_| Err(STATUS_YIELDED));
-    let mut module = Module::new(vec![], vec![], vec![ad(CallHost, 0, 0), halt()]);
-    module.host_imports.push("bad_yield".to_owned());
-    let mut vm = Vm::new(&module);
-    vm.bind_hosts(&host).unwrap();
-    assert_eq!(vm.run(0), VmStatus::TrapOob);
 }
