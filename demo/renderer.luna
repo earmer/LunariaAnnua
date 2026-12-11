@@ -5,6 +5,39 @@ import str_util
 import ast
 import inline_parser
 
+fn int_to_str(n: i64) -> str
+    if n == 0 then
+        return "0"
+    end
+    var v = n
+    var neg = false
+    if v < 0 then
+        neg = true
+        v = -v
+    end
+    var out = ""
+    while v > 0 do
+        let d = v % 10
+        var ch = "0"
+        if d == 1 then ch = "1"
+        elif d == 2 then ch = "2"
+        elif d == 3 then ch = "3"
+        elif d == 4 then ch = "4"
+        elif d == 5 then ch = "5"
+        elif d == 6 then ch = "6"
+        elif d == 7 then ch = "7"
+        elif d == 8 then ch = "8"
+        elif d == 9 then ch = "9"
+        end
+        out = ch + out
+        v = v / 10
+    end
+    if neg then
+        return "-" + out
+    end
+    return out
+end
+
 pub fn render_inlines(nodes: [..]ast.Inline) -> str
     var out = ""
     for node in nodes do
@@ -17,32 +50,32 @@ pub fn render_inlines(nodes: [..]ast.Inline) -> str
                 out = out + "<br />\n"
             case .CodeSpan =>
                 let esc = str_util.escape_html(node.text)
-                out = out + f"<code>{esc}</code>"
+                out = out + "<code>" + esc + "</code>"
             case .RawHtml =>
                 out = out + node.text
             case .Emph =>
                 let inner = render_inlines(node.children)
-                out = out + f"<em>{inner}</em>"
+                out = out + "<em>" + inner + "</em>"
             case .Strong =>
                 let inner = render_inlines(node.children)
-                out = out + f"<strong>{inner}</strong>"
+                out = out + "<strong>" + inner + "</strong>"
             case .Link =>
                 let href = str_util.escape_html(node.url)
                 let inner = render_inlines(node.children)
                 if node.title != "" then
                     let t = str_util.escape_html(node.title)
-                    out = out + f"<a href=\"{href}\" title=\"{t}\">{inner}</a>"
+                    out = out + "<a href=\"" + href + "\" title=\"" + t + "\">" + inner + "</a>"
                 else
-                    out = out + f"<a href=\"{href}\">{inner}</a>"
+                    out = out + "<a href=\"" + href + "\">" + inner + "</a>"
                 end
             case .Image =>
                 let src = str_util.escape_html(node.url)
                 let alt = str_util.escape_html(node.text)
                 if node.title != "" then
                     let t = str_util.escape_html(node.title)
-                    out = out + f"<img src=\"{src}\" alt=\"{alt}\" title=\"{t}\" />"
+                    out = out + "<img src=\"" + src + "\" alt=\"" + alt + "\" title=\"" + t + "\" />"
                 else
-                    out = out + f"<img src=\"{src}\" alt=\"{alt}\" />"
+                    out = out + "<img src=\"" + src + "\" alt=\"" + alt + "\" />"
                 end
         end
     end
@@ -56,14 +89,15 @@ fn render_block(b: ast.Block, link_defs: [str]ast.LinkDef, tight_para: bool) -> 
         case .Heading =>
             let inlines = inline_parser.parse_inlines(b.literal, link_defs)
             let inner = render_inlines(inlines)
-            return f"<h{b.level}>{inner}</h{b.level}>\n"
+            let lvl = int_to_str(b.level)
+            return "<h" + lvl + ">" + inner + "</h" + lvl + ">\n"
         case .CodeBlock =>
             let code = str_util.escape_html(b.literal)
             if b.info != "" then
                 let lang = str_util.escape_html(b.info)
-                return f"<pre><code class=\"language-{lang}\">{code}</code></pre>\n"
+                return "<pre><code class=\"language-" + lang + "\">" + code + "</code></pre>\n"
             else
-                return f"<pre><code>{code}</code></pre>\n"
+                return "<pre><code>" + code + "</code></pre>\n"
             end
         case .HtmlBlock =>
             return b.literal
@@ -73,15 +107,15 @@ fn render_block(b: ast.Block, link_defs: [str]ast.LinkDef, tight_para: bool) -> 
             if tight_para then
                 return inner
             end
-            return f"<p>{inner}</p>\n"
+            return "<p>" + inner + "</p>\n"
         case .BlockQuote =>
             let inner = render_blocks(b.children, link_defs, false)
-            return f"<blockquote>\n{inner}</blockquote>\n"
+            return "<blockquote>\n" + inner + "</blockquote>\n"
         case .List =>
             var out = "<ul>\n"
             if b.ordered then
                 if b.start != 1 then
-                    out = f"<ol start=\"{b.start}\">\n"
+                    out = "<ol start=\"" + int_to_str(b.start) + "\">\n"
                 else
                     out = "<ol>\n"
                 end

@@ -1,14 +1,15 @@
-//! Statement and branching control-flow lowering (`block`, `var`, `return`, `if`, `match`).
+//! Statement and branching control-flow lowering (`block`, `var`, `return`, `if`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
-use lunaria_syntax::{AstId, AstNode, AstRange, Symbol, UnaryOp};
+use lunaria_syntax::{AstId, AstNode, Symbol};
 
-use super::opt_val::OptVal;
+use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::checker::FieldAccessKind;
-use crate::ir::{BlockId, CmpOp, InstOp, IrType, Terminator, ValId};
-use crate::types::{ModuleId, Type};
+use crate::checker::LocalId;
+use crate::ir::BlockId;
+use crate::ir::sem::{SemOp, SemTerminator, SemType};
+use crate::types::Type;
 
 impl<'a> Lowerer<'a> {
     pub(super) fn lower_stmt(&mut self, stmt_id: AstId) -> Result<bool, String> {
@@ -20,7 +21,6 @@ impl<'a> Lowerer<'a> {
             AstNode::Block {
                 stmts,
             } => {
-                let outer_keys: HashSet<String> = self.env.keys().cloned().collect();
                 for &sid in self.module.arena.slice(stmts) {
                     if !self.lower_stmt(sid)? {
                         return Ok(false);
@@ -29,14 +29,12 @@ impl<'a> Lowerer<'a> {
                         break;
                     }
                 }
-                self.env.retain(|k, _| outer_keys.contains(k));
                 Ok(true)
             }
             AstNode::VarDecl {
-                name,
                 init,
                 ..
-            } => self.lower_var_decl(stmt_id, name, init),
+            } => self.lower_var_decl(stmt_id, init),
             AstNode::Assign {
                 target,
                 op,
@@ -50,32 +48,19 @@ impl<'a> Lowerer<'a> {
                 capture,
                 then_branch,
                 else_branch,
-            } => self.lower_if(cond, capture, then_branch, else_branch),
+            } => self.lower_if(stmt_id, cond, capture, then_branch, else_branch),
             AstNode::While {
                 cond,
                 body,
             } => self.lower_while(cond, body),
-            AstNode::For {
-                binding,
-                index,
-                iter,
-                body,
-            } => self.lower_for(binding, index, iter, body),
             AstNode::Break {
                 value: None,
             } => self.lower_break(),
             AstNode::Continue => self.lower_continue(),
-            AstNode::Match {
-                scrutinee,
-                arms,
-            } => self.lower_match(scrutinee, arms),
             AstNode::ExprStmt {
                 expr,
             } => {
-                if matches!(
-                    *self.module.arena.get(expr),
-                    AstNode::If { .. } | AstNode::Match { .. }
-                ) {
+                if matches!(*self.module.arena.get(expr), AstNode::If { .. }) {
                     return self.lower_stmt(expr);
                 }
                 Ok(self.lower_expr(expr)?.is_some())
@@ -84,13 +69,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_var_decl(
-        &mut self,
-        stmt_id: AstId,
-        name: Symbol,
-        init: Option<AstId>,
-    ) -> Result<bool, String> {
-        let vname = self.module.interner.resolve(name).to_string();
+    fn lower_var_decl(&mut self, stmt_id: AstId, init: Option<AstId>) -> Result<bool, String> {
+        let lid = *self
+            .checked
+            .decl_locals
+            .get(&(self.mod_id, stmt_id))
+            .ok_or_else(|| "missing LocalId for VarDecl".to_string())?;
         let ty = self.expr_type(stmt_id);
         let val = if let Some(iid) = init
             && !(matches!(self.module.arena.get(iid), AstNode::NilLit)
@@ -101,26 +85,29 @@ impl<'a> Lowerer<'a> {
             };
             lv
         } else {
-            LoweredVal::multi(self.emit_default_vals(&ty)?, ty)
+            match self.emit_default_val(&ty)? {
+                Some(v) => LoweredVal::new(v, ty),
+                None => LoweredVal::unit(),
+            }
         };
-        self.env.insert(vname, val);
+        self.env.insert(lid, val);
         Ok(true)
     }
 
     fn lower_return(&mut self, value: Option<AstId>) -> Result<bool, String> {
         let ret_ty = self.fn_ret_ty.clone();
-        let vals = if let Some(vid) = value {
+        let val = if let Some(vid) = value {
             let Some(lv) = self.lower_expr_as(vid, &ret_ty)? else {
                 return Ok(false);
             };
-            lv.slots
+            lv.val
         } else {
-            vec![self.emit_const_i64(0)]
+            None
         };
         self.func.set_term(
             self.cur_bb,
-            Terminator::Return {
-                vals,
+            SemTerminator::Return {
+                val,
             },
         );
         self.terminated = true;
@@ -129,19 +116,34 @@ impl<'a> Lowerer<'a> {
 
     fn lower_if(
         &mut self,
+        if_id: AstId,
         cond: AstId,
         capture: Option<Symbol>,
         then_branch: AstId,
         else_branch: Option<AstId>,
     ) -> Result<bool, String> {
         let pre_env = self.env.clone();
-        let (cond_val, cap_binding) = if let Some(cap_sym) = capture {
+        let (cond_val, cap_binding) = if capture.is_some() {
             let Some(opt_lv) = self.lower_expr(cond)? else {
                 return Ok(false);
             };
-            let (tag, payload_lv) = OptVal::unpack(opt_lv)?;
-            let cap_name = self.module.interner.resolve(cap_sym).to_string();
-            (tag, Some((cap_name, payload_lv)))
+            let Type::Optional(inner) = opt_lv.ty else {
+                return Ok(false);
+            };
+            let Some(opt_val) = opt_lv.val else {
+                return Ok(false);
+            };
+            let is_some = self
+                .func
+                .push_inst(self.cur_bb, Some(SemType::Bool), SemOp::OptIsSome(opt_val))
+                .1
+                .unwrap();
+            let cap_lid = *self
+                .checked
+                .decl_locals
+                .get(&(self.mod_id, if_id))
+                .ok_or_else(|| "missing LocalId for if-capture".to_string())?;
+            (is_some, Some((cap_lid, opt_val, *inner)))
         } else {
             let Some(cv) = self.lower_scalar(cond)? else {
                 return Ok(false);
@@ -154,7 +156,7 @@ impl<'a> Lowerer<'a> {
 
         self.func.set_term(
             self.cur_bb,
-            Terminator::Branch {
+            SemTerminator::Branch {
                 cond: cond_val,
                 then_bb,
                 then_args: Vec::new(),
@@ -166,7 +168,20 @@ impl<'a> Lowerer<'a> {
         // Lower then
         self.cur_bb = then_bb;
         self.terminated = false;
-        if let Some((cname, cval)) = cap_binding {
+        if let Some((cname, opt_val, inner_ty)) = cap_binding {
+            let Some(inner_sem) = lower_type(&inner_ty) else {
+                return Ok(false);
+            };
+            let unwrapped = self
+                .func
+                .push_inst(self.cur_bb, Some(inner_sem), SemOp::OptUnwrap(opt_val))
+                .1
+                .unwrap();
+            let cval = if inner_ty == Type::Unit {
+                LoweredVal::unit()
+            } else {
+                LoweredVal::new(unwrapped, inner_ty)
+            };
             self.env.insert(cname, cval);
         }
         if !self.lower_stmt(then_branch)? {
@@ -202,18 +217,17 @@ impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn merge_if_branches(
         &mut self,
-        pre_env: HashMap<String, LoweredVal>,
+        pre_env: BTreeMap<LocalId, LoweredVal>,
         merge_bb: BlockId,
         then_end: BlockId,
         then_term: bool,
-        then_env: HashMap<String, LoweredVal>,
+        then_env: BTreeMap<LocalId, LoweredVal>,
         else_end: BlockId,
         else_term: bool,
-        else_env: HashMap<String, LoweredVal>,
+        else_env: BTreeMap<LocalId, LoweredVal>,
     ) -> Result<bool, String> {
-        let mut mutated_keys: Vec<String> =
-            pre_env.keys().filter(|k| then_env.get(*k) != else_env.get(*k)).cloned().collect();
-        mutated_keys.sort();
+        let mutated_keys: Vec<LocalId> =
+            pre_env.keys().filter(|k| then_env.get(*k) != else_env.get(*k)).copied().collect();
 
         let mut then_args = Vec::new();
         let mut else_args = Vec::new();
@@ -222,23 +236,19 @@ impl<'a> Lowerer<'a> {
         for k in mutated_keys {
             let tlv = &then_env[&k];
             let elv = &else_env[&k];
-            if tlv.slots.len() != elv.slots.len() {
-                return Ok(false);
-            }
-            let mut ps = Vec::with_capacity(tlv.slots.len());
-            for (&tv, &ev) in tlv.slots.iter().zip(elv.slots.iter()) {
-                let ty = self.func.val_types[tv.0 as usize];
-                ps.push(self.func.add_block_param(merge_bb, ty));
+            if let (Some(tv), Some(ev)) = (tlv.val, elv.val) {
+                let ty = self.func.val_types[tv.0 as usize].clone();
+                let p = self.func.add_block_param(merge_bb, ty);
                 then_args.push(tv);
                 else_args.push(ev);
+                merged_env.insert(k, LoweredVal::new(p, tlv.ty.clone()));
             }
-            merged_env.insert(k, LoweredVal::multi(ps, tlv.ty.clone()));
         }
 
         if !then_term {
             self.func.set_term(
                 then_end,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: merge_bb,
                     args: then_args,
                 },
@@ -247,237 +257,13 @@ impl<'a> Lowerer<'a> {
         if !else_term {
             self.func.set_term(
                 else_end,
-                Terminator::Jump {
+                SemTerminator::Jump {
                     target: merge_bb,
                     args: else_args,
                 },
             );
         }
 
-        self.cur_bb = merge_bb;
-        self.env = merged_env;
-        self.terminated = false;
-        Ok(true)
-    }
-
-    fn lower_match(&mut self, scrutinee: AstId, arms: AstRange) -> Result<bool, String> {
-        let scr_ty = self.expr_type(scrutinee);
-        if !scr_ty.is_int() && !matches!(scr_ty, Type::Enum(_)) {
-            return Err(format!("unsupported match scrutinee `{scr_ty}`"));
-        }
-        let Some(scr_val) = self.lower_scalar(scrutinee)? else {
-            return Ok(false);
-        };
-        let pre_env = self.env.clone();
-        let merge_bb = self.func.new_block();
-        let mut arm_ends: Vec<(BlockId, HashMap<String, LoweredVal>)> = Vec::new();
-        let mut cur_test_bb = self.cur_bb;
-
-        for &aid in self.module.arena.slice(arms) {
-            let AstNode::MatchArm {
-                pattern,
-                body,
-                guard: None,
-            } = *self.module.arena.get(aid)
-            else {
-                return Err("unsupported match arm".into());
-            };
-            let tag_opt = self.resolve_match_pattern_tag(pattern, &scr_ty)?;
-            let arm_bb = self.func.new_block();
-            let next_bb = self.func.new_block();
-            if let Some(tag) = tag_opt {
-                self.cur_bb = cur_test_bb;
-                let tv = self.emit_const_i64(tag);
-                let eq = self
-                    .func
-                    .push_inst(
-                        cur_test_bb,
-                        Some(IrType::Bool),
-                        InstOp::Cmp {
-                            op: CmpOp::Eq,
-                            lhs: scr_val,
-                            rhs: tv,
-                        },
-                    )
-                    .1
-                    .unwrap();
-                self.func.set_term(
-                    cur_test_bb,
-                    Terminator::Branch {
-                        cond: eq,
-                        then_bb: arm_bb,
-                        then_args: Vec::new(),
-                        else_bb: next_bb,
-                        else_args: Vec::new(),
-                    },
-                );
-            } else {
-                self.func.set_term(
-                    cur_test_bb,
-                    Terminator::Jump {
-                        target: arm_bb,
-                        args: Vec::new(),
-                    },
-                );
-            }
-            self.cur_bb = arm_bb;
-            self.env = pre_env.clone();
-            self.terminated = false;
-            if !self.lower_stmt(body)? {
-                return Ok(false);
-            }
-            if !self.terminated {
-                arm_ends.push((self.cur_bb, self.env.clone()));
-            }
-            cur_test_bb = next_bb;
-        }
-        arm_ends.push((cur_test_bb, pre_env.clone()));
-
-        self.merge_match_arms(pre_env, merge_bb, arm_ends)
-    }
-
-    fn resolve_match_pattern_tag(
-        &self,
-        pattern: AstId,
-        scr_ty: &Type,
-    ) -> Result<Option<i64>, String> {
-        self.resolve_const_pattern_in_mod(self.mod_id, pattern, scr_ty, 0)
-    }
-
-    fn resolve_const_pattern_in_mod(
-        &self,
-        mod_id: ModuleId,
-        pattern: AstId,
-        scr_ty: &Type,
-        depth: usize,
-    ) -> Result<Option<i64>, String> {
-        if depth > 16 {
-            return Err("unsupported match pattern recursion".into());
-        }
-        let m = self.graph.get(mod_id);
-        match *m.arena.get(pattern) {
-            AstNode::IntLit(v) => Ok(Some(v)),
-            AstNode::BoolLit(b) => Ok(Some(i64::from(b))),
-            AstNode::Unary {
-                op: UnaryOp::Neg,
-                operand,
-            } => {
-                let inner =
-                    self.resolve_const_pattern_in_mod(mod_id, operand, scr_ty, depth + 1)?;
-                Ok(inner.map(i64::wrapping_neg))
-            }
-            AstNode::EnumShorthand {
-                name,
-            } => {
-                let Type::Enum(eid) = *scr_ty else {
-                    return Err("unsupported match pattern".into());
-                };
-                let vname = m.interner.resolve(name);
-                Ok(self
-                    .checked
-                    .get_enum(eid)
-                    .and_then(|e| e.variants.iter().find(|v| v.name == vname))
-                    .map(|v| i64::from(v.tag)))
-            }
-            AstNode::FieldAccess {
-                object,
-                field,
-            } => {
-                match self.checked.field_access_kind(mod_id, pattern) {
-                    Some(FieldAccessKind::EnumVariant {
-                        tag,
-                    }) => return Ok(Some(i64::from(*tag))),
-                    Some(FieldAccessKind::ModuleConst {
-                        module: target_mod,
-                        name,
-                    }) => {
-                        let Some(cinfo) =
-                            self.checked.module_consts.get(&(*target_mod, name.clone()))
-                        else {
-                            return Err(format!("unknown constant `{name}` in match pattern"));
-                        };
-                        return self.resolve_const_pattern_in_mod(
-                            *target_mod,
-                            cinfo.init,
-                            &cinfo.ty,
-                            depth + 1,
-                        );
-                    }
-                    _ => {}
-                }
-                if let AstNode::Ident(obj_sym) = *m.arena.get(object)
-                    && let Type::Enum(eid) = *scr_ty
-                {
-                    let ename = m.interner.resolve(obj_sym);
-                    let vname = m.interner.resolve(field);
-                    if let Some(einfo) = self.checked.get_enum(eid)
-                        && einfo.name == ename
-                        && let Some(v) = einfo.variants.iter().find(|v| v.name == vname)
-                    {
-                        return Ok(Some(i64::from(v.tag)));
-                    }
-                }
-                Err("unsupported match pattern".into())
-            }
-            AstNode::Ident(sym) => {
-                let name = m.interner.resolve(sym);
-                if depth == 0 && name == "_" {
-                    return Ok(None);
-                }
-                if let Some(cinfo) = self.checked.module_consts.get(&(mod_id, name.to_string())) {
-                    return self.resolve_const_pattern_in_mod(
-                        mod_id,
-                        cinfo.init,
-                        &cinfo.ty,
-                        depth + 1,
-                    );
-                }
-                Err(format!("unsupported match pattern `{name}`"))
-            }
-            ref p => Err(format!("unsupported match pattern {p:?}")),
-        }
-    }
-
-    fn merge_match_arms(
-        &mut self,
-        pre_env: HashMap<String, LoweredVal>,
-        merge_bb: BlockId,
-        arm_ends: Vec<(BlockId, HashMap<String, LoweredVal>)>,
-    ) -> Result<bool, String> {
-        let mut mutated_keys: Vec<String> = pre_env
-            .keys()
-            .filter(|k| arm_ends.iter().any(|(_, e)| e.get(*k) != pre_env.get(*k)))
-            .cloned()
-            .collect();
-        mutated_keys.sort();
-
-        let mut merged_env = pre_env;
-        let mut end_args: Vec<Vec<ValId>> = vec![Vec::new(); arm_ends.len()];
-        for k in mutated_keys {
-            let lv0 = &arm_ends[0].1[&k];
-            let mut ps = Vec::with_capacity(lv0.slots.len());
-            for &v0 in &lv0.slots {
-                let ty = self.func.val_types[v0.0 as usize];
-                ps.push(self.func.add_block_param(merge_bb, ty));
-            }
-            for (i, (_, e)) in arm_ends.iter().enumerate() {
-                let lv = &e[&k];
-                if lv.slots.len() != lv0.slots.len() {
-                    return Ok(false);
-                }
-                end_args[i].extend_from_slice(&lv.slots);
-            }
-            merged_env.insert(k, LoweredVal::multi(ps, lv0.ty.clone()));
-        }
-        for ((bb, _), args) in arm_ends.into_iter().zip(end_args) {
-            self.func.set_term(
-                bb,
-                Terminator::Jump {
-                    target: merge_bb,
-                    args,
-                },
-            );
-        }
         self.cur_bb = merge_bb;
         self.env = merged_env;
         self.terminated = false;

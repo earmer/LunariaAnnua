@@ -4,7 +4,7 @@ mod common;
 
 use common::run_source;
 use lunaria_compiler::compile_source;
-use lunaria_vm::{Module, Vm, VmConfig, VmStatus};
+use lunaria_vm::{Vm, VmStatus};
 
 #[test]
 fn bounded_memory_arc_loop_reclaims_all_temporaries() {
@@ -29,50 +29,6 @@ end
 "#;
     // sum_{i=0}^{1999} 2*i = 3_998_000
     assert_eq!(run_source(src), 3_998_000);
-}
-
-#[test]
-fn source_arena_alloc_aliasing_copy_and_oom_trap() {
-    let src = r#"
-struct Pair
-    x: i64
-    y: i64
-end
-arena struct Draw
-    p: Pair
-    flags: i64
-end
-fn make() -> Draw
-    return arena_alloc(Draw{ p = Pair{ x = 3, y = 7 } })
-end
-pub fn main() -> i64
-    let d = make()
-    let alias = d
-    alias.p.y += 5
-    let copy = arena_alloc(d)
-    copy.p.y -= 2
-    d.flags = 1
-    return d.p.y * 100 + copy.p.y * 10 + d.flags
-end
-"#;
-    let out = compile_source("arena", src).expect("arena source compiles");
-    let module = Module::decode(&out.bytecode).expect("valid .lbc");
-    let mut vm = Vm::new(&module);
-    assert_eq!(vm.run(0), VmStatus::Ok);
-    assert_eq!(vm.reg(0), Some(1301));
-    assert_eq!(vm.frame_arena().used(), 48);
-    assert_eq!(vm.arc_heap().live_count(), 0);
-
-    let mut oom_vm = Vm::with_config(
-        &module,
-        VmConfig {
-            arena_capacity: 24,
-            arena_max_bytes: 24,
-            ..Default::default()
-        },
-    );
-    assert_eq!(oom_vm.run(0), VmStatus::TrapOom);
-    assert_eq!(oom_vm.frame_arena().used(), 24);
 }
 
 #[test]
@@ -140,22 +96,6 @@ end
 }
 
 #[test]
-fn arc_escaping_slice_alias_zero_leaks() {
-    let src = r#"
-pub fn main() -> i64
-    let a = [10, 20, 30, 40]
-    let s = a[1..3]
-    var sum: i64 = 0
-    if s.len == 2 then
-        sum = s[0] + s[1]
-    end
-    return sum
-end
-"#;
-    assert_eq!(run_source(src), 50);
-}
-
-#[test]
 fn side_effecting_receiver_evaluated_once() {
     let src = r#"
 ref struct Counter
@@ -207,7 +147,7 @@ pub fn main() -> i64
     var total: i64 = 0
     while i < 10000 do
         let a = "heap_allocated_prefix_"
-        let b = f"{a}iter={i:05}_suffix"
+        let b = a + "iter=00000_suffix"
         let c = b + "_tail"
         let d = c.slice(0, 20)
         total = total + d.len()
@@ -234,7 +174,7 @@ fn make_target(cond: bool, tag: i64) -> ?LinkTarget
     if not cond then
         return nil
     end
-    return LinkTarget{ url = f"https://example.com/{tag}_long_heap_url" }
+    return LinkTarget{ url = "https://example.com/" + "42_long_heap_url" }
 end
 pub fn main() -> i64
     var url = ""

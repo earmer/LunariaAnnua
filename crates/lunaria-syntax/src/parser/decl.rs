@@ -8,6 +8,7 @@ const CAPABILITIES: &[(&str, CapabilityKind)] = &[
     ("readonly_append", CapabilityKind::ReadonlyAppend),
     ("transactional", CapabilityKind::Transactional),
     ("sandbox", CapabilityKind::Sandbox),
+    ("host", CapabilityKind::Host),
 ];
 
 impl<'a> Parser<'a> {

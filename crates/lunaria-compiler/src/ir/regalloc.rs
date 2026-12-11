@@ -53,7 +53,10 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
     let mut fixed = vec![None; num_vals];
     let mut param_reg: u8 = 0;
     for &(v, ty, _) in &func.params {
-        let slots = ty.slots().max(1);
+        let slots = ty.slots();
+        if slots == 0 {
+            continue;
+        }
         fixed[v.0 as usize] = Some(param_reg);
         param_reg = param_reg
             .checked_add(slots)
@@ -84,11 +87,7 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 record_def(res, pos, &mut start, &mut end);
             }
             match &inst.op {
-                InstOp::ArrHdr {
-                    len_val,
-                    ..
-                }
-                | InstOp::LoadStr {
+                InstOp::LoadStr {
                     len_val,
                     ..
                 }
@@ -99,19 +98,7 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 | InstOp::StrSlice {
                     hi_val: len_val,
                     ..
-                }
-                | InstOp::FmtFinish {
-                    hi_val: len_val,
-                    ..
                 } => record_def(*len_val, pos, &mut start, &mut end),
-                InstOp::MapGet {
-                    found_val,
-                    ..
-                } => record_def(*found_val, pos, &mut start, &mut end),
-                InstOp::ArraySlice {
-                    out_meta,
-                    ..
-                } => record_def(*out_meta, pos, &mut start, &mut end),
                 InstOp::ArrayLoad {
                     extra_dsts,
                     ..
@@ -159,19 +146,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                     record_use(a, pos, &mut start, &mut end);
                 }
             }
-            Terminator::BranchCmp {
-                lhs,
-                rhs,
-                then_args,
-                else_args,
-                ..
-            } => {
-                record_use(*lhs, pos, &mut start, &mut end);
-                record_use(*rhs, pos, &mut start, &mut end);
-                for &a in then_args.iter().chain(else_args.iter()) {
-                    record_use(a, pos, &mut start, &mut end);
-                }
-            }
             Terminator::Return {
                 vals,
             } => {
@@ -184,10 +158,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         block_end_pos[bb.0 as usize] = pos;
         pos += 1;
     }
-
-    // Save last real use before extending intervals across loop back-edges,
-    // so back-edge incoming values can coalesce with their loop-header block param.
-    let last_real_use = end.clone();
 
     // Extend live intervals across loop back-edges: if a value is live at a loop header
     // (start <= header_start && end >= header_start), extend end to max(end, backedge_end).
@@ -212,11 +182,6 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
                 then_bb,
                 else_bb,
                 ..
-            }
-            | Terminator::BranchCmp {
-                then_bb,
-                else_bb,
-                ..
             } => {
                 check_backedge(*then_bb);
                 check_backedge(*else_bb);
@@ -228,56 +193,34 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
         }
     }
 
-    // Collect coalescing hints from Jump { target, args }: if args[k] is passed to
-    // target.params[k], prefer assigning args[k] the same register as target.params[k].
-    let mut hint_target: Vec<Option<ValId>> = vec![None; num_vals];
-    for &bb in &rpo {
-        if let Terminator::Jump {
-            target,
-            args,
-        } = &func.blocks[bb.0 as usize].term
-        {
-            let params = &func.blocks[target.0 as usize].params;
-            for (&p, &a) in params.iter().zip(args.iter()) {
-                if hint_target[a.0 as usize].is_none() {
-                    hint_target[a.0 as usize] = Some(p);
-                }
-            }
-        }
-    }
-
     // Build sorted intervals.
     let mut intervals = Vec::with_capacity(num_vals);
     for i in 0..num_vals {
-        if start[i] != u32::MAX {
+        let slots = func.val_types[i].slots();
+        if slots > 0 && start[i] != u32::MAX {
             intervals.push(Interval {
                 val: ValId(i as u32),
                 start: start[i],
                 end: end[i],
-                slots: func.val_types[i].slots().max(1),
+                slots,
                 fixed_reg: fixed[i],
             });
         }
     }
     intervals.sort_by_key(|iv| (iv.start, iv.val.0));
 
-    // Linear-scan allocation with a 256-slot occupancy + owner table (P0-3: never clobber a third live value).
+    // Deterministic linear-scan register allocation.
     let mut val_regs = vec![0u8; num_vals];
-    let mut active: Vec<(u32 /* end */, u8 /* reg */, u8 /* slots */, ValId)> = Vec::new();
+    let mut active: Vec<(u32 /* end */, u8 /* reg */, u8 /* slots */)> = Vec::new();
     let mut in_use = [false; 256];
-    let mut reg_owner: [Option<ValId>; 256] = [None; 256];
     let mut max_reg: u8 = param_reg;
 
     for iv in intervals {
         // Expire finished intervals.
-        active.retain(|&(a_end, a_reg, a_slots, a_val)| {
+        active.retain(|&(a_end, a_reg, a_slots)| {
             if a_end < iv.start {
                 for s in 0..a_slots {
-                    let idx = (a_reg + s) as usize;
-                    if reg_owner[idx] == Some(a_val) {
-                        in_use[idx] = false;
-                        reg_owner[idx] = None;
-                    }
+                    in_use[(a_reg + s) as usize] = false;
                 }
                 false
             } else {
@@ -287,32 +230,22 @@ pub fn allocate_regs(func: &IrFunc) -> Result<RegAllocResult, String> {
 
         let reg = if let Some(r) = iv.fixed_reg {
             r
-        } else if let Some(hval) = hint_target[iv.val.0 as usize]
-            && iv.slots == 1
-            && start[hval.0 as usize] < iv.start
-            && {
-                let hr = val_regs[hval.0 as usize] as usize;
-                !in_use[hr]
-                    || (reg_owner[hr] == Some(hval) && last_real_use[hval.0 as usize] <= iv.start)
-            }
-        {
-            val_regs[hval.0 as usize]
         } else {
             find_free_range(&in_use, iv.slots)
                 .ok_or_else(|| "register overflow: function exceeds 255 registers".to_string())?
         };
 
         for s in 0..iv.slots {
-            let idx = (reg + s) as usize;
-            in_use[idx] = true;
-            reg_owner[idx] = Some(iv.val);
+            in_use[(reg + s) as usize] = true;
         }
         val_regs[iv.val.0 as usize] = reg;
-        let top = reg.saturating_add(iv.slots);
+        let top = reg
+            .checked_add(iv.slots)
+            .ok_or_else(|| "register overflow: function exceeds 255 registers".to_string())?;
         if top > max_reg {
             max_reg = top;
         }
-        active.push((iv.end, reg, iv.slots, iv.val));
+        active.push((iv.end, reg, iv.slots));
     }
 
     Ok(RegAllocResult {

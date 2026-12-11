@@ -1,111 +1,24 @@
 //! Acyclic IR emission primitives, field resolution, casts, and AST inspection helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use lunaria_syntax::{AssignOp, AstId, AstNode, BinOp, Span, line_col_from_offset};
 
-use super::opt_val::OptVal;
-use super::types::{lower_type, slots_of};
+use super::types::lower_type;
 use super::{LoweredVal, Lowerer};
-use crate::checker::{CheckedProgram, FnId};
-use crate::ir::{CmpOp, DEF_PARAM, InstOp, IrFunc, IrType, ValId};
-use crate::resolver::ModuleGraph;
+use crate::checker::{FieldTarget, IdentTarget, LocalId};
+use crate::ir::sem::{SemCastKind, SemFunc, SemOp, SemType};
+use crate::ir::{CmpOp, DEF_PARAM, ValId};
 use crate::types::Type;
 
-fn bind_param_slots(
-    func: &mut IrFunc,
-    checked: &CheckedProgram,
-    ty: &Type,
-    out: &mut Vec<ValId>,
-) -> Option<()> {
-    match ty {
-        Type::Slice(_) => {
-            let lo = func.new_val(IrType::I64, DEF_PARAM);
-            let hi = func.new_val(IrType::I64, DEF_PARAM);
-            func.params.push((lo, IrType::I64, false));
-            func.params.push((hi, IrType::I64, false));
-            out.push(lo);
-            out.push(hi);
-            Some(())
-        }
-        Type::Str => {
-            let lo = func.new_val(IrType::StrLo, DEF_PARAM);
-            let hi = func.new_val(IrType::StrHi, DEF_PARAM);
-            func.params.push((lo, IrType::StrLo, false));
-            func.params.push((hi, IrType::StrHi, false));
-            out.push(lo);
-            out.push(hi);
-            Some(())
-        }
-        Type::Optional(inner) => {
-            let tag = func.new_val(IrType::I64, DEF_PARAM);
-            func.params.push((tag, IrType::I64, false));
-            out.push(tag);
-            // `OptVal` reserves at least one payload slot, so a zero-width inner type
-            // still needs a padding slot for the ABI to match the value layout.
-            if slots_of(checked, inner)? == 0 {
-                let pad = func.new_val(IrType::I64, DEF_PARAM);
-                func.params.push((pad, IrType::I64, false));
-                out.push(pad);
-                Some(())
-            } else {
-                bind_param_slots(func, checked, inner, out)
-            }
-        }
-        Type::Struct(id) => {
-            let s = checked.get_struct(*id)?;
-            for f in &s.fields {
-                bind_param_slots(func, checked, &f.ty, out)?;
-            }
-            Some(())
-        }
-        _ => {
-            let ir_ty = lower_type(checked, ty)?;
-            if ir_ty.slots() > 1 {
-                return None;
-            }
-            let v = func.new_val(ir_ty, DEF_PARAM);
-            func.params.push((v, ir_ty, false));
-            out.push(v);
-            Some(())
-        }
+pub(super) fn bind_param(func: &mut SemFunc, ty: &Type) -> Option<LoweredVal> {
+    let sem_ty = lower_type(ty)?;
+    if sem_ty == SemType::Unit {
+        return Some(LoweredVal::unit());
     }
-}
-
-pub(super) fn bind_param(
-    func: &mut IrFunc,
-    checked: &CheckedProgram,
-    ty: &Type,
-) -> Option<LoweredVal> {
-    let mut slots = Vec::new();
-    bind_param_slots(func, checked, ty, &mut slots)?;
-    Some(LoweredVal::multi(slots, ty.clone()))
-}
-
-pub(super) fn host_import_name(
-    graph: &ModuleGraph,
-    checked: &CheckedProgram,
-    fid: FnId,
-) -> Option<String> {
-    let f = &checked.functions[fid.0];
-    let m = graph.get(f.module);
-    if f.caps.iter().any(|c| {
-        matches!(c, lunaria_syntax::CapabilityKind::Custom(sym) if m.interner.resolve(*sym) == "host")
-    }) {
-        return Some(f.name.clone());
-    }
-    if m.is_builtin
-        && matches!(
-            (m.name.as_str(), f.name.as_str()),
-            (
-                "std.math",
-                "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "pow" | "min" | "max",
-            ) | ("std.fs", "read_text" | "write_text" | "exists")
-        )
-    {
-        return Some(format!("{}.{}", m.name, f.name));
-    }
-    None
+    let v = func.new_val(sem_ty.clone(), DEF_PARAM);
+    func.params.push((v, sem_ty, false));
+    Some(LoweredVal::new(v, ty.clone()))
 }
 
 pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
@@ -122,7 +35,6 @@ pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
 pub(super) fn to_cmp_op(
     op: BinOp,
     is_float: bool,
-    is_unsigned: bool,
     l: ValId,
     r: ValId,
 ) -> Option<(CmpOp, ValId, ValId)> {
@@ -148,8 +60,6 @@ pub(super) fn to_cmp_op(
         BinOp::Lt => Some((
             if is_float {
                 CmpOp::LtF64
-            } else if is_unsigned {
-                CmpOp::LtU64
             } else {
                 CmpOp::LtI64
             },
@@ -159,8 +69,6 @@ pub(super) fn to_cmp_op(
         BinOp::Le => Some((
             if is_float {
                 CmpOp::LeF64
-            } else if is_unsigned {
-                CmpOp::LeU64
             } else {
                 CmpOp::LeI64
             },
@@ -170,8 +78,6 @@ pub(super) fn to_cmp_op(
         BinOp::Gt => {
             if is_float {
                 Some((CmpOp::LtF64, r, l))
-            } else if is_unsigned {
-                Some((CmpOp::LtU64, r, l))
             } else {
                 Some((CmpOp::GtI64, l, r))
             }
@@ -179,8 +85,6 @@ pub(super) fn to_cmp_op(
         BinOp::Ge => {
             if is_float {
                 Some((CmpOp::LeF64, r, l))
-            } else if is_unsigned {
-                Some((CmpOp::LeU64, r, l))
             } else {
                 Some((CmpOp::GeI64, l, r))
             }
@@ -189,17 +93,16 @@ pub(super) fn to_cmp_op(
     }
 }
 
-pub(super) fn flatten_env_vars(env: &HashMap<String, LoweredVal>, vars: &[String]) -> Vec<ValId> {
-    let mut out = Vec::new();
-    for k in vars {
-        out.extend_from_slice(&env[k].slots);
-    }
-    out
+pub(super) fn collect_env_vars(
+    env: &BTreeMap<LocalId, LoweredVal>,
+    vars: &[LocalId],
+) -> Vec<ValId> {
+    vars.iter().filter_map(|k| env[k].val).collect()
 }
 
 impl<'a> Lowerer<'a> {
     pub(super) fn expr_type(&self, id: AstId) -> Type {
-        self.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::I64)
+        self.checked.expr_type(self.mod_id, id).cloned().unwrap_or(Type::Unknown)
     }
 
     pub(super) fn set_span(&mut self, span: Span) {
@@ -212,23 +115,32 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn emit_const_i64(&mut self, v: i64) -> ValId {
-        self.func.push_inst(self.cur_bb, Some(IrType::I64), InstOp::ConstI64(v)).1.unwrap()
+        self.func.push_inst(self.cur_bb, Some(SemType::I64), SemOp::ConstI64(v)).1.unwrap()
     }
 
-    pub(super) fn emit_load_str(&mut self, text: String) -> Option<[ValId; 2]> {
-        let len_val = self.func.new_val(IrType::StrHi, DEF_PARAM);
-        let (iid, Some(ptr)) = self.func.push_inst(
-            self.cur_bb,
-            Some(IrType::StrLo),
-            InstOp::LoadStr {
-                text,
-                len_val,
-            },
-        ) else {
-            return None;
-        };
-        self.func.val_defs[len_val.0 as usize] = iid;
-        Some([ptr, len_val])
+    pub(super) fn emit_const_bool(&mut self, b: bool) -> ValId {
+        self.func.push_inst(self.cur_bb, Some(SemType::Bool), SemOp::ConstBool(b)).1.unwrap()
+    }
+
+    pub(super) fn emit_const_null(&mut self, ty: SemType) -> ValId {
+        self.func.push_inst(self.cur_bb, Some(ty.clone()), SemOp::ConstNull(ty)).1.unwrap()
+    }
+
+    pub(super) fn emit_load_str(&mut self, text: String) -> ValId {
+        self.func
+            .push_inst(
+                self.cur_bb,
+                Some(SemType::Str),
+                SemOp::LoadStr {
+                    text,
+                },
+            )
+            .1
+            .unwrap()
+    }
+
+    pub(super) fn coerce_int_sem_type(&mut self, val: ValId, _target: &SemType) -> ValId {
+        val
     }
 
     pub(super) fn emit_assign_binop(
@@ -236,86 +148,22 @@ impl<'a> Lowerer<'a> {
         op: AssignOp,
         lhs: ValId,
         rhs: ValId,
-        ty: &Type,
-        ir_ty: IrType,
+        sem_ty: &SemType,
     ) -> ValId {
+        let lhs = self.coerce_int_sem_type(lhs, sem_ty);
+        let rhs = self.coerce_int_sem_type(rhs, sem_ty);
         self.func
             .push_inst(
                 self.cur_bb,
-                Some(ir_ty),
-                InstOp::BinOp {
+                Some(sem_ty.clone()),
+                SemOp::BinOp {
                     op: assign_to_bin(op),
                     lhs,
                     rhs,
-                    is_float: ty.is_float(),
-                    is_unsigned: ty.is_unsigned_int(),
                 },
             )
             .1
             .unwrap()
-    }
-
-    pub(super) fn emit_mem_load(
-        &mut self,
-        obj: ValId,
-        slot_off: u8,
-        is_arena: bool,
-        ir_ty: IrType,
-    ) -> ValId {
-        let op = if is_arena {
-            InstOp::LoadArenaField {
-                ptr: obj,
-                slot_off,
-            }
-        } else {
-            InstOp::LoadField {
-                obj,
-                slot_off,
-            }
-        };
-        self.func.push_inst(self.cur_bb, Some(ir_ty), op).1.unwrap()
-    }
-
-    pub(super) fn emit_mem_store(&mut self, obj: ValId, slot_off: u8, is_arena: bool, val: ValId) {
-        let op = if is_arena {
-            InstOp::StoreArenaField {
-                ptr: obj,
-                slot_off,
-                val,
-            }
-        } else {
-            InstOp::StoreField {
-                obj,
-                slot_off,
-                val,
-            }
-        };
-        self.func.push_inst(self.cur_bb, None, op);
-    }
-
-    pub(super) fn emit_str_retains(&mut self, ty: &Type, vals: &[ValId]) {
-        match ty {
-            Type::Str if vals.len() >= 2 => {
-                self.func.push_inst(self.cur_bb, None, InstOp::StrRetain([vals[0], vals[1]]));
-            }
-            Type::Optional(inner) if vals.len() > usize::from(OptVal::PAYLOAD_OFFSET) => {
-                self.emit_str_retains(inner, &vals[usize::from(OptVal::PAYLOAD_OFFSET)..]);
-            }
-            Type::Struct(id) => {
-                if let Some(s) = self.checked.get_struct(*id) {
-                    let fields: Vec<Type> = s.fields.iter().map(|f| f.ty.clone()).collect();
-                    let mut off = 0usize;
-                    for fty in fields {
-                        let w = self.type_slots(&fty).max(1) as usize;
-                        if off + w <= vals.len() {
-                            self.emit_str_retains(&fty, &vals[off..off + w]);
-                        }
-                        off += w;
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     pub(super) fn is_pure_bool_expr(&self, id: AstId) -> bool {
@@ -344,11 +192,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Collects names of outer variables assigned inside `ast_id`.
+    /// Collects `LocalId`s of outer variables assigned inside `ast_id`.
     ///
     /// Walks the shared AST child structure and stops at scope boundaries (closures and
     /// nested declarations): assignments there are not loop-carried in this frame.
-    pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut HashSet<String>) {
+    pub(super) fn collect_assigned_vars(&self, ast_id: AstId, out: &mut BTreeSet<LocalId>) {
         let arena = &self.module.arena;
         match *arena.get(ast_id) {
             AstNode::Closure {
@@ -364,8 +212,27 @@ impl<'a> Lowerer<'a> {
                 target,
                 ..
             } => {
-                if let Some(sym) = arena.root_ident(target) {
-                    out.insert(self.module.interner.resolve(sym).to_string());
+                let mut cur = target;
+                loop {
+                    match *arena.get(cur) {
+                        AstNode::Ident(_) => {
+                            if let Some(IdentTarget::Local(lid)) =
+                                self.checked.ident_resolutions.get(&(self.mod_id, cur))
+                            {
+                                out.insert(*lid);
+                            }
+                            break;
+                        }
+                        AstNode::FieldAccess {
+                            object,
+                            ..
+                        }
+                        | AstNode::Index {
+                            object,
+                            ..
+                        } => cur = object,
+                        _ => break,
+                    }
                 }
             }
             _ => {}
@@ -375,55 +242,161 @@ impl<'a> Lowerer<'a> {
             .for_each_child(arena, &mut |child| self.collect_assigned_vars(child, out));
     }
 
-    /// Resolves a chain of `FieldAccess` on a local value struct into `(root_var_name, total_slot_off)`.
-    pub(super) fn resolve_local_struct_field(&self, expr_id: AstId) -> Option<(String, u8)> {
+    /// Resolves a chain of `FieldAccess` on a local value struct into `(root_local_id, field_path)`.
+    pub(super) fn resolve_local_struct_field(
+        &self,
+        expr_id: AstId,
+    ) -> Option<(LocalId, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
-            field,
+            ..
         } = *self.module.arena.get(expr_id)
         else {
             return None;
         };
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        if !matches!(obj_ty, Type::Struct(_)) {
+        let Some(FieldTarget::StructField {
+            struct_ty,
+            field_idx,
+        }) = self.checked.field_targets.get(&(self.mod_id, expr_id))
+        else {
+            return None;
+        };
+        if !matches!(struct_ty, Type::Struct(_)) {
             return None;
         }
-        let (off, _) = self.field_offset(&obj_ty, fname)?;
+        let idx = *field_idx as usize;
         match *self.module.arena.get(object) {
-            AstNode::Ident(sym) => {
-                let name = self.module.interner.resolve(sym).to_string();
-                self.env.contains_key(&name).then_some((name, off))
+            AstNode::Ident(_) => {
+                if let Some(IdentTarget::Local(lid)) =
+                    self.checked.ident_resolutions.get(&(self.mod_id, object))
+                {
+                    self.env.contains_key(lid).then_some((*lid, vec![idx]))
+                } else {
+                    None
+                }
             }
             AstNode::FieldAccess {
                 ..
             } => {
-                let (root, base_off) = self.resolve_local_struct_field(object)?;
-                Some((root, base_off + off))
+                let (root, mut path) = self.resolve_local_struct_field(object)?;
+                path.push(idx);
+                Some((root, path))
             }
             _ => None,
         }
     }
 
-    /// Resolves a chain of `FieldAccess` on a `RefStruct` or `ArenaStruct` into `(base_obj_ast, total_slot_off, is_arena)`.
-    pub(super) fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, u8, bool)> {
+    /// Resolves a chain of `FieldAccess` on a `RefStruct` into
+    /// `(base_obj_ast, field_path)` where `field_path[0]` is the field on the
+    /// ref struct and any trailing indices traverse nested value structs.
+    pub(super) fn resolve_mem_field(&self, expr_id: AstId) -> Option<(AstId, Vec<usize>)> {
         let AstNode::FieldAccess {
             object,
-            field,
+            ..
         } = *self.module.arena.get(expr_id)
         else {
             return None;
         };
-        let fname = self.module.interner.resolve(field);
-        let obj_ty = self.expr_type(object);
-        let (off, _) = self.field_offset(&obj_ty, fname)?;
-        if matches!(obj_ty, Type::RefStruct(_) | Type::ArenaStruct(_)) {
-            return Some((object, off, matches!(obj_ty, Type::ArenaStruct(_))));
+        let Some(FieldTarget::StructField {
+            struct_ty,
+            field_idx,
+        }) = self.checked.field_targets.get(&(self.mod_id, expr_id))
+        else {
+            return None;
+        };
+        let idx = *field_idx as usize;
+        if matches!(struct_ty, Type::RefStruct(_)) {
+            return Some((object, vec![idx]));
         }
-        if let Some((base, base_off, is_arena)) = self.resolve_mem_field(object) {
-            return Some((base, base_off + off, is_arena));
+        if let Some((base, mut path)) = self.resolve_mem_field(object) {
+            path.push(idx);
+            return Some((base, path));
         }
         None
+    }
+
+    /// Emits `SemOp::FieldGet` along `path` starting from `base`.
+    pub(super) fn emit_field_get_path(
+        &mut self,
+        mut base: ValId,
+        mut cur_ty: SemType,
+        path: &[usize],
+    ) -> Result<ValId, String> {
+        for &field_idx in path {
+            let SemType::Struct(def) = cur_ty else {
+                return Err(format!("FieldGet on non-struct `{cur_ty:?}`"));
+            };
+            let fty = self
+                .checked
+                .get_struct(def)
+                .and_then(|s| s.fields.get(field_idx))
+                .and_then(|f| lower_type(&f.ty))
+                .ok_or_else(|| format!("unknown field {field_idx} on {def:?}"))?;
+            base = self
+                .func
+                .push_inst(
+                    self.cur_bb,
+                    Some(fty.clone()),
+                    SemOp::FieldGet {
+                        base,
+                        field_idx,
+                    },
+                )
+                .1
+                .unwrap();
+            cur_ty = fty;
+        }
+        Ok(base)
+    }
+
+    /// Emits `SemOp::FieldGet` / `SemOp::FieldSet` to update a nested field path in a value struct.
+    pub(super) fn emit_field_set_path(
+        &mut self,
+        base: ValId,
+        cur_ty: SemType,
+        path: &[usize],
+        val: ValId,
+    ) -> Result<ValId, String> {
+        let (&first, rest) = path.split_first().ok_or_else(|| "empty field path".to_string())?;
+        let new_child = if rest.is_empty() {
+            val
+        } else {
+            let SemType::Struct(def) = cur_ty else {
+                return Err(format!("FieldSet on non-struct `{cur_ty:?}`"));
+            };
+            let child_ty = self
+                .checked
+                .get_struct(def)
+                .and_then(|s| s.fields.get(first))
+                .and_then(|f| lower_type(&f.ty))
+                .ok_or_else(|| format!("unknown field {first} on {def:?}"))?;
+            let cur_child = self
+                .func
+                .push_inst(
+                    self.cur_bb,
+                    Some(child_ty.clone()),
+                    SemOp::FieldGet {
+                        base,
+                        field_idx: first,
+                    },
+                )
+                .1
+                .unwrap();
+            self.emit_field_set_path(cur_child, child_ty, rest, val)?
+        };
+        Ok(self
+            .func
+            .push_inst(
+                self.cur_bb,
+                Some(cur_ty),
+                SemOp::FieldSet {
+                    base,
+                    field_idx: first,
+                    val: new_child,
+                },
+            )
+            .1
+            .unwrap())
     }
 
     pub(super) fn lower_scalar_cast(
@@ -432,18 +405,15 @@ impl<'a> Lowerer<'a> {
         src: &Type,
         dst: &Type,
     ) -> Result<Option<ValId>, String> {
-        let Some(dst_ir) = lower_type(self.checked, dst) else {
+        let Some(dst_sem) = lower_type(dst) else {
             return Ok(None);
         };
-        // CastKind codes matching `OP_CAST` in `csrc/vm_ops.inc`:
-        // 0=I64->F64, 1=U64->F64, 2=F64->I64, 3=F64->U64,
-        // 4=TruncI32, 5=TruncU8, 6=F64->F32, 7=Int->Bool, 8=F64->Bool
-        let emit = |this: &mut Self, v: ValId, ty: IrType, kind: u8| -> ValId {
+        let emit = |this: &mut Self, v: ValId, ty: SemType, kind: SemCastKind| -> ValId {
             this.func
                 .push_inst(
                     this.cur_bb,
                     Some(ty),
-                    InstOp::Cast {
+                    SemOp::Cast {
                         val: v,
                         kind,
                     },
@@ -451,66 +421,20 @@ impl<'a> Lowerer<'a> {
                 .1
                 .unwrap()
         };
-        let is_signed_int = |t: &Type| matches!(t, Type::I64 | Type::I32);
-        let is_unsigned_int = |t: &Type| matches!(t, Type::U64 | Type::U8 | Type::Bool);
-        let is_any_int = |t: &Type| is_signed_int(t) || is_unsigned_int(t);
-        let is_float = |t: &Type| matches!(t, Type::F64 | Type::F32);
 
         let res = match (src, dst) {
-            (s, d) if s == d && !matches!(d, Type::U8 | Type::I32 | Type::F32) => val,
-            (s, Type::F64) if is_signed_int(s) => emit(self, val, IrType::F64, 0),
-            (s, Type::F64) if is_unsigned_int(s) => emit(self, val, IrType::F64, 1),
-            (s, Type::F32) if is_signed_int(s) => {
-                let f = emit(self, val, IrType::F64, 0);
-                emit(self, f, IrType::F64, 6)
+            (s, d) if s == d => val,
+            (Type::I64, Type::F64) => emit(self, val, SemType::F64, SemCastKind::I64ToF64),
+            (Type::Bool, Type::F64) => {
+                let i = emit(self, val, SemType::I64, SemCastKind::IntBitcast);
+                emit(self, i, SemType::F64, SemCastKind::I64ToF64)
             }
-            (s, Type::F32) if is_unsigned_int(s) => {
-                let f = emit(self, val, IrType::F64, 1);
-                emit(self, f, IrType::F64, 6)
-            }
-            (s, Type::F32) if is_float(s) => emit(self, val, IrType::F64, 6),
-            (Type::F32, Type::F64) => val,
-            (s, Type::I64) if is_float(s) => emit(self, val, IrType::I64, 2),
-            (s, Type::U64) if is_float(s) => emit(self, val, IrType::U64, 3),
-            (s, Type::I32) if is_float(s) => {
-                let i = emit(self, val, IrType::I64, 2);
-                emit(self, i, IrType::I64, 4)
-            }
-            (s, Type::U8) if is_float(s) => {
-                let u = emit(self, val, IrType::U64, 3);
-                emit(self, u, IrType::U64, 5)
-            }
-            (s, Type::I32) if is_any_int(s) => emit(self, val, IrType::I64, 4),
-            (s, Type::U8) if is_any_int(s) => emit(self, val, IrType::U64, 5),
-            (s, Type::I64 | Type::U64) if is_any_int(s) => {
-                self.func.push_inst(self.cur_bb, Some(dst_ir), InstOp::Copy(val)).1.unwrap()
-            }
-            (s, Type::Bool) if is_any_int(s) => emit(self, val, IrType::Bool, 7),
-            (s, Type::Bool) if is_float(s) => emit(self, val, IrType::Bool, 8),
+            (Type::F64, Type::I64) => emit(self, val, SemType::I64, SemCastKind::F64ToI64),
+            (Type::Bool, Type::I64) => emit(self, val, dst_sem, SemCastKind::IntBitcast),
+            (Type::I64, Type::Bool) => emit(self, val, SemType::Bool, SemCastKind::IntToBool),
+            (Type::F64, Type::Bool) => emit(self, val, SemType::Bool, SemCastKind::F64ToBool),
             _ => return Ok(None),
         };
         Ok(Some(res))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optional_param_binding_matches_slots_of() {
-        let checked = CheckedProgram::default();
-        let cases = [
-            Type::Optional(Box::new(Type::Unit)),
-            Type::Optional(Box::new(Type::I64)),
-            Type::Optional(Box::new(Type::Optional(Box::new(Type::I64)))),
-        ];
-        for ty in cases {
-            let mut func = IrFunc::new(FnId(0), "f".to_string(), IrType::I64);
-            let mut out = Vec::new();
-            bind_param_slots(&mut func, &checked, &ty, &mut out).expect("bind");
-            assert_eq!(Some(out.len()), slots_of(&checked, &ty), "params for {ty:?}");
-            assert_eq!(func.params.len(), out.len());
-        }
     }
 }

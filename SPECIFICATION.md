@@ -1,466 +1,411 @@
-# Lunaria Annua (`Lunaria`) 编程语言与虚拟机架构白皮书（v1.2 技术栈定案版）
+# Lunaria System & Bytecode Standard — VM, `.lbc` v3, Compiler Pipeline & Host ABI
 
-> **Notice:** This document is a historical architecture/design document and is **non-normative** for core execution semantics.
-> The frozen, normative definition of the executable `[CORE]` subset is [`CORE_SEMANTICS.md`](CORE_SEMANTICS.md); where the two differ, `CORE_SEMANTICS.md` wins.
-
-**文档版本：** 1.2.0-FinalStack
-**语言全称：** `Lunaria Annua`（通用简称：**`Lunaria`**）
-**工程标识：** 源码后缀 `.luna` | 字节码后缀 `.lbc` (`Magic: 0x4C554E41 "LUNA"`) | 编译器 `lunac`
-**定位：** 面向跨端高刷图形渲染（Skia）、高带宽双宿主交互（Rust / Go）与端侧毫秒级动态热编译（AI Agent / 插件沙箱）的静态强类型通用字节码语言及虚拟机规范。
+**Status:** Normative Living Standard (LBC v3 Baseline)
+**Normative Core Language Reference:** [`CORE_SEMANTICS.md`](./CORE_SEMANTICS.md)
+**Informative v2 Proposals:** [`SYNTAX_V2_CONCEPT.md`](./SYNTAX_V2_CONCEPT.md) | [`ARCHITECTURE_BOUNDARIES.md`](./ARCHITECTURE_BOUNDARIES.md)
 
 ---
 
-## v1.2 技术栈定案：字节码分发内核明确采用 C99，彻底移除 Zig 选项
+## 0. Conformance, Scope & Notation `[conformance]`
 
-在 v1.1 已确定“Rust 主体 + 少量原生分发内核”的基础上，本版对内核语言选型一锤定音：**采用 C99（`vm_dispatch.c`），由 `cc` crate 在 `build.rs` 中自动编译；不再考虑 Zig，也不依赖 Rust Nightly 的 `become`。最终技术栈为 98% Rust Stable + 2% C99。**
-
-决策依据（工程性价比优先）：
-
-1. **构建工具链零摩擦（最关键）：** `cc` crate 是 Cargo 生态基石，`build.rs` 只需三行即可让 `cargo build` 自动调用系统自带的 Clang / GCC 并把内核静态链入；Go 宿主工程、iOS Xcode 打包机与 GitHub Actions CI 均无需额外安装任何第三方语言编译器。若选 Zig，每台开发机、每个 Docker 容器和每台 iOS 打包机都要固定一个特定 Zig 版本，而 Zig 尚未到 1.0（如 0.13 → 0.14 的 `build.zig` API 破坏性变更），为 300 行代码背上一个易腐烂的编译器依赖，长期维护成本不可接受。
-2. **机器码 100% 等价（零性能差距）：** C 的 `__attribute__((musttail)) return next_op(...);` 与 Zig 的 `@call(.always_tail, next_op, ...)` 最终走同一个 LLVM 后端的同一条 `musttail` IR 通道，生成的 ARM64 / x86_64 汇编无字节差异；C 的 Computed Goto（`goto *dispatch_table[opcode]`）降级路径也已由 CPython / Luau 稳定验证 30 年。
-3. **可直接复刻现成工业级 C 宏：** Wasm3 `m3_exec.h` 的 `d_m3OpSig`、`M3_MUSTTAIL` 平台探测宏，以及 Luau 的 `LUAU_INSN_A/B/C/D` 解码宏本身就是 C / C++，可近乎原样移植，省去语法翻译与二次验证。
-4. **Rust ↔ C 类型同步与调试器支持最成熟：** `cbindgen` 可由 Rust 侧 `#[repr(C)] pub struct VmContext` 自动生成 `vm_context.h`，`vm_dispatch.c` 直接 `#include`，从编译期杜绝字段偏移错位；LLDB / GDB / Xcode Instruments / `cargo flamegraph` 对 Rust 调 C 的栈帧符号与 DWARF 行号支持最完善，不会出现混编 Zig 时偶发的符号修饰或行号跳变。
-
-> Zig 的内存安全设计哲学（`?T`、`!T`、`[]T`、`Frame Arena`）仍被完整吸收，但它们全部由 Lunaria 编译器在编译期实现，运行时与构建链不再依赖 Zig 工具链。
+1. The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.
+2. **Division of Authority:**
+   - [`CORE_SEMANTICS.md`](./CORE_SEMANTICS.md) is the normative authority for source-level static rejection and observable execution outcomes of the host-free `[CORE]` subset.
+   - This document (`SPECIFICATION.md`) is the normative authority for architectural tier boundaries (`[arch]`), the `.lbc` v3 binary format (`[lbc]`), the 32-bit virtual machine ISA, calling convention, and execution loop (`[isa]`), runtime memory layouts and reclamation algorithms (`[mem]`), compiler SSA verification invariants (`[ir]`), and native Rust/C/Go host ABIs (`[ffi]`).
+   - Sections marked *Informative* (including `[annex.v2]` and `[annex.bench]`) provide design rationale, benchmark baselines, and scheduled v2 evolution targets; agents implementing or debugging LBC v3 MUST NOT treat `[annex.v2]` proposals as active LBC v3 grammar or opcodes.
+3. **Agentic Traceability:** Every normative requirement, layout table, and algorithm carries a bracketed anchor (e.g., `[lbc.decode.algo]`, `[isa.abi]`, `[isa.call_host]`). Implementations and tests SHOULD reference these anchors directly.
+4. **Numeric & Byte Conventions:** Unless explicitly stated otherwise, multi-byte integers in binary streams use **little-endian** two's-complement encoding (`u16 LE`, `u32 LE`, `u64 LE`). Bit `0` denotes the least-significant bit (LSB).
 
 ---
 
-## v1.1 核心演进与源码级校准摘要（Changelog from v1.0）
+## 1. System Architecture & Tier Boundaries `[arch]`
 
-基于对 **Luau、Wasm3、Odin、Nim (`injectdestructors`)、Koka (Perceus)、SlotMap、Bumpalo、Taffy、Makepad、Bytemuck、Wasmtime-Go** 十一大工业级开源项目真实源码的逐行核查，v1.1 版本完成了从“概念架构”到“比特级工程实现”的全面校准：
+### 1.1 Workspace Implementation Mapping `[arch.crates]`
 
-1. **寄存器窗口失效防护铁律（源自 `Luau lvmexecute.cpp`）：** 废除跨调用缓存寄存器裸指针的做法；`VmContext` 仅持久化相对偏移 `base_offset: u32`，任何可能引发栈扩容或挂起的 `CALL` / `CALL_HOST` 返回后，强制重算 `base = ctx->regs_base + ctx->base_offset`。
-2. **指令集与寄存器分配简化（源自 `Luau Bytecode.h & Compiler.cpp`）：** 放弃复杂的线性扫描寄存器分配，确立 **“栈式 `regTop` 纯递增 + RAII `RegScope` 作用域回卷 + 尾部优先 `freeLocalRegs` 槽位复用”**；指令编码统一为 `ABC / AD / E(24-bit)`，避免 16 位跳转溢出时的指令搬家。
-3. **编译期 ARC 算法精确化（源自 `Nim injectdestructors.nim`）：** 将“70% 引用计数消除”拆解为可落地的 **60 行 CFG 后向可达性搜索（`isLastReadImpl`）+ 首次写入免析构标记（`nfFirstWrite`）+ 移动置空（`=sink` & `=wasMoved`）+ 只读游标借用（`isCursor`）**，并与 Phase 3 的 Perceus 原地内存复用（Reuse Analysis）彻底解耦。
-4. **`RID` 与 `weak ?T` 的位级大一统（源自 `slotmap/src/basic.rs`）：** 废除独立复杂的双计数对象壳，统一采用 **奇偶版本号 `KeyData`（`(NonZeroU32(version | 1) << 32) | index`）**，占用态恒为奇数（非零），直接利用 `0u64` 表示 `?RID` 与 `weak ?T` 的 `nil` 空状态（Niche Optimization）。
-5. **`Frame Arena` 向下对齐与 POD 静态铁律（源自 `bumpalo/src/lib.rs`）：** 采用 Chunk 尾部向下递减分配 `(ptr - size) & !(align - 1)`（单条位与指令完成对齐）；由于 `reset()` 不执行逐对象析构，编译器静态强制 Arena 对象内部禁含持有通用 ARC 堆对象的字段。
-6. **FFI 零 Padding、Shader `Std140/Metal` 打包与扁平 `UiStyle`（源自 `bytemuck`, `Makepad`, `Taffy`）：** 编译器为 `struct` 自动填充显式归零的 `_pad` 字节以满足 `bytemuck::Pod` 安全切片强转；引入 Makepad 40 行槽位对齐算法实现 SkSL Uniform 双向校验；放弃直接 `memcpy` 非 POD 的 `taffy::Style`，改用 64 字节扁平 `#[repr(C)] LunariaUiStyle` 结构体。
+| Crate | Normative Clauses Implemented | Primary Artefacts |
+| :--- | :--- | :--- |
+| `lunaria-handles` | `[mem.handles]`, `[mem.arena]` | `HandleKey`, `SlotMap<T>`, `FrameArena`, `Checkpoint` |
+| `lunaria-vm` | `[lbc]`, `[isa]`, `[mem.arc]`, `[ffi.host_reg]` | `Module`, `Opcode`, `Vm`, `VmContext`, `csrc/vm_dispatch.c`, `csrc/vm_ops.inc`, `ArcHeap`, `HostRegistry` |
+| `lunaria-syntax` | `CORE_SEMANTICS.md` `[grammar]` | `Lexer`, `Parser`, `AstArena`, `Interner` (`lasso`), `Diagnostic` |
+| `lunaria-compiler` | `CORE_SEMANTICS.md` `[static.reject]`, `[ir]` | `ModuleResolver`, `TypeChecker`, `SemFunc`, `pass_sem_arc`, `IrFunc`, `verify_ir_with_sigs`, `verify_flat_ir`, `allocate_regs`, `emit` |
+| `lunaria-ffi` | `[ffi.pod]`, `[ffi.uniform]`, `[ffi.c_abi]` | `StructLayoutSchema`, `UniformPacking`, `LunariaUiStyle`, `extern "C"` arena/layout exports |
+| `lunaria-stdlib` | `[ffi.stdlib]` | `std.math`, `std.io`, `std.fs` (`VfsBackend`), `HotReloadRuntime` |
+| `lunaria-cli` | `[cli]` | `lunac build`, `lunac run` (`--strip`, `--fuel`, `--entry`, `--json`) |
 
----
+### 1.2 Normative Three-Tier Boundary `[arch.tiers]`
 
-## 目录
-
-1. **第一章：生态位与顶层取舍（Why Lunaria & Why Not Others?）**
-2. **第二章：实现技术栈与极速分发内核（Rust Stable + C99 `musttail` Kernel）**
-3. **第三章：类型系统、内存三驾马车与 Nim 级编译期 ARC 算法**
-4. **第四章：语法规范、Odin 级单趟解析器与 Luau 级槽位分配**
-5. **第五章：32 位定长字节码 ISA、寄存器重锚定与沙箱安全**
-6. **第六章：双宿主（Rust / Go）零拷贝绑定、Bytemuck 安全与 Shader 打包**
-7. **第七章：电池级标准库架构（`std.math / ui / gfx / data / runtime`）**
-8. **第八章：真实代码量评估、模块依赖拓扑与实施路线图**
-
----
-
-## 第一章：生态位与顶层取舍（Why & Why Not?）
-
-### 1.1 核心应用场景约束
-Lunaria 是一门**100% 纯正、正交的通用嵌入式编程语言**，但其底层原语专门为支撑下一代**高刷动态视觉客户端与数字化沙盘软件**而锻造：
-*   **120Hz 零卡顿渲染与物理动力学：** 驱动 Skia 渲染管线、无边界引力聚落光晕、二阶弹簧阻尼连线与出版级断行排版，严禁出现任何 GC 停顿（Stop-The-World Jank）。
-*   **iOS 合规的端侧 0.5ms 热编译与 AI 现切界面：** 支持客户端在运行期将 AI Agent 动态生成的源码（如临时透镜 Lens、现切弹窗 Widget、叙事推演节点）在 **0.5ms~1.5ms** 内编译为强类型字节码并挂载运行，不依赖 JIT（不申请 `PROT_EXEC` 内存），且具备编译期自愈诊断与关闭即零痕迹销毁的沙箱能力。
-*   **Rust / Go 双宿主物理内存直通：** 消除 FFI 封送（Marshaling）与 Go `cgo` 高频调用税，直接零拷贝读写 SQLite/图/向量混合数据库与 Skia 绘制指令流。
-
-### 1.2 为什么现有语言无法胜任？（Why Not Others?）
-
-| 现有方案 | 真实源码级瓶颈剖析（Why Not?） |
-| :--- | :--- |
-| **Roblox Luau / Lua 5.4** | **1. 动态标签税：** 寄存器为 16B `TValue`（含 `tt` 类型标签），每次算术与字段访问需做运行时类型分支检查，纯计算吞吐量受限。<br>**2. GC 与封送墙：** 依赖增量式 Mark-Sweep GC；内部 `LuaTable` 与 C/Rust/Go 结构体内存不兼容，向 Skia 传递数千顶点需逐个压栈转换。 |
-| **Dart (Flutter)** | **1. 运行时笨重且 iOS 无端侧动态编译：** Dart VM 携带庞大分代 GC，无法作为几百 KB 的静态库嵌入 Go/Rust；在 iOS 上仅支持静态机器码 AOT，无法在端侧以 0.5ms 编译 AI 动态生成的组件代码。<br>**2. 括号地狱：** 深度嵌套的 `children: [...]` 语法噪音高，增加人类阅读负担与 LLM Token 消耗。 |
-| **Wasm3 / WAMR (WebAssembly)** | **1. 缺乏端侧微秒级编译器：** 生成 Wasm 需携带庞大的 LLVM/Binaryen 工具链（数十 MB），无法在客户端内毫秒级编译。<br>**2. 64 位指针膨胀（Wasm3）：** Wasm3 在编译期将字节码展开为 64 位函数指针流 `[IM3Operation(8B)][imm...]`，代码体积膨胀 2~4 倍易冲刷 L1 Cache，且需复杂的 `m3_code.c` 页边界跳转管理。 |
-| **Nim / Zig / Nelua** | **编译后端过重：** 依赖 C 编译器或 LLVM 生成原生机器码，编译耗时以秒计，且产出的机器码无法在 iOS 客户端动态加载执行。 |
+1. **Tier 0 (Core Language & VM — `lunaria-handles`, `lunaria-vm`, `lunaria-syntax`, `lunaria-compiler`, plus layout-schema primitives in `lunaria-ffi`):**
+   - MUST remain self-contained and free of platform windowing, GPU, or widget dependencies. *(Note: `lunaria-ffi` currently straddles Tier 0 (`StructLayoutSchema`, `UniformPacking`, `c_abi` arena exports) and Tier 1 (`ui.rs` `taffy` bridge, scheduled for extraction into a standalone host crate per `[annex.v2]`).)*
+   - MUST require only a standard Rust Stable compiler (Edition 2024, MSRV 1.85) and a C99 compiler.
+   - MUST NOT allocate executable pages (`PROT_EXEC`) at runtime.
+2. **Tier 1 (Headless Host Bridges — `lunaria-stdlib`, `lunaria-ffi::ui`, and embedder crates):**
+   - Exposes host capabilities exclusively through `@host fn` registrations (`HostRegistry`) and shared `#[repr(C)]` memory buffers (`FrameArena`, `StructLayoutSchema`).
+   - MUST NOT embed opinionated UI widget hierarchies or visual themes inside Tier 0.
+3. **Tier 2 (Pure `.luna` Libraries & Applications):**
+   - Higher-level component frameworks, DSLs, and application state machines MUST layer atop Tier 0/1 in `.luna` source code without requiring custom VM opcodes.
 
 ---
 
-## 第二章：实现技术栈与极速分发内核（Implementation Stack）
+## 2. `.lbc` Version 3 Binary Format Standard `[lbc]`
 
-### 2.1 混合工程架构：98% Rust Stable + 2% C99 `musttail` 内核（带降级保护）
+### 2.1 Binary Stream Layout `[lbc.binary]`
 
-*   **主体工程（Rust Stable）：** 负责词法/语法分析、类型检查、CFG 与 ARC 借用消除 Pass、SlotMap 句柄池、Bumpalo 帧内存池、标准库以及 Rust/Go FFI 导出。
-*   **字节码分发内核（约 300 行 C99，`vm_dispatch.c`）：**
-    *   **Why C99 Shim on Stable Rust？** 经实测，Rust Stable（至 1.100+）尚未稳定开放 `#![feature(explicit_tail_calls)]`（`become` 关键字，报 E0554）；而普通 `loop { match op { ... } }` 仅有一个集中式间接跳转点，CPU 分支目标缓冲器（BTB）失效率高达 50%~80%。Zig 虽能生成同样的尾调用，但为 300 行代码引入一个未到 1.0、`build.zig` API 频繁破坏性变更的额外编译器，构建与长期维护性价比极低；且 C 与 Zig 最终走同一个 LLVM `musttail` IR 通道，机器码无任何差异。
-    *   **构建方式（`cc` crate）：** `build.rs` 调用 `cc` crate 自动探测系统 Clang / GCC 并编译 `vm_dispatch.c`，静态链接进 `lunaria-vm`。用户、Go 宿主工程、iOS Xcode 构建脚本与 GitHub Actions CI 均只需 `cargo build`，无需安装任何第三方语言工具链。
-    *   **分发实现：** 利用 `__attribute__((musttail))`（Clang / GCC 15+）使每条指令末尾生成独立的硬件间接跳转（ARM64 `br x16` / x86_64 `jmp rax`），将解释器吞吐量推升至 **15%~30% C**。Wasm3 的 `d_m3OpSig` / `M3_MUSTTAIL` 平台探测宏与 Luau 的 `LUAU_INSN_A/B/C/D` 解码宏可从现成 C/C++ 源码近乎原样复刻。
-    *   **Rust ↔ C 类型同步：** `VmContext`、`CallFrame` 等 `#[repr(C)]` 结构体由 `cbindgen` 生成 `vm_context.h` 供内核 `#include`，编译期杜绝字段偏移错位；LLDB / GDB / Xcode Instruments / `cargo flamegraph` 对 Rust↔C 混编的符号与 DWARF 行号支持最成熟。
-    *   **平台降级与栈溢出保护（源自 `Wasm3 m3_config_platforms.h:93`）：** 在不支持 `musttail` 的旧编译器（如部分旧版 MSVC）上，自动回退至 Computed Goto（`&&label` 跳转表）或带调用深度上限（`MAX_CALL_DEPTH = 256`）的 Switch 循环，绝不发生静默原生栈溢出。
+A valid `.lbc` v3 module byte stream MUST conform to the following sequential layout (minimum valid length: `24` bytes for 0 functions, 0 constants, 0 instructions, no optional sections, and 4-byte CRC32):
 
-### 2.2 虚拟机核心上下文与“寄存器重锚定铁律”（`VmContext`）
+| Offset | Field | Type / Encoding | Constraints & Description |
+| :--- | :--- | :--- | :--- |
+| `0..4` | `magic` | `u32 BE` | MUST equal `0x4C554E41` (ASCII `"LUNA"`). |
+| `4..6` | `version` | `u16 LE` | MUST equal `3` (`LBC_VERSION`). |
+| `6..8` | `flags` | `u16 LE` | Bitmask of `HAS_HOST_IMPORTS = 0x0001`, `HAS_DEBUG_INFO = 0x0002`. Bits `2..=15` MUST be `0`. |
+| `8..12` | `func_count` | `u32 LE` | Number of 8-byte `FunctionMeta` records ($N_f$). |
+| `12..16` | `const_count` | `u32 LE` | Number of 8-byte `u64` constant-pool entries ($N_c$). |
+| `16..20` | `code_count` | `u32 LE` | Number of 4-byte `Instruction` words ($N_i$). |
+| `20 .. +8*N_f` | `functions` | `FunctionMeta[N_f]` | Each record: `entry_pc: u32 LE`, `num_params: u8`, `max_stack_size: u8`, `pad: [u8; 2]` (`[0, 0]` on encode). |
+| `+8*N_c` | `constants` | `u64 LE [N_c]` | 64-bit integer words, IEEE 754 `f64` bit-patterns, `DropDesc` bitmask words, and word-packed string constants (`[lbc.str_const]`). |
+| `+4*N_i` | `code` | `u32 LE [N_i]` | Instruction stream indexed by word PC `0 .. N_i`. |
+| *(optional)* | `host_imports` | `HostImportsSection` | Present iff `(flags & 0x0001) != 0` (`[lbc.host_imports]`). |
+| *(optional)* | `debug_info` | `DebugInfoSection` | Present iff `(flags & 0x0002) != 0` (`[lbc.debug]`); omitted (`0` bytes) when built with `--strip`. |
+| `len-4 .. len` | `crc32` | `u32 LE` | IEEE 802.3 CRC32 (initial `0xFFFFFFFF`, reflected polynomial `0xEDB88320`, final XOR `0xFFFFFFFF`) computed over bytes `0 .. len-4`. |
 
-吸取 `Luau lvmexecute.cpp:33-50` 的核心教训：**任何外部调用或内部函数调用都可能导致寄存器栈 `realloc` 或窗口移动，跨调用缓存裸指针必将导致悬垂指针崩溃！**
+### 2.2 Constant-Pool String Packing & Optional Sections `[lbc.sections]`
 
-```rust
-pub type HostFn = unsafe extern "C" fn(ctx: *mut VmContext, base_offset: u32) -> u32;
+1. **Word-Packed String Constants (`[lbc.str_const]`):**
+   - String literals referenced by `OP_LOAD_STR(A, D)` are stored directly inside the `constants` (`u64 LE [N_c]`) array starting at index `D` (not in `host_imports`):
+     - `constants[D]`: `byte_len as u64` ($L$).
+     - `constants[D + 1 .. D + 1 + ceil(L / 8)]`: UTF-8 payload bytes packed in 8-byte little-endian `u64` chunks, with any trailing unused bytes in the final `u64` word padded with `0x00`.
+   - `DecodeModule` decodes `constants` as raw `u64` words without interpreting string boundaries. Bounds checking (`D + 1 + ceil(L / 8) <= consts_len`), UTF-8 validation (`STATUS_TRAP_OOB` on invalid UTF-8), and `ARC_KIND_STRING` `ArcBytes` allocation (`[0, 0]` when `L == 0`; `STATUS_TRAP_OOM` on heap cap overflow) MUST occur dynamically when `OP_LOAD_STR` executes.
+2. **`HostImportsSection` (`[lbc.host_imports]`):**
+   - Encoded as `StringVecU32`: `count: u32 LE` ($N_h$), followed by $N_h$ entries each consisting of `byte_len: u32 LE` followed by `byte_len` valid UTF-8 bytes naming an imported `@host fn` symbol indexed by `D` in `OP_CALL_HOST(A, D)`.
+3. **`DebugInfoSection` (`[lbc.debug]`):**
+   - `files`: `StringVecU32` (`count: u32 LE`, followed by `count` entries of `byte_len: u32 LE` + UTF-8 bytes).
+   - `func_names`: `StringVecU32` (`count: u32 LE`, followed by `count` entries of `byte_len: u32 LE` + UTF-8 bytes).
+   - `line_count: uleb32` ($N_L$, unsigned 32-bit LEB128 of at most 5 bytes where the 5th byte MUST NOT overflow `u32`), followed by $N_L$ delta-compressed `LineEntry` triples initialized with `prev_pc: u32 = 0` and `prev_line: i64 = 0`:
+     1. `pc_delta: uleb32` $\rightarrow$ `pc = prev_pc.checked_add(pc_delta)` (MUST fail with `DecodeError::UnexpectedEof` on `u32` overflow).
+     2. `file_id: uleb32` $\rightarrow$ file table index (validated in `[lbc.decode.algo]` step 13).
+     3. `line_zigzag: uleb32` $\rightarrow$ `line_delta = (((line_zigzag >> 1) as i32) ^ -((line_zigzag & 1) as i32)) as i64`; `next_line = prev_line + line_delta`. If `next_line < 0` or `next_line > u32::MAX as i64`, decoding MUST fail with `DecodeError::UnexpectedEof`.
+     4. Set `prev_pc = pc`, `prev_line = next_line`.
 
-#[repr(C)]
-pub struct CallFrame {
-    pub func_id: u32,
-    pub base_offset: u32,   // 仅保存相对 regs_base 的索引偏移，绝不存裸指针！
-    pub saved_pc: u32,      // 相对 code_base 的指令索引
-    pub ret_reg: u8,
-}
+### 2.3 Algorithm: `DecodeModule(bytes)` `[lbc.decode.algo]`
 
-#[repr(C)]
-pub struct VmContext {
-    pub code_base: *const u32,       // 32位紧凑字节码数组首地址
-    pub pc_idx: u32,                 // 当前指令索引
-    pub regs_base: *mut u64,         // 寄存器栈首地址（默认预分配 4096 槽位 = 32KB）
-    pub regs_cap: u32,               // 寄存器栈总容量
-    pub base_offset: u32,            // 当前活跃栈帧的滑动窗口偏移（base = regs_base + base_offset）
-    pub fuel: i32,                   // 循环回边剩余燃料（每经过一次 JMP_BACK 扣 1）
-    pub status: u32,                 // 0=OK, 1=YIELDED, 2=TRAP_FUEL, 3=TRAP_OOB, 4=TRAP_OOM
-    pub host_fns: *const HostFn,     // O(1) 宿主函数表
-    pub arc_heap: *mut ArcHeap,      // 非原子 u32 ARC 堆与 SlotMap 弱引用池
-    pub frame_arena: *mut FrameArena,// 向下 Bump 的帧级线性内存池
-}
+A conforming decoder (`Module::decode`) MUST execute the following validation steps in exact precedence order:
+
+1. If `bytes.len() < 24`, fail with `DecodeError::UnexpectedEof`.
+2. Split `bytes` at `bytes.len() - 4` into `(payload, crc_bytes)`. Let `expected_crc = u32::from_le_bytes(crc_bytes)` and `actual_crc = crc32(payload)`.
+3. If `expected_crc != actual_crc`:
+   1. Let `magic = u32::from_be_bytes(payload[0..4])`. If `magic != 0x4C554E41`, fail with `DecodeError::InvalidMagic(magic)`.
+   2. Let `ver = u16::from_le_bytes(payload[4..6])`. If `ver != 3`, fail with `DecodeError::UnsupportedVersion(ver)`.
+   3. Fail with `DecodeError::ChecksumMismatch { expected: expected_crc, actual: actual_crc }`.
+4. Read `magic` (`u32 BE`); if `!= 0x4C554E41`, fail with `InvalidMagic`.
+5. Read `version` (`u16 LE`); if `!= 3`, fail with `UnsupportedVersion`.
+6. Read `flags` (`u16 LE`); if `(flags & !0x0003) != 0`, fail with `UnexpectedEof`.
+7. Read `func_count`, `const_count`, `code_count` (`u32 LE`). Verify via checked arithmetic that `8 * func_count + 8 * const_count + 4 * code_count` does not exceed remaining `payload` bytes; otherwise fail with `UnexpectedEof`.
+8. Decode `functions`, `constants`, and `code`.
+9. If `(flags & 0x0001) != 0`, decode `HostImportsSection` (failing with `UnexpectedEof` on truncated bounds or invalid UTF-8).
+10. If `(flags & 0x0002) != 0`, decode `DebugInfoSection` (`[lbc.debug]`, failing with `UnexpectedEof` on truncated bounds, invalid UTF-8, `uleb32` overflow, `pc` overflow, or `next_line` outside `0..=u32::MAX`).
+11. If unread bytes remain in `payload`, fail with `DecodeError::TrailingBytes`.
+12. For each function index `fn_index` in `0 .. functions.len()`:
+    1. If `(functions[fn_index].entry_pc as usize) >= code.len()`, fail with `DecodeError::InvalidFunctionEntryPc { fn_index, entry_pc, code_len: code.len() }` (note: when `code.len() == 0`, any non-empty `functions` table unconditionally fails this check).
+13. If `debug_info` is present, for each `line_index` in `0 .. line_table.len()`:
+    1. If `(line_table[line_index].file_id as usize) >= files.len()`, fail with `DecodeError::InvalidDebugFileId { line_index, file_id, files_len: files.len() }`.
+14. Return decoded `Module`.
+
+---
+
+## 3. Virtual Machine Architecture, Calling Convention & 32-Bit ISA `[isa]`
+
+### 3.1 Execution State, Defaults & Trap Cleanup `[isa.state]`
+
+1. **Status Codes (`VmStatus` / `uint32_t`):**
+   - `STATUS_OK = 0`
+   - `STATUS_TRAP_FUEL = 2`
+   - `STATUS_TRAP_OOB = 3`
+   - `STATUS_TRAP_OOM = 4`
+2. **Architectural Limits & Defaults (`VmConfig`):**
+   - Virtual register window per frame: 8-bit index `0..=255` (`u64` per register slot).
+   - `DEFAULT_REGS_CAP = 4096` slots (`32 KiB`).
+   - `MAX_CALL_DEPTH = 256` (`CallFrame` size = `16` bytes: `func_id: u32`, `base_offset: u32`, `saved_pc: u32`, `ret_reg: u8`, `_pad: [u8; 3]`).
+   - `DEFAULT_CTX_CAP = 256` slots (auxiliary `u64` stack `ctx_stack`).
+   - `DEFAULT_FUEL = 1_000_000` in embedded `VmConfig::default()`; overridden to `u64::MAX` in `lunac run` unless `--fuel <n>` is passed.
+   - `max_heap_bytes = 64 MiB` (`67_108_864` bytes) in `VmConfig::default()` (`usize::MAX` in standalone `ArcHeap::new()`).
+3. **Entry Validation:** Prior to entering `lunaria_vm_run`, if `ctx == NULL`, `code_base == NULL`, `regs_base == NULL`, `pc_idx >= code_len`, or `base_offset >= regs_cap`, the kernel MUST set `ctx->status = STATUS_TRAP_OOB` and return `STATUS_TRAP_OOB`.
+4. **Trap Recovery & Stack-Trace Preservation (`Vm::exec_kernel`):** When `lunaria_vm_run` exits with `status != STATUS_OK`, the safe Rust `Vm` wrapper (`clear_trap_state`) MUST release all live allocations in `ArcHeap` (`live_count == 0`, `allocated_bytes == 0`), zero `regs` and `ctx_stack`, and reset `ctx_len = 0`, while **preserving** `pc_idx`, `base_offset`, `frame_count`, and `frames` so cold-path `Vm::stack_trace()` can reconstruct the faulting call stack.
+
+### 3.2 Calling & Multi-Slot Return Convention `[isa.abi]`
+
+1. **Parameter Passing:** Flattened word slots of all function parameters occupy contiguous registers `r0 .. r_{S - 1}` at the base of the callee's sliding window (`FunctionMeta.num_params = S`).
+2. **Module Entry Thunk:** When an entry `main` function exists at `main_idx > 0`, `functions[0]` at `pc = 0` is a 2-instruction synthetic thunk (`max_stack_size = 1`): `OP_CALL(win_off = 1, func_id = main_idx, ret_reg = 0)` followed by `OP_HALT` (placing `main`'s first return slot into global register `r0`).
+3. **Multi-Slot VM Function Returns (`OP_CALL` / `OP_RET` / `OP_CTX_PUSH` / `OP_CTX_POP`):**
+   - Because `OP_RET(A)` transfers exactly 1 register slot (`base[A]` $\rightarrow$ caller `base[ret_reg]`), functions returning $K > 1$ flattened slots (`LunaStr`, multi-slot value `struct`, or `?T`) MUST pass slots `1 .. K-1` via `ctx_stack`:
+     - **Callee Epilogue:** Push extra return slots in **reverse order** (`for i in (1..K).rev() { OP_CTX_PUSH(slot_reg[i]) }`), then execute `OP_RET(slot_reg[0])`.
+     - **Caller Continuation:** Immediately following `OP_CALL(win_off, func_id, ret_reg_0)`, execute `OP_CTX_POP(ret_reg[i])` in **forward order** for `i in 1..K`.
+   - Functions returning `unit` (`0` logical slots) return `0u64` in a scratch slot via `OP_RET`.
+4. **Host Function Window Convention (`OP_CALL_HOST(A, D)`):**
+   - `HostCall` operates on `window = &mut regs[base_offset + A ..]`.
+   - Parameters are read at their cumulative flattened slot offsets (`slot_offset = sum of slot widths of preceding parameters`; e.g., for `(a: str, b: str)`, `a` occupies `window[0..=1]` and `b` occupies `window[2..=3]`).
+   - 1-slot scalar returns write `window[0]`; 2-slot `str` returns (`HostCall::ret_str`) write `(ptr, byte_len)` directly to `window[0..=1]` (never `ctx_stack`).
+
+### 3.3 Instruction Word Formats & Multi-Word Protocols `[isa.encoding]`
+
+```text
+ABC : [ C: u8 (31..24) | B: u8 (23..16) | A: u8 (15..8) | Op: u8 (7..0) ]
+AD  : [        D / SD: u16 / i16 (31..16) | A: u8 (15..8) | Op: u8 (7..0) ]
+E   : [                E: i24 (31..8)                     | Op: u8 (7..0) ]
 ```
 
-**内核编写铁律（The Re-anchoring Rule）：**
-在 C99 分发内核中，`pc`（`*const u32`）、`base`（`*mut u64`）和 `fuel`（`i32`）作为 `musttail` 函数的寄存器参数传递以驻留物理 CPU 寄存器；但**在每一条 `CALL`、`CALL_CLOSURE`、`CALL_INTERFACE`、`CALL_HOST` 指令执行前后**，必须执行保存与重锚定：
+- **Fuel-First Ordering Rule:** Every opcode with non-zero fuel cost (`OP_JMP_BACK`, `OP_CALL`, `OP_CALL_HOST`, `OP_ARC_ALLOC`, `OP_STR_CONCAT`, `OP_STR_SLICE`, and per-step `OP_MAP_FIND`) MUST deduct fuel **before** validating register/table/heap bounds; if `fuel < cost`, `fuel` becomes `0` and execution exits immediately with `STATUS_TRAP_FUEL`.
+- **Register Bounds Rule:** Every register operand `r` (or span `r .. r + width`) accessed in active window `base` MUST satisfy `r + width <= regs_left` (`regs_cap - base_offset`), else `STATUS_TRAP_OOB`. *(Exception: `OP_CALL` does not validate `C = ret_reg` at call time; `OP_RET` validates `caller_frame.base_offset + caller_frame.ret_reg < regs_cap` upon return.)*
+- **Auxiliary Word Protocol A — `DECODE_DROP_MASKS(has_aux)` (`OP_ARC_ALLOC`, `OP_ARRAY_NEW`):**
+  - `DROP_MASK_NONE = 0xFFFF` (reserving `0xFFFF` as sentinel; mask constant-pool indices MUST be $\le 65534$).
+  - If `has_aux == 0`: `arc_mask = 0`, `str_mask = 0`, `next_pc = pc + 1`.
+  - If `has_aux != 0`: verify `pc + 1 < code_end` (`TRAP_OOB`), read `aux = pc[1]`, `aci = aux & 0xFFFF`, `sci = aux >> 16`. Resolve each non-`0xFFFF` index against `consts_base` (`TRAP_OOB` if `>= consts_len`), and set `next_pc = pc + 2`.
+- **Auxiliary Word Protocol B — `ARRAY_ACCESS` (`OP_ARRAY_LOAD`, `OP_ARRAY_STORE`):**
+  - Always **2 words** (`next_pc = pc + 2`). `pc[0]` (`ABC`): `A` = transfer register base, `B` = collection register, `C` = index register. `pc[1]` (`ABC`): `A` = `width` (`TRAP_OOB` if `0`), `B` = `offset`, `C` = `is_slice`.
+  - If `is_slice == 0`, `base[B]` holds an `ArcArray*` (or `0` representing an empty `len = 0` array; `TRAP_OOB` if non-null with `kind != ARC_KIND_ARRAY`).
+  - If `is_slice != 0`, `base[B..B+1]` holds a 2-slot slice view: `base[B]` = `ArcArray*` (or `0`) and `base[B+1]` = `((start as u64) << 32) | (len as u64)`, requiring `start <= arr.len && len <= arr.len - start` (`TRAP_OOB`).
+  - Traps with `STATUS_TRAP_OOB` if `(uint64_t)base[C] >= len` or `offset + width > arr.elem_width`.
+- **Auxiliary Word Protocol C — `OP_MAP_FIND`:**
+  - Always **2 words** (`next_pc = pc + 2`). `pc[0]` (`ABC`): `A` = result register, `B` = backing `ArcArray*` register (`0` permitted as empty map), `C` = key register (`1` slot, or `2` slots if `str_key`). `pc[1]`: `str_key = (LUNARIA_INSN_A(pc[1]) != 0)`.
+  - Traps `STATUS_TRAP_OOB` if `base[B] != 0` has `kind != ARC_KIND_ARRAY` or `len > 0 && elem_width < 1 + str_key`. Charges `1` fuel per entry inspected; writes matching `0 .. len-1` index or `UINT64_MAX` on miss to `base[A]`.
 
-```c
-// 调用前保存索引：
-ctx->pc_idx = (uint32_t)(pc - ctx->code_base);
-ctx->base_offset = (uint32_t)(base - ctx->regs_base);
-uint32_t status = ctx->host_fns[fn_id](ctx, ctx->base_offset + call_reg_a);
-if (M3_UNLIKELY(status != STATUS_OK)) return status; // 5ns 极速协程挂起 (Yield) 或 Trap
-// 调用后强制重锚定（防止宿主回调或协程切换期间 regs_base 发生扩容搬家）：
-base = ctx->regs_base + ctx->base_offset;
-pc   = ctx->code_base + ctx->pc_idx;
-```
+### 3.4 Normative LBC v3 Opcode Table `[isa.opcodes]`
 
----
+| Hex | Opcode | Fmt | Words | Fuel | Operational Semantics (`base` = current frame window) |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| `0x00` | `OP_NOP` | — | 1 | 0 | No operation; `pc += 1`. |
+| `0x01` | `OP_HALT` | — | 1 | 0 | Commit state (`pc + 1`) and exit VM with `STATUS_OK`. |
+| `0x02` | `OP_MOV` | `ABC` | 1 | 0 | `base[A] = base[B]`. |
+| `0x03` | `OP_LOAD_IMM` | `AD` | 1 | 0 | `base[A] = (uint64_t)(int64_t)SD`. |
+| `0x04` | `OP_LOAD_CONST` | `AD` | 1 | 0 | `base[A] = consts_base[D]` (`TRAP_OOB` if `D >= consts_len`). |
+| `0x05` | `OP_ADD_I64` | `ABC` | 1 | 0 | `base[A] = base[B] + base[C]` (wrapping `u64`). |
+| `0x06` | `OP_SUB_I64` | `ABC` | 1 | 0 | `base[A] = base[B] - base[C]` (wrapping `u64`). |
+| `0x07` | `OP_MUL_I64` | `ABC` | 1 | 0 | `base[A] = base[B] * base[C]` (wrapping `u64`). |
+| `0x08` | `OP_DIV_I64` | `ABC` | 1 | 0 | Signed `i64` division: `TRAP_OOB` if `rhs == 0`; `INT64_MIN` if `INT64_MIN / -1`; else `lhs / rhs`. |
+| `0x09` | `OP_ADD_F64` | `ABC` | 1 | 0 | IEEE 754 `f64` addition of bit-patterns in `base[B]`, `base[C]`. |
+| `0x0A` | `OP_SUB_F64` | `ABC` | 1 | 0 | IEEE 754 `f64` subtraction. |
+| `0x0B` | `OP_MUL_F64` | `ABC` | 1 | 0 | IEEE 754 `f64` multiplication. |
+| `0x0C` | `OP_DIV_F64` | `ABC` | 1 | 0 | IEEE 754 `f64` division. |
+| `0x0D` | `OP_CMP_EQ` | `ABC` | 1 | 0 | `base[A] = (base[B] == base[C]) ? 1 : 0`. |
+| `0x0E` | `OP_CMP_LT_I64` | `ABC` | 1 | 0 | `base[A] = ((int64_t)base[B] < (int64_t)base[C]) ? 1 : 0`. |
+| `0x0F` | `OP_CMP_LE_I64` | `ABC` | 1 | 0 | `base[A] = ((int64_t)base[B] <= (int64_t)base[C]) ? 1 : 0`. |
+| `0x10` | `OP_JMP` | `E` | 1 | 0 | `pc = pc + E` (`TRAP_OOB` if target outside `0..code_len`). |
+| `0x11` | `OP_JMP_IF` | `AD` | 1 | 0 | If `base[A] != 0`, `pc = pc + SD` (bounds-checked); else `pc += 1`. |
+| `0x12` | `OP_JMP_IF_NOT` | `AD` | 1 | 0 | If `base[A] == 0`, `pc = pc + SD` (bounds-checked); else `pc += 1`. |
+| `0x13` | `OP_JMP_BACK` | `E` | 1 | `max(-E, 1)` | Charge `(E < 0) ? -E : 1` fuel, then `pc = pc + E` (bounds-checked). |
+| `0x14` | `OP_CALL` | `ABC` | 1 | `4` | Charge `4` fuel; trap `TRAP_OOB` if `B >= func_table_len`, `frame_count >= frames_cap`, `frame_count >= 256`, `A + entry.max_stack_size > regs_left`, or `entry.entry_pc >= code_len`; push `CallFrame(ret_reg = C)`, slide `base_offset += A`, jump to `entry_pc`. |
+| `0x15` | `OP_RET` | `ABC` | 1 | 0 | Let `v = base[A]`. If `frame_count == 0`, set `base[0] = v` and exit `STATUS_OK`; else pop `CallFrame`, trap `TRAP_OOB` if `frame.base_offset + frame.ret_reg >= regs_cap`, restore `base_offset`, set `base[frame.ret_reg] = v`, jump to `saved_pc`. |
+| `0x16` | `OP_CALL_HOST` | `AD` | 1 | `6` | Invoke `host_fns[D]` at window `base_offset + A` per `[isa.call_host]`. |
+| `0x18` | `OP_CTX_PUSH` | `ABC` | 1 | 0 | Push `base[A]` onto `ctx_stack` (`TRAP_OOM` if `ctx_len >= ctx_cap`). |
+| `0x19` | `OP_CTX_POP` | `ABC` | 1 | 0 | Pop top of `ctx_stack` into `base[A]` (`TRAP_OOB` if `ctx_len == 0`). |
+| `0x1A` | `OP_ARC_ALLOC` | `ABC` | 1 or 2 | `17` | Charge `17` fuel; allocate zeroed `ArcBytes` (`kind = ARC_KIND_BYTES (0)`) of `base[B]` bytes with `DECODE_DROP_MASKS(C != 0)` (`TRAP_OOM` if heap/drop-desc cap exceeded); store pointer in `base[A]`. |
+| `0x21` | `OP_ADD_I64_IMM` | `ABC` | 1 | 0 | `base[A] = base[B] + (uint64_t)(int64_t)(int8_t)C`. |
+| `0x25` | `OP_MOV2` | `ABC` | 1 | 0 | Overlap-safe 2-slot copy: `(base[A], base[A+1]) = (base[B], base[B+1])`. |
+| `0x26` | `OP_REM_I64` | `ABC` | 1 | 0 | Signed `i64` remainder: `TRAP_OOB` if `rhs == 0`; `0` if `INT64_MIN % -1`; else `lhs % rhs`. |
+| `0x27` | `OP_BIT_AND` | `ABC` | 1 | 0 | `base[A] = base[B] & base[C]`. |
+| `0x28` | `OP_BIT_OR` | `ABC` | 1 | 0 | `base[A] = base[B] \| base[C]`. |
+| `0x29` | `OP_BIT_XOR` | `ABC` | 1 | 0 | `base[A] = base[B] ^ base[C]`. |
+| `0x2A` | `OP_SHL` | `ABC` | 1 | 0 | `base[A] = base[B] << (base[C] & 63)`. |
+| `0x2B` | `OP_SHR` | `ABC` | 1 | 0 | Sign-extending arithmetic right shift by `base[C] & 63`. |
+| `0x2C` | `OP_LOAD_FIELD` | `ABC` | 1 | 0 | Read 8-byte slot `C` from `ArcBytes` at `base[B]` into `base[A]` (`TRAP_OOB` if `base[B] == 0`, `kind ∉ {BYTES (0), STRUCT (1)}`, or `(C + 1) * 8 > byte_len`). |
+| `0x2D` | `OP_STORE_FIELD` | `ABC` | 1 | 0 | Write `base[A]` into 8-byte slot `C` of `ArcBytes` at `base[B]` (`TRAP_OOB` under same conditions as `OP_LOAD_FIELD`). |
+| `0x2E` | `OP_ARRAY_NEW` | `ABC` | 1 or 2 | 0 | Trap `TRAP_OOB` if `B == 0`; allocate empty `ArcArray` (`elem_width = B`) with `DECODE_DROP_MASKS(C != 0)` into `base[A]` (`TRAP_OOM` on cap overflow). |
+| `0x2F` | `OP_ARRAY_LOAD` | `ABC`+aux | 2 | 0 | Copy `width` slots from array/slice `B` at `base[C]` (+`offset`) to `base[A..A+width]` (`ARRAY_ACCESS`). |
+| `0x30` | `OP_ARRAY_STORE` | `ABC`+aux | 2 | 0 | Copy `width` slots from `base[A..A+width]` into array/slice `B` at `base[C]` (+`offset`) (`ARRAY_ACCESS`). |
+| `0x31` | `OP_ARRAY_LEN` | `ABC` | 1 | 0 | Write length (`0` if handle is `0`) of `ArcArray` (`C == 0`) or 2-slot slice (`C != 0`) at `B` into `base[A]`. |
+| `0x33` | `OP_ARRAY_PUSH` | `ABC` | 1 | 0 | Trap `TRAP_OOB` if `C == 0` or `base[A]` is non-null non-array; if `base[A] == 0`, lazily allocate POD `ArcArray` (`elem_width = C`, masks `0`); append `base[B..B+C]` (`TRAP_OOM` on cap overflow or width mismatch). |
+| `0x34` | `OP_LOAD_STR` | `AD` | 1 | 0 | Unpack word-packed UTF-8 string at `constants[D..]` (`[lbc.str_const]`) into 2-slot `LunaStr` at `base[A..A+1]` (`TRAP_OOB` on OOB/bad UTF-8; `TRAP_OOM` on heap cap). |
+| `0x35` | `OP_CMP_EQ_STR` | `ABC` | 1 | 0 | Byte-compare 2-slot `LunaStr` at `B..B+1` and `C..C+1`; write `1` or `0` to `base[A]`. |
+| `0x36` | `OP_CMP_EQ_F64` | `ABC` | 1 | 0 | IEEE 754 `==` on `base[B]` and `base[C]`; write `1` or `0` to `base[A]`. |
+| `0x37` | `OP_CMP_LT_F64` | `ABC` | 1 | 0 | IEEE 754 `<` on `base[B]` and `base[C]`; write `1` or `0` to `base[A]`. |
+| `0x38` | `OP_CMP_LE_F64` | `ABC` | 1 | 0 | IEEE 754 `<=` on `base[B]` and `base[C]`; write `1` or `0` to `base[A]`. |
+| `0x39` | `OP_MAP_FIND` | `ABC`+aux | 2 | `1 / step` | Linear scan of entries in `ArcArray` `B` for key `C` (Protocol C); write index or `UINT64_MAX` to `base[A]`. |
+| `0x52` | `OP_RETAIN` | `ABC` | 1 | 0 | Increment `ArcHeader.rc` at `base[A]` (no-op if `0` or `IMMORTAL`; sets `IMMORTAL` at `UINT32_MAX`). |
+| `0x53` | `OP_RELEASE` | `ABC` | 1 | 0 | Decrement `ArcHeader.rc` at `base[A]`; if `rc` reaches `0`, run `ArcDropObject` (`[mem.arc.drop]`). |
+| `0x58` | `OP_CAST` | `ABC` | 1 | 0 | Convert `base[B]` by `CastKind` `C` (`[isa.cast]`, `TRAP_OOB` if `C > 8`) into `base[A]`. |
+| `0x59` | `OP_STR_RETAIN` | `ABC` | 1 | 0 | Verify `A + 1 < regs_left`; retain `ArcHeader*` in `base[A]`. |
+| `0x5A` | `OP_STR_RELEASE` | `ABC` | 1 | 0 | Verify `A + 1 < regs_left`; release `ArcHeader*` in `base[A]`. |
+| `0x5B` | `OP_STR_LEN` | `ABC` | 1 | 0 | Verify `B + 1 < regs_left`; `base[A] = base[B + 1]`. |
+| `0x5C` | `OP_STR_CONCAT` | `ABC` | 1 | `54` | Charge `54` fuel; concatenate `LunaStr` `B..B+1` and `C..C+1` into `A..A+1` (`TRAP_OOM` on cap overflow). |
+| `0x5D` | `OP_STR_SLICE` | `ABC` | 1 | `21` | Charge `21` fuel; slice `LunaStr` `B..B+1` over `[base[C], base[C+1])` into `A..A+1` (`TRAP_OOB` on bad bounds or non-UTF-8 boundary; `TRAP_OOM` on cap). |
 
-## 第三章：类型系统、内存三驾马车与 Nim 级编译期 ARC 算法
+#### `OP_CAST` Conversion Sub-Kinds (`C = 0..=8`) `[isa.cast]`
+- `0` (`CAST_I64_TO_F64`): `(double)(int64_t)raw` stored as 64-bit IEEE 754 `f64` bits.
+- `1` (`CAST_U64_TO_F64`): `(double)(uint64_t)raw` stored as `f64` bits.
+- `2` (`CAST_F64_TO_I64`): `NaN -> 0`; `>= 2^63 -> INT64_MAX`; `<= -2^63 -> INT64_MIN`; else `(uint64_t)(int64_t)d`.
+- `3` (`CAST_F64_TO_U64`): `NaN` or `<= 0.0 -> 0`; `>= 2^64 -> UINT64_MAX`; else `(uint64_t)d`.
+- `4` (`CAST_TRUNC_I32`): **Sign-extends** low 32 bits to 64 bits: `(uint64_t)(int64_t)(int32_t)(uint32_t)raw`.
+- `5` (`CAST_TRUNC_U8`): Zero-extends low 8 bits: `raw & 0xFFu`.
+- `6` (`CAST_F64_TO_F32`): Rounds `f64 -> f32 -> f64` (`f64_to_bits((double)(float)bits_to_f64(raw))`), storing a **64-bit `f64` bit-pattern**.
+- `7` (`CAST_INT_TO_BOOL`): `(raw != 0) ? 1u : 0u`.
+- `8` (`CAST_F64_TO_BOOL`): `(d == d && d != 0.0) ? 1u : 0u`.
 
-### 3.1 定义时一锤定音：值类型（`struct`）vs 引用类型（`ref struct`）
+### 3.5 Algorithm: `ExecuteCallHost` & Trampoline Re-Anchoring `[isa.call_host]`
 
-彻底废除裸指针语法（无 `*T`、无 `&x`），在定义类型时锁定物理内存归属：
-1.  **栈/内联纯值类型（Value Types）：** 基础数值、`struct`、代数枚举 `enum`、切片视图 `[]T`（16B: `{ptr, len}`）、短字符串 `str`（14B SSO）、资源/弱引用句柄 `RID` / `weak ?T`（8B `KeyData`）。永远分配在寄存器栈或直接按字节内联在父结构中，`#[repr(C)]` 严格对齐，**0 堆分配、0 ARC 开销**。
-2.  **受管堆引用类型（Reference Types）：** `ref struct`、动态数组 `[..]T`、哈希表 `[K]V`、长字符串（`>14B`）、有捕获闭包。实体分配在非原子 ARC 堆或 `Frame Arena` 上。
+`OP_CALL_HOST(A, D)` MUST execute:
 
-### 3.2 编译期 ARC 算法：完整移植 Nim `injectdestructors.nim` 四大核心法则
-
-根据对 Nim 编译器 `compiler/injectdestructors.nim` 的源码级剖析，Lunaria 之所以能消除 **70% 以上的引用计数操作**，并非仅靠 `let` 关键字本身，而是靠在 **AST $\rightarrow$ CFG（控制流图）** 上运行的四个精确的数据流重写规则（约 1500 行 Rust 代码，且在 Phase 1/2 中**不混入** Koka Perceus 复杂的 Reuse Analysis）：
-
-#### 法则 1：首次写入免析构快路径（`nfFirstWrite` —— 源自 `injectdestructors.nim:331`）
-在普通 ARC 赋值 `dest = src` 中，默认需生成 `RC_DEC(dest); dest = src` 以释放 `dest` 原先持有的旧对象。
-*   **DFA 优化：** 编译器在 CFG 上追踪每个局部变量与字段的写入状态。若当前赋值是变量声明（`IsDecl`）、返回值槽位写入（`IsReturn`），或不在循环条件内的首次写入（`isFirstWrite(dest)`），编译器 100% 确知 `dest` 内无旧对象，直接发射单条 **`MOV dest, src`（`FastAsgn`）**，**彻底省去对旧值的 `RC_DEC` 与判空分支**！
-
-#### 法则 2：60 行 CFG 后向可达性搜索与自动转 Move（`isLastReadImpl` —— 源自 `injectdestructors.nim:115-179`）
-当变量 `z` 出现在赋值右侧 `x = z` 或作为参数传给消费函数 `consume(z)` 时，编译器判断此次读取是否为 `z` 在全生命周期中的**最后一次读取（Last Read）**：
-*   **算法精确逻辑：**
-    1. 构建当前函数作用域的线性化 CFG 节点数组 `g`（节点类型仅 5 种：`Use(var)`, `Def(var)`, `Goto(rel)`, `Fork(rel)`, `Loop(back_rel)`）。
-    2. 从当前使用点 `pc = j + 1` 开始，利用工作栈 `pcs` 与已访问集合 `marked` 深度遍历所有可达路径（遇到 `Fork` 则将两个分支压栈；遇到 `Loop` 回边则跳回循环头重扫一次以确认循环下一轮是否还会读 `z`）。
-    3. 在任一路径上：若先遇到对 `z`（或与 `z` 存在别名可能 `aliases != No`）的 **`Use`**，则立即返回 `false`（不是最后一次读取，必须生成 `RC_INC` 拷贝）；若先遇到对 `z` 的完整重新赋值 **`Def`** 或函数终点，则该分支安全。
-*   **重写收益：** 一旦 `isLastReadImpl(z)` 返回 `true`，编译器直接将拷贝重写为 **所有权转移（Sink / Move）**：
-    *   若 `z` 在所有分支上均死绝：直接 `MOV x, z`，**不生成 `RC_INC(z)`，且将 `z` 从作用域末尾的析构列表中直接划掉（省掉一对 `RC_INC` + `RC_DEC`）**！
-    *   若 `z` 仅在某条条件分支内被 Move：生成 `MOV x, z; LOAD_IMM z, 0`（对应 Nim 的 `=wasMoved(z)` 将原寄存器置空，作用域末尾的 `RC_DEC` 遇到 `0` 自动跳过）。
-
-#### 法则 3：不可变游标借用（`isCursor` —— 源自 `injectdestructors.nim:1490`）
-*   对于 `let` 不可变局部变量或默认不可变的函数形参，若其仅用于读取字段或向下传递给非消费（Non-Sink）子函数，且在存活期内其源位置不会被覆盖，编译器将其标记为 **`Cursor`（借用游标）**。
-*   对 `Cursor` 变量的赋值与传参**完全等同于裸指针位拷贝（`FastAsgn`）**，进入时不执行 `RC_INC`，离开作用域时**不注册到 `s.final` 析构列表（不执行 `RC_DEC`）**！
-
-#### 法则 4：逆序作用域收尾与 `!T` 早退析构（`processScope` —— 源自 `injectdestructors.nim:733`）
-*   每个词法作用域维护一个存活 ARC 变量栈 `s.final`。当作用域正常结束、或遇到 `return`、或遇到 `try expr` 错误早退分支时，编译器按**构造相反的顺序（Countdown 逆序）**发射 `RC_DEC` 指令序列。
-
-### 3.3 `RID` 与 `weak ?T` 的位级统一：SlotMap 奇偶版本号机制
-
-遵循 `slotmap/src/basic.rs:14-30` 与 `lib.rs:246-295` 的真实工业级实现，Lunaria **不维护笨重的外部哈希侧表**，而是将 **宿主美术资源句柄（`RID`）** 与 **ARC 弱引用（`weak ?T`）** 统一为同一个 300 行零依赖的 `SlotMap` 数据结构：
-
-```rust
-union SlotUnion<T> {
-    value: ManuallyDrop<T>, // 占用时存放 *mut ObjHeader 或宿主资源指针
-    next_free: u32,         // 空闲时存放 Free List 下一槽位索引
-}
-
-pub struct Slot<T> {
-    u: SlotUnion<T>,
-    pub version: u32,       // 核心机密：偶数 = 空闲槽位；奇数 = 占用槽位！
-}
-
-/// 装在 Lunaria 64位寄存器中的句柄编码（NonZeroU64）
-/// 高 32 位为 version (奇数 >= 1)，低 32 位为 slot index
-#[repr(transparent)]
-pub struct HandleKey(pub NonZeroU64);
-```
-
-*   **为什么奇偶版本号极其精妙？**
-    1. **分配槽位时：** `occupied_ver = slot.version | 1`（确保必为奇数），组合成 `u64` 句柄 `(u64::from(occupied_ver) << 32) | u64::from(idx)`。
-    2. **当 ARC 对象 `rc == 0` 销毁或资源释放时：** 对象内存**当场 100% 释放回堆中**！同时仅需对关联槽位执行：`slot.version = slot.version.wrapping_add(1)`（奇数变为偶数！）并将 `idx` 头插回 `free_head`。
-    3. **解包 `if weak_ref |val| then`（`WEAK_UPGRADE` 指令）时：**
-       直接用低 32 位 `idx` 查数组，只需一次 32 位整数比较：`slots[idx].version == (key >> 32)`！若相等则对象存活并由 VM 同步执行临时 `rc += 1`；若对象已死（槽位变成偶数，或已被新对象复用变为 `version + 2`），比较直接失败！**耗时 1.2 纳秒，在单槽位 32 位奇数版本（$2^{31}$ 次复用）完整回绕前免疫 ABA 问题（完整回绕后旧句柄可能重新命中，须由上层生命周期保证不跨完整回绕期持有悬空句柄）！**
-    4. **零开销空值表示：** 因为有效句柄的高 32 位恒为奇数（$\ge 1$），所以整颗 `u64` 永远非零！**寄存器值为 `0u64` 天然且唯一代表 `nil`（空引用）**！
-
-### 3.4 `Frame Arena`：向下位与对齐与 POD 编译期铁律
-
-遵循 `bumpalo/src/lib.rs:332-360` 的真实快路径设计：
-*   **向下递减分配（Downward Bump）：** `FrameArena` 的分配指针 `ptr` 从 2MB Chunk 的末尾向头部移动。申请 `size` 字节（按 `align` 对齐，且 `align` 为 2 的幂）时，仅需 **2 条 CPU 算术指令（耗时 0.2 纳秒）**：
-
-    ```rust
-    let new_ptr = (self.ptr as usize).checked_sub(size)? & !(align - 1);
-    if new_ptr < self.chunk_start as usize { return self.alloc_slow(size, align); }
-    self.ptr = new_ptr as *mut u8;
-    ```
-
-*   **无析构重置与编译器 POD 铁律：**
-    因为帧末调用 `frame_arena.reset()` 只是将 `self.ptr` 指回 Chunk 末尾，**绝不遍历调用任何析构函数**。因此，Lunaria 类型检查器强制实施一条静态铁律：
-    > **Arena 类型隔离律：** 任何分配在 `Frame Arena` 上的类型（如 `ui.Node`、布局树、临时 Uniform 块），其字段**只允许包含纯值类型（数值、`struct`、`RID`、14B SSO 短字符串）或同样位于 `Frame Arena` 上的引用**；严禁持有普通 ARC 堆对象字段（如 `[..]T` 或 `[K]V`），且严禁将 Arena 引用赋值给持久化 `ref struct` 的字段！违者编译期直接报错！
-
----
-
-## 第四章：语法规范、Odin 级单趟解析器与 Luau 级槽位分配
-
-### 4.1 语法设计四铁律（Syntax Design Rules）与标准示例
-
-Lunaria 的 `.luna` 源码语法严格遵循四条正交铁律，消除括号地狱并保证单趟无歧义解析：
-
-1. **铁律 1（`end` 闭合一切块与声明，严禁 `{}`）：**
-   * 所有类型定义（`struct`、`ref struct`、`enum`、`interface`）、函数（`fn name(...) -> Ret ... end`）、方法（`fn (recv: Type) name(...) -> Ret ... end`）、控制流（`if ... then ... else ... end`、`while ... do ... end`、`for x in xs do ... end`）、模式匹配（`match expr` 配合 `case .Variant => ...` / `case .Variant(x) => ...` 并以 `end` 闭合）以及错误处理块（`expr catch |err| do ... end`）一律严格使用 `end` 闭合，绝不使用 `{}`。
-   * 单行注释统一使用 `--`。
-   * 分支链一律使用 `elseif`：同一行的 `else if` 直接报 E1068（`use `elseif` instead of `else if` (or place `if` on a new line for a nested `if`)`）；若 `else` 之后换行再接 `if`，则解析为 `else` 分支内的嵌套 `if` 语句，内外层各自需要独立的 `end`。
-2. **铁律 2（`{}` 仅用于纯数据构造）：**
-   * 仅用于结构体字面量（如 `HaloUniforms{ time = panel.elapsed, center = Vec2{ x = 100.0, y = 200.0 } }`）与 `[K]V` 哈希表字面量。
-3. **铁律 3（`[]` 仅用于连续数组/切片构造与容器类型声明）：**
-   * 无尖括号容器类型：`[]T`（16B 安全切片视图）、`[..]T`（ARC 动态数组）、`[K]V`（ARC 字典）；配合 `?T`（编译期非空可选类型）与 `!T`（错误联合 `try / catch`）。
-   * 数组/切片字面量构造：`let quick_tags: []str = ["cyber", "neon", "rain"]`。
-4. **铁律 4（`()` 仅用于函数/组件调用与参数传递，尾随子树严格使用 `do ... end`）：**
-   * 声明式树构建（A+B 融合）：组件专有参数放 `Comp(a = 1)`，支持前导点枚举简写（`.CloudPopup`、`.Cover`、`.Idle`），通用布局/渲染/事件修饰符走链式 `inline` 方法（如 `.size(w, h).pad(16).shader(panel.halo_shader, uniforms)`），子节点直接跟在无闭包的尾随 `do ... end` 上下文块中（编译为 `CTX_PUSH` / `CTX_POP`）。
-
-标准 `.luna` 语法示例：
-
-```luna
--- 规则 1：类型定义以 end 闭合，注释使用 --
-struct HaloUniforms
-    time: f32
-    center: Vec2
-end
-
-enum LoadState
-    Idle
-    Loading(f32)
-    Ready(RID)
-end
-
--- 规则 1/2/3/4 综合示例：方法定义、纯数据构造、数组字面量、match/catch 与声明式 do ... end 子树
-fn (panel: SandboxPanel) view(dt: f32) -> !ui.SlotNode
-    let quick_tags: []str = ["cyber", "neon", "rain"]
-    let uniforms = HaloUniforms{
-        time = panel.elapsed + dt,
-        center = Vec2{ x = 100.0, y = 200.0 },
-    }
-
-    let badge = panel.load_badge() catch |err| do
-        return ui.Text(err.message)
-    end
-
-    return ui.Portal(mode = .CloudPopup).shader(panel.halo_shader, uniforms) do
-        match panel.state
-            case .Idle => ui.Text("Idle")
-            case .Loading(p) => ui.Spinner(progress = p)
-            case .Ready(tex) => ui.Image(tex, fit = .Cover)
-        end
-
-        ui.Row(gap = 8.0) do
-            for tag in quick_tags do
-                ui.Chip(tag)
-            end
-            badge
-        end
-    end
-end
-```
-
-### 4.2 毫秒级单趟前端实现：移植 Odin 解析器与文件级 AST Arena
-
-参考 `Odin src/odin_parser.cpp:4244` 与 `odin_tokenizer.cpp:160`：
-1.  **零分配词法分析与 `u32` 字符串驻留：**
-    Lexer 直接在源码 `&[u8]` 切片上游走，不生成中间 `Vec<Token>` 数组；所有标识符通过 `lasso` / 自定义哈希表驻留为 32 位 `Symbol(u32)`，后续所有名字比对与类型查找全部退化为单周期的 `u32 == u32`。
-2.  **带 `lhs` 标志的运算符优先级递归（无表驱动，无回溯）：**
-
-    ```rust
-    fn parse_binary_expr(&mut self, allow_struct_lit: bool, min_prec: i32) -> AstId {
-        let mut lhs = self.parse_unary_expr(allow_struct_lit);
-        loop {
-            let op = self.curr_token.kind;
-            let prec = op.precedence();
-            if prec < min_prec { break; }
-            self.advance();
-            // 左结合传入 prec + 1，且右侧禁止裸结构体字面量消解歧义
-            let rhs = self.parse_binary_expr(false, prec + 1);
-            lhs = self.ast_arena.alloc(AstNode::Binary { op, lhs, rhs });
-        }
-        lhs
-    }
-    ```
-
-3.  **文件级扁平 AST Arena：** 所有 AST 节点存入连续数组 `Vec<AstNode>`，用 32 位索引 `AstId(u32)` 代替 `Box<AstNode>` 指针（节点体积减半，Cache 极度友好）；编译结束整个 `Vec` 一次性丢弃，**0 次单独 `free` 调用**。
-
-### 4.3 寄存器槽位分配器：移植 Luau `RegScope` 模型（源自 `Luau Compiler.cpp:5400-5949`）
-
-彻底放弃耗时的图着色与全局线性扫描，采用 Luau 经过亿级验证的 **$O(N)$ 栈式槽位分配算法**（仅需 120 行 Rust 代码）：
-
-```rust
-pub struct RegAllocator {
-    pub reg_top: u8,               // 当前栈帧已分配的最高寄存器水位
-    pub max_stack_size: u8,        // 记录该函数历史最高水位（写入 Function Header）
-    pub free_local_regs: Vec<u8>,  // 已死局部变量归还的空闲槽位（保持升序排列）
-}
-```
-
-1.  **临时表达式分配与回卷（RAII `RegScope`）：**
-    进入任何子表达式计算前，记录 `old_top = alloc.reg_top`；申请临时寄存器直接 `reg_top += count`；该条语句字节码发射完毕后，`RegScope` 结束，直接将 `reg_top = old_top` 瞬间回卷！
-2.  **局部变量槽位尾部优先复用（`tryReuseLocalReg`）：**
-    当一个局部变量经过第三章的 `isLastReadImpl` 确认生命周期终结时，将其寄存器号按**升序**插入 `free_local_regs`。下次声明新局部变量时，优先从 `free_local_regs.pop()`（即**取最高寄存器号，最靠近 `reg_top`**）复用槽位，从而最大限度压缩函数的 `max_stack_size`！
-    *(注：Luau 中 780 行的 `BytecodeSlotAllocation.h` 块内区间合并 Pass 留作 Phase 3 可选优化，Phase 1 直接靠 `RegScope` 即可达到极高寄存器密度)*。
+1. Charge `6` fuel units (`STATUS_TRAP_FUEL` if `fuel < 6`).
+2. If `D >= ctx->host_fns_len`, trap with `STATUS_TRAP_OOB`.
+3. **Commit C Locals (Load-Bearing Trampoline Invariant):**
+   Store `ctx->pc_idx = (pc + 1) - ctx->code_base`, `ctx->base_offset = base - ctx->regs_base`, and `ctx->fuel = fuel`.
+   - **`pc_idx` Invariant:** `ctx->pc_idx` MUST equal `call_host_pc + 1` upon callback entry because `HostRegistry`'s shared C closure trampoline (`lunaria_host_closure_trampoline`) recovers `D` via `(ctx->code_base[ctx->pc_idx - 1] >> 16) & 0xFFFF`.
+4. **Invoke Trampoline:** Call `status = ctx->host_fns[D](ctx, ctx->base_offset + A)`.
+   - Rust closures in `HostRegistry` MUST execute inside `std::panic::catch_unwind`; any caught panic MUST return `STATUS_TRAP_OOB` without unwinding across `extern "C"`.
+5. If `status != STATUS_OK`: set `ctx->pc_idx = pc - ctx->code_base` (faulting `OP_CALL_HOST` PC), set `ctx->status = status`, and return `status`.
+6. **Re-Anchor & Re-Validate:**
+   1. Verify `ctx->pc_idx < ctx->code_len`, `ctx->base_offset <= ctx->regs_cap`, and `ctx->frame_count <= ctx->frames_cap` (returning `STATUS_TRAP_OOB` on failure).
+   2. Reload `code_end = ctx->code_base + ctx->code_len`, `regs_left = ctx->regs_cap - ctx->base_offset`, `base = ctx->regs_base + ctx->base_offset`, `pc = ctx->code_base + ctx->pc_idx`, and `fuel = ctx->fuel`.
+   3. Dispatch at `pc`.
 
 ---
 
-## 第五章：32 位定长字节码 ISA 与无栈协程
+## 4. Runtime Memory Layouts & Reclamation Algorithms `[mem]`
 
-### 5.1 统一指令编码（源自 `Luau Bytecode.h:514-525`）
+### 4.1 Intrusive ARC Heap Object Layouts (`64-bit` Target) `[mem.arc.layout]`
 
-每条指令固定 32 位（`u32`），解码仅需单周期移位：
-*   **`ABC` 格式：** `[ C: u8 (24..31) ][ B: u8 (16..23) ][ A: u8 (8..15) ][ Op: u8 (0..7) ]`
-*   **`AD` 格式：** `[ D: i16/u16 (16..31) ][ A: u8 (8..15) ][ Op: u8 (0..7) ]`
-*   **`E` 格式：** `[ E: i24 有符号跳转偏移 (8..31) ][ Op: u8 (0..7) ]`
-    *   *工程优化：* 所有无条件跳转 `JMP` 统一使用 24 位有符号偏移（支持 $\pm 838$ 万条指令跨度），彻底省去 Luau 中 16 位跳转溢出时需要将指令提升为 `JUMPX` 并整体搬移字节码的复杂回填逻辑！
+All layouts MUST match across `crates/lunaria-vm/src/arc.rs` and `crates/lunaria-vm/csrc/vm_context.h`. `ArcHeap::drop_descs` reserves index `0` for `DropDesc::POD` (`{0, 0}`) and supports up to `65535` distinct non-POD `DropDesc` entries (`1..=u16::MAX`).
 
-### 5.2 资源配额、`.lbc` 完整性校验与信任模型
+1. **`ArcHeader` (Size: `32` bytes, Align: `8` bytes):**
+   - `0..4`: `rc: u32` (initial `1`; non-atomic)
+   - `4..5`: `kind: u8` (`0` = `BYTES`, `1` = `STRUCT`, `2` = `ARRAY`, `4` = `STRING`)
+   - `5..6`: `flags: u8` (`0x02` = `HAS_RC_FIELDS`, `0x04` = `IMMORTAL`, `0x08` = `INLINE_DATA`)
+   - `6..8`: `drop_desc_idx: u16` (index into `ArcHeap` `DropDesc` table when `HAS_RC_FIELDS` is set)
+   - `8..16`: `_pad: u64`
+   - `16..24`: `prev: *mut ArcHeader` (intrusive doubly-linked live list)
+   - `24..32`: `next: *mut ArcHeader`
+2. **`ArcBytes` (Size: `48` bytes, Align: `16` bytes; backs `BYTES`/`STRUCT` and `STRING`):**
+   - `0..32`: `header: ArcHeader`
+   - `32..40`: `byte_len: usize`
+   - `40..48`: `_pad: usize`
+   - `48 .. 48 + byte_len`: inline payload bytes (16-byte aligned).
+3. **`ArcArray` (Size: `64` bytes, Align: `8` bytes; backs `[..]T` and `[K]V`):**
+   - `0..32`: `header: ArcHeader`
+   - `32..40`: `data: *mut u64` (separately allocated slot buffer of `cap * elem_width` `u64` words)
+   - `40..44`: `len: u32` (active element/entry count)
+   - `44..48`: `cap: u32` (allocated element capacity)
+   - `48..52`: `elem_width: u32` (`u64` words per element)
+   - `52..56`: `arr_flags: u32`
+   - `56..64`: `_pad: u64`
+4. **`LunaStr` (2 Virtual Register Slots = `16` bytes):**
+   - `slot[0]`: `ptr: u64` (`0` if empty string `""`; else `*mut ArcHeader` of an `ARC_KIND_STRING` `ArcBytes` allocation; all non-empty strings $\ge 1$ byte are heap-allocated).
+   - `slot[1]`: `len: u64` (UTF-8 byte length; `0` when `ptr == 0`).
 
-综合 `Luau` 的中断检查位点与 `Wasm3` 的寄存器传参，Lunaria 采用确定性资源配额与 `.lbc` 完整性校验：
-*   **实测加权 `u64` 燃料熔断（`initial_fuel` / `max_fuel`）：** `fuel` 全链路采用 `u64`；`lunac run` 默认 `u64::MAX`（除非显式传入 `--fuel <n>`），宿主嵌入默认 `VmConfig::default().initial_fuel = 1_000_000`。顺序基本块内 **0 燃料扣减指令**：循环回边（`OP_JMP_BACK`、`OP_LOOP_IF_*`）按解码出的循环体指令数一次性扣减（每条简单 ALU 折合 1 fuel），调用与重操作按 Release 实测 `ns/op` 归一化权重扣减（耗尽返回 `STATUS_TRAP_FUEL`）：
+### 4.2 Algorithm: Iterative Worklist `ArcDropObject(heap, root_hdr)` `[mem.arc.drop]`
 
-| 操作类别 | Release 实测中位数 (ns/op) | 归一化 Fuel 权重 |
-| :--- | ---: | ---: |
-| 简单 ALU / 寄存器 / 分支 | 1.23 ns | `1`（在循环回边按循环体指令数聚合扣减） |
-| `OP_CALL` (+ `OP_RET`) | 4.30 ns | `4` |
-| `OP_MAP_GET` | 4.93 ns | `4` |
-| `OP_CALL_HOST` | 7.13 ns | `6` |
-| `OP_ARC_ALLOC` | 20.82 ns | `17` |
-| `OP_MAP_NEW` | 21.09 ns | `17` |
-| `OP_MAP_INSERT` | 24.12 ns | `20` |
-| `OP_STR_SLICE` | 26.25 ns | `21` |
-| `OP_STR_CONCAT` | 66.01 ns | `54` |
-| `OP_FMT_FINISH` | 80.48 ns | `65` |
-*   **内存上限（`VmConfig`）：** `VmConfig` 强制实施 `max_heap_bytes`（ARC 堆上限，默认 64 MiB）、`arena_max_bytes`（FrameArena 上限，默认 64 MiB）、`regs_cap` 与 `MAX_CALL_DEPTH`；超限时返回 `STATUS_TRAP_OOM` 或 `STATUS_TRAP_OOB`。
-*   **`.lbc` v2 二进制格式、可选 `DebugInfo` 与 CRC32 校验：** `.lbc`（`LBC_VERSION = 2`）头部包含 `LBC_MAGIC`（`"LUNA"`）、版本号与标志位（`LBC_FLAG_HAS_HOST_IMPORTS` 指示 `host_imports` 符号表，`LBC_FLAG_HAS_DEBUG_INFO` 指示可选的 `DebugInfo` 段）。`DebugInfo` 仅存储相对文件路径、模块限定函数名以及 ULEB128 + zigzag RLE/delta 压缩的 PC-to-line 行号表；使用 `lunac build --strip` 时该段完全省略（0 额外字节）。文件末尾统一附加 4 字节 **IEEE 802.3 CRC32** 校验和，由 `Module::decode` 在加载前强制校验。
-*   **零热路径开销的运行期调用栈回溯与 CLI 诊断：** 仅在冷路径 Trap 退出时同步调用帧与故障 PC（热路径 0 额外指令），通过 `Vm::stack_trace()` 返回 `StackTrace`（`Vec<StackFrame>`），`HotReloadRuntime` 在 `status != VmStatus::Ok` 时填充 `ExecutionResult.stack_trace`。`lunac build`/`lunac run` 默认输出带源码片段与 `^~~~` 标记的人类可读诊断与栈追踪（含 `DebugInfo` 时显示 `at mod.fn (file:line)`，strip 后显示 `at fn#N (+0xXXXX)`），并保留 `--json` 输出紧凑 JSON（含结构化 `frames`）。
-*   **当前信任模型边界：** 当前版本**未实现**运行时 `Capability::Sandbox` 隔离层，也**未实现**独立的字节码验证器（Bytecode Verifier）；`.lbc` 字节码默认假定由受信任的 `lunaria-compiler` 管线生成。编译期静态守卫支持 `@no_alloc`、`@readonly_append`、`@transactional` 与 FrameArena POD 隔离律。
+To prevent native stack overflow when freeing arbitrarily deep object graphs, `drop_object` MUST execute iteratively:
 
----
+1. Initialize `worklist = [root_hdr]`.
+2. While `let Some(hdr) = worklist.pop()`:
+   1. Unlink `hdr` from `heap`'s intrusive doubly-linked list (`prev`/`next`) in $O(1)$ and decrement `heap.live_count`.
+   2. If `(hdr.flags & ARC_FLAG_HAS_RC_FIELDS) != 0`:
+      1. Look up `DropDesc { arc_mask, str_mask }` via `hdr.drop_desc_idx`.
+      2. For each child `u64` slot span in `hdr` (the single payload of `ArcBytes`, or each of `0..len` active elements of `ArcArray` at `elem_width` stride):
+         - For each bit $k \in 0..64$ set in `arc_mask` or `str_mask`:
+           1. Read child pointer `child = slot_base[k] as *mut ArcHeader`.
+           2. If `child != null`, `(child.flags & ARC_FLAG_IMMORTAL) == 0`, and `child.rc > 0`:
+              decrement `child.rc`; if `child.rc == 0`, push `child` onto `worklist`.
+   3. Free `hdr`'s backing buffer (and `ArcArray.data` if non-null) and subtract its exact byte footprint from `heap.allocated_bytes`.
 
-## 第六章：双宿主（Rust / Go）零拷贝绑定、Bytemuck 安全与 Shader 打包
+### 4.3 Generational `SlotMap` & Downward `FrameArena` `[mem.handles]`
 
-### 6.1 `bytemuck::Pod` 安全约束与显式 Padding 生成（源自 `bytemuck/src/pod.rs:13-32`）
-
-要让 Lunaria 的值类型数组 `[..]MyStruct` 或切片 `[]MyStruct` 能在 Rust 宿主中直接通过 `bytemuck::cast_slice` 零拷贝强转为宿主切片或 GPU 缓冲区，必须满足 `bytemuck::NoUninit + AnyBitPattern` 的三条硬约束：
-1.  **消除隐式未初始化 Padding：**
-    若脚本定义：
-    ```luna
-    struct Item
-        flag: u8
-        val: f32
-    end
-    ```
-    C ABI 会在 `flag` 与 `val` 之间留下 3 字节未初始化空洞（违反 `NoUninit`，在 Rust 中强转为 `&[u8]` 属于 UB）。
-    *   **编译器修正：** `lunac` 在计算 `Struct Layout Schema` 时，自动识别所有对齐空洞，并在生成的 C/Rust 绑定头文件及字节码初始化指令中，**强制将所有空洞填补为显式归零的 `_padN: [u8; K]` 字段**（同时在 VM 栈/堆分配结构体时默认按 64 位整字清零）。
-2.  **编译期布局双重断言：**
-    编译器导出给 Rust 宿主的绑定代码自动附带静态断言：`const _: () = assert!(core::mem::size_of::<Item>() == SCHEMA_ITEM_SIZE && core::mem::align_of::<Item>() == SCHEMA_ITEM_ALIGN);`。
-
-### 6.2 SkSL / GPU Uniform 的 40 行槽位打包校验器（源自 `Makepad uniform_packing.rs:14-40`）
-
-当脚本将纯值类型 `struct GlowUniforms` 传给 `.shader(glow_shader, uniforms)` 时，GPU 着色器（特别是 iOS 的 Metal 与 Vulkan/OpenGL 的 `Std140` 布局）对 `vec3` 和跨 16 字节边界有特殊的对齐要求。
-Lunaria 编译器直接内置 Makepad 的 40 行 `UniformPacking::place` 算法：
-
-```rust
-#[derive(Copy, Clone)]
-pub enum PackingRule { TightC, Metal, Std140 }
-
-pub fn place_uniform_slot(rule: PackingRule, cursor: &mut usize, float_slots: usize) -> usize {
-    // Metal 中 3-float (vec3) 实际占用 4 个 float 槽位 (16 bytes)
-    let size = if matches!(rule, PackingRule::Metal) && float_slots == 3 { 4 } else { float_slots };
-    let align = match rule {
-        PackingRule::TightC => 1,
-        PackingRule::Std140 | PackingRule::Metal => match size { 1 => 1, 2 => 2, _ => 4 },
-    };
-    if *cursor % align != 0 {
-        *cursor += align - (*cursor % align);
-    }
-    let offset = *cursor;
-    *cursor += size;
-    offset
-}
-```
-
-在加载或动态编译 SkSL `SkRuntimeEffect` 时，宿主用此函数校验脚本 `struct` 的 `Struct Layout Schema` 偏移量与 Skia `effect->uniforms()` 反射出的偏移量是否 100% 吻合：若吻合，渲染时直接一条 `memcpy` 将栈内存拍入 `RenderCommandBuffer`（耗时 **0.5ns**）！
-
-### 6.3 扁平化 `LunariaUiStyle` 与 Taffy 布局桥接（源自 `Taffy style/mod.rs:709`）
-
-由于 `taffy::Style` 含有 Rust 泛型参数与 Niche 压缩枚举，并非 C ABI 兼容的 POD 类型：
-*   Lunaria 在 `std.ui` 与宿主之间定义固定 **64 字节、100% POD 的 `#[repr(C)] pub struct LunariaUiStyle`**（包含扁平的 `display: u8, position: u8, flex_dir: u8, align_items: u8, size: [f32; 2], min_size: [f32; 2], padding: [f32; 4], margin: [f32; 4], gap: [f32; 2]`）。
-*   脚本在 `Frame Arena` 上以 0.2ns 极速构建并链式修改 `LunariaUiStyle`；每帧末尾宿主在 Rust 层用 20 行内联转换代码将其喂给 `taffy.compute_layout()`，并将算出的 `{ x, y, w, h }` 直接写回 `Frame Arena` 节点供 Skia 消费。
-
-### 6.4 Go 宿主单向零拷贝铁律（源自 `wasmtime-go memory.go:52-71`）
-
-严格遵循 `cgo` 指针传递规则（禁止 Go 堆指针存入 C/Rust 内存）：
-1.  **内存所有权永远在 Rust (`lunaria-vm`) 侧：** 无论是 `Frame Arena` 中的 `RenderCommandBuffer` 还是 ARC 堆上的 `[..]Record` 数组，全部由 Rust 侧分配固定物理地址。
-2.  **Go 侧零拷贝视图：** Go 宿主通过 `C.lunaria_arena_data(vm)` 与 `C.lunaria_arena_len(vm)` 获取裸指针与长度，使用 `unsafe.Slice((*byte)(ptr), len)` 瞬间包装为 Go 切片，并配合 `runtime.KeepAlive(vm)` 续命。
-3.  **Go $\rightarrow$ Lunaria 写入路径：** Go 宿主绝不把 `make([]byte)` 的指针传给 VM；而是先调用 `ptr := C.lunaria_alloc_slice(vm, type_id, count)` 让 VM 划出内存，再在 Go 侧用 `unsafe.Slice` 原地填入 SQLite/网络数据！
+1. **`HandleKey` (`lunaria-handles/src/handle.rs`):**
+   - `#[repr(transparent)] pub struct HandleKey(pub NonZeroU64)` encoded as `((version as u64) << 32) | (index as u64)`.
+   - **Parity Invariant:** Occupied slots MUST carry an odd `version` (`version & 1 == 1`, hence `version >= 1`). Releasing a slot increments `version = version.wrapping_add(1)` (even) and pushes `index` onto `free_head`. `Option<HandleKey>` occupies `8` bytes (`0u64` == `None`).
+2. **`FrameArena` (`lunaria-handles/src/arena.rs`):**
+   - `72`-byte `#[repr(C)]` chained downward-bumping slab allocator (`CHUNK_ALIGNMENT = 16`, `DEFAULT_CAPACITY = 64 KiB`, `DEFAULT_MAX_BYTES = 64 MiB`): `new_ptr = ptr.checked_sub(size)? & !(align - 1)`.
+   - `reset()` rewinds back to the initial slab (moving any overflow `ArenaSlab` nodes onto `free_slabs` for reuse), resets `ptr = end`, and increments `generation` without running destructors. Types allocated in `FrameArena` MUST obey the **POD Isolation Invariant** (`DropDesc::is_pod() == true`).
 
 ---
 
-## 第七章：模块系统、宿主绑定与标准库架构
+## 5. Compiler SSA IR & Dual-Layer Verification Standard `[ir]`
 
-### 7.1 已实现的模块系统、字符串与单 `.lbc` 链接
+`lunaria-compiler` (`ir/module.rs`) MUST compile every checked non-host function through the following deterministic pipeline, running structural verifiers unconditionally:
 
-*   **多文件相对 `import` 与可见性：** `lunaria-compiler` 的模块解析器（`compile_file`）支持从导入文件所在目录解析相对 `.luna` 模块（如 `import helper`、`import sub.mod`），强制执行跨模块 `pub` 可见性（`pub fn`、`pub struct`、`pub const`），支持 `expr as T` 显式标量类型转换，以及缺失文件与循环导入诊断。
-*   **内建 `std.*` 命名空间：** 支持 `import std.math`、`import std.io` 与 `import std.fs`（原假 `std.ui`/`std.fs` 占位桩已移除），编译期直接绑定至宿主符号。
-*   **单 `.lbc` 链接：** `lunac build` 与 `lunac run` 将所有可达的用户模块通过单一 SSA IR 管线统一降级并链接为单个 `.lbc` `Module`（函数名按模块命名空间修饰以防冲突）。
-*   **字符串（`str`）ARC 与编译期 `f"..."` 格式化：**
-    *   2 槽位 `LunaStr`（$\le 14$ 字节内联 SSO；$>14$ 字节堆字符串通过 SSO 安全的 `StrRetain`/`StrRelease` 指令进行 ARC 回收）。
-    *   核心字符串操作：`s.len()` / `s.len`（字节长度 `i64`）、`a + b` 拼接、`s.slice(start, end)` UTF-8 边界安全切片。
-    *   编译期 `f"..."` 格式化字符串（普通 `"..."` 保持纯字面量）：支持 `{{`/`}}` 转义、任意内联 `{expr}` 及编译期类型校验的 `{expr:spec}`（宽度、填充/对齐 `<`/`>`/`^`、补零 `0`、浮点精度 `.N`、整数进制 `x`/`X`/`b`/`o`、替代形式 `#`），降级为单缓冲构建指令序列（`FmtNew`/`FmtPush`/`FmtFinish`），零运行期格式串解析开销。
-
-### 7.2 已实现的 `.luna` 标准库与 `@host fn` 宿主嵌入 API
-
-*   **`std.math`（无类型后缀；`abs`/`min`/`max`/`clamp` 编译期静态分发 `i64`/`f64`）：**
-    *   `pub struct Vec2 { x: f32, y: f32 }`
-    *   `abs(x: i64 | f64)`、`min(a, b)`、`max(a, b)`、`clamp(x, lo, hi)`
-    *   `sqrt(x: f64) -> f64`、`sin`、`cos`、`tan`、`floor`、`ceil`、`pow(x: f64, y: f64) -> f64`
-*   **`std.io`（编译期静态类型分发至内部 `std.io.__print_*` / `std.io.__println_*` 宿主符号）：**
-    *   `pub fn print(v: <任意标量> | str)`
-    *   `pub fn println()` / `pub fn println(v: <任意标量> | str)`
-*   **`std.fs`（基于宿主注入的 `VfsBackend` —— `MemoryVfs` / `LocalFsVfs`，通过 `lunaria_stdlib::register_fs` 注册）：**
-    *   `pub fn read_text(path: str) -> str`
-    *   `pub fn write_text(path: str, data: str) -> bool`
-    *   `pub fn exists(path: str) -> bool`
-*   **自定义宿主函数（`@host fn`）：**
-    *   在 `.luna` 中声明 `@host fn name(params...) -> Ret`，编译器在声明处校验参数与返回值类型（支持标量、`bool`、`void` 与 2 槽位 `str`），直接降级为 `OP_CALL_HOST` 并写入 `.lbc` 的 `host_imports` 表。
-*   **Rust 宿主嵌入接口：**
-    *   `lunaria_vm::HostRegistry`（`register` / `register_raw`）与类型安全的 `HostCall`（`arg_i64`、`arg_f64`、`arg_str`、`ret_i64`、`ret_f64`、`ret_bool`、`ret_str`），通过 `Vm::bind_hosts(&registry)` 绑定。
-    *   `lunaria_stdlib::register_stdlib(&mut registry)` 注册 `std.math` 与 `std.io`；`lunaria_stdlib::register_fs(&mut registry, vfs)` 注册 `std.fs`。
-    *   `lunaria_stdlib::runtime::HotReloadRuntime::with_stdlib(compiler)`（及 `lunaria_cli::new_hot_reload_runtime()`）提供预装标准库与 `register_host_fn` 的热编译运行闭环。
-
-### 7.3 规划中模块（Planned Roadmap）
-
-`crates/lunaria-stdlib` 当前聚焦于实际接入的 `vfs.rs`（`VfsBackend`、`MemoryVfs`、`LocalFsVfs`、`VfsError`）、`host.rs`、`math.rs` 与 `runtime.rs`（早期的未调用纯 Rust 占位模块 `bytes.rs`/`ui.rs`/`data.rs`/`gfx.rs` 已清理）。以下高层 `.luna` 脚本侧 API 属于**后续路线图规划**：
-
-1.  **`std.math` 扩展 & `std.bytes`（规划中）：** `Vec3/4`、`Rect`、`Mat4`、`Spring2D` 二阶弹簧阻尼求解器，以及基于 `bytemuck` 校验的 `bytes.cast_struct(T, slice)`。
-2.  **`std.ui`（规划中）：** 基于 `CTX_PUSH / CTX_POP` 与 `Frame Arena` 的完整声明式组件树、`ui.match_lod` 语义缩放路由与 `ui.Portal` Z 轴叠加层。
-3.  **`std.gfx`（规划中）：** Skia `RenderCommandBuffer` 帧级批量录制、基于 `SlotMap` `RID` 的非阻塞纹理加载与 SkSL 动态着色器直通。
-4.  **`std.data`（规划中）：** SQLite / 图拓扑 / 向量检索零拷贝填充、`db.roll_cold_cluster` 与 `data.Delta<T>` / `data.Timeline` MVCC 分枝历史。
-5.  **`std.runtime`（部分已实现）：** `HotReloadRuntime::compile_module`（输出紧凑 JSON 诊断）及 `@no_alloc` / `@readonly_append` / `@transactional` 静态守卫已实现；完整端侧 AI 插件隔离与 `@sandbox` 仍为规划项。
+1. **Stage 1 — Semantic SSA Lowering & Dead-Block Pruning (`lower_function` $\rightarrow$ `opt::prune_unreachable_blocks`):**
+   - Lowers AST into `SemFunc` basic blocks parameterized by typed `ValId` block arguments (no $\phi$-instructions) and prunes unreachable blocks.
+2. **Stage 2 — Pre-ARC Semantic Verification (`verify_ir_with_sigs`):**
+   - Validates single-definition SSA dominance, block-parameter type/arity matching on all control-flow edges, instruction operand type rules, and valid block terminators.
+3. **Stage 3 — Borrow-by-Default Semantic ARC & Post-ARC Re-Verification (`opt::pass_sem_arc` $\rightarrow$ `verify_ir_with_sigs`):**
+   - Entry parameters borrow by default (`owned = false`); join-point block parameters carry uniform ownership (`owned = true`). Backward liveness and alias tracing insert `RetainVal` and `DropVal` across splits, loop back-edges, and early returns. `verify_ir_with_sigs` re-runs after ARC insertion to confirm `RetainVal`/`DropVal` target ARC-managed types and CFG integrity holds.
+4. **Stage 4 — Word-Slot Expansion & Low-Level Verification (`expand_slots` $\rightarrow$ `opt::finalize_flat_ir` $\rightarrow$ `verify_flat_ir`):**
+   - Decomposes `SemFunc` into 64-bit word-level `IrFunc` using exact slot widths:
+     - `unit`: `0` slots in signatures (`1` scratch slot only when boxed inside `?unit`);
+     - `bool`, `i64`, `f64`, `RefStruct`, `DynArray`, `Map`: `1` slot;
+     - `str` (`LunaStr`): `2` slots (`[ptr, len]`);
+     - value `struct`: $\max(1, \sum_i \text{slots}(f_i))$ slots (an empty `struct` occupies `1` dummy `I64` slot);
+     - `?T` (all optionals in LBC v3, without niche compression): $1 + \max(1, \text{slots}(T))$ slots (`slot[0]` = `0`/`1` tag, `slot[1..]` = payload).
+   - `verify_flat_ir` verifies dominance, flattened block-argument arities, and low-level operand types on `IrFunc`.
+5. **Stage 5 — RPO Linear-Scan Register Allocation (`regalloc::allocate_regs`):**
+   - Orders blocks in Reverse Post-Order, extends live intervals across loop back-edges, pins entry parameter slots at `r0..`, and assigns registers in `0..=255` (emitting compile error `E4001` if register index `255`, `255` struct slots, or `256` module functions are exceeded).
+6. **Stage 6 — `.lbc` v3 Bytecode Emission (`emit::emit_function`):**
+   - Emits 32-bit instructions, encodes word-packed string constants (`[lbc.str_const]`) and `DropDesc` mask constants (`<= 65534`), records `DebugInfo` line transitions, and appends the IEEE 802.3 CRC32 trailer.
 
 ---
 
-## 第八章：当前工作区架构与 Crate 拓扑
+## 6. Host Interop, `Pod` Layout Schemas & Standard Library ABI `[ffi]`
 
-当前仓库包含 **7 个 Workspace Crate**（原白皮书草案中设想的独立 `lunaria-arc` 与旧 `codegen/` 路径已合并/移除，统一收口到 `lunaria-compiler` 的单一 SSA IR 管线中）：
+### 6.1 Explicit-Padding `Pod` Schema Algorithm (`StructLayoutSchema`) `[ffi.pod]`
 
-| Crate 名称 | 职责与核心实现 |
-| :--- | :--- |
-| **`lunaria-handles`** | 零外部依赖：`HandleKey` / `SlotMap<T>`（奇偶版本号 `RID` / `weak ?T`）+ 向下对齐 `FrameArena` |
-| **`lunaria-vm`** | 32 位定长寄存器 VM、C99 `musttail` 分发内核（`cc` 编译）、非原子 `ArcHeap`、`.lbc` 编解码（含 `host_imports` 与 CRC32）、`HostRegistry` / `HostCall` |
-| **`lunaria-syntax`** | 零分配词法分析器、Odin 风格单趟解析器、扁平 AST Arena 与紧凑 JSON 诊断 |
-| **`lunaria-compiler`** | 多文件 `resolver`、类型与能力检查器（`checker/`）、单一 SSA IR 管线（`ir/{mod,module,lower,opt,regalloc,emit}.rs`）与统一 ARC 消除/释放 |
-| **`lunaria-ffi`** | `bytemuck::Pod` `StructLayoutSchema`、GPU `UniformPacking`（`TightC`/`Metal`/`Std140`）、64B POD `LunariaUiStyle` + `taffy` 布局桥接、`extern "C"` 导出 |
-| **`lunaria-stdlib`** | `host.rs`（`std.math` / `std.io` / `std.fs` 宿主绑定）、`vfs.rs`（`VfsBackend` / `MemoryVfs` / `LocalFsVfs` / `VfsError`）、`math.rs` 与 `runtime.rs`（`HotReloadRuntime`） |
-| **`lunaria-cli`** | `lunac` 命令行工具（`lunac build`、`lunac run`）与 `LunariaCompiler` 热编译适配 |
+To permit zero-copy casting between arena/host buffers and Rust `&[T]` (`bytemuck::Pod` / `NoUninit`) or C structs without uninitialized padding bytes:
+
+1. Given logical fields $[(name_1, size_1, align_1), \dots, (name_n, size_n, align_n)]$:
+   1. Every $align_i$ MUST be a power of two (`SchemaError::InvalidAlignment` otherwise).
+   2. Initialize `offset = 0`, `max_align = 1`, `pad_idx = 0`.
+   3. For each field $i$:
+      1. `max_align = max(max_align, align_i)`.
+      2. Let `aligned = (offset + align_i - 1) & !(align_i - 1)`.
+      3. If `aligned > offset`, insert synthetic padding field `(_pad{pad_idx}, offset, size: aligned - offset, is_padding: true)` and increment `pad_idx`.
+      4. Insert logical field `(name_i, aligned, size_i, is_padding: false)` and set `offset = aligned + size_i`.
+   4. Let `total_size = (offset + max_align - 1) & !(max_align - 1)` (if `n == 0`, `total_size = 0`).
+   5. If `total_size > offset`, append trailing synthetic padding field `(_pad{pad_idx}, offset, size: total_size - offset, is_padding: true)`.
+2. Every byte belonging to a field with `is_padding == true` MUST be `0x00` (`validate_zeroed_padding`).
+
+### 6.2 GPU Uniform Slot Packing (`UniformPacking`) `[ffi.uniform]`
+
+Given `PackingRule ∈ { TightC, Metal, Std140 }` and logical fields with `float_slots ∈ { 1, 2, 3, 4 }`:
+1. Cursor advance `eff_slots`: `4` when `rule == Metal && float_slots == 3` (`vec3` consumes 4 float slots in Metal), else `float_slots`.
+2. Alignment `align_slots`: `1` under `TightC`; under `Std140` and `Metal`, `1` if `eff_slots == 1`, `2` if `eff_slots == 2`, `4` if `eff_slots >= 3`.
+3. Logical byte size: `UniformSlot.byte_size` remains `float_slots * 4` (`12` bytes for `vec3`, even under `Metal` where the trailing 4 bytes correspond to a synthetic `_padN` hole in `StructLayoutSchema`).
+4. `verify_matches_schema` MUST verify exact logical field count and that both `field.offset == slot.byte_offset` and `field.size == slot.byte_size` hold for every logical field.
+
+### 6.3 Unidirectional C & Go (`cgo`) Host ABI `[ffi.c_abi]`
+
+1. **Ownership Invariant:** Physical memory shared across FFI (`LunariaArena` / `FrameArena`) is owned exclusively by the Rust runtime. Foreign hosts (specifically Go via `cgo`) MUST NOT store Go heap pointers inside VM registers or arena slabs.
+2. **Exported C Symbols (`crates/lunaria-ffi/src/c_abi.rs`):**
+   - `lunaria_arena_create(capacity: usize) -> *mut LunariaArena`: when `capacity == 0`, creates a chained arena (`64 KiB` initial, growing up to `64 MiB`); when `capacity > 0`, creates a **fixed-capacity** non-growing arena of `capacity` bytes (`max_total_bytes == capacity`).
+   - `lunaria_arena_destroy(arena: *mut LunariaArena)`
+   - `lunaria_arena_reset(arena: *mut LunariaArena)`
+   - `lunaria_arena_used_len(arena: *const LunariaArena) -> usize`
+   - `lunaria_arena_capacity(arena: *const LunariaArena) -> usize`
+   - `lunaria_alloc_slice(arena: *mut LunariaArena, elem_size: usize, elem_align: usize, count: usize) -> *mut u8` (returns `NULL` on invalid alignment, overflow, or arena cap exhaustion).
+   - `lunaria_compute_ui_layout(styles: *const LunariaUiStyle, parents: *const i32, count: usize, viewport_w: f32, viewport_h: f32, out_rects: *mut LunariaLayoutRect) -> i32` (`LUNARIA_OK = 0`, `LUNARIA_ERR_INVALID_ARG = -1`, `LUNARIA_ERR_LAYOUT = -2`; `LunariaUiStyle` is `64` bytes POD, `LunariaLayoutRect` is `16` bytes POD).
+
+### 6.4 `@host fn` Declarations & Standard Library Contracts `[ffi.stdlib]`
+
+1. **`@host fn` Static Validation (`E3015`):** `@host fn` declarations have no body and MUST restrict parameter types to `{ i64, f64, bool, str }` and return type to `{ unit, i64, f64, bool, str }` (emitting `E3015` otherwise).
+2. **`lunaria_stdlib` Host Registrations:**
+   - **`std.math`:** `f64` intrinsics (`sqrt`, `sin`, `cos`, `tan`, `abs`, `floor`, `ceil`, `pow`, `min`/`max` using IEEE 754 `minNum`/`maxNum` non-`NaN` preference, `__clamp_f64` propagating `NaN` if any argument is `NaN`) and `i64` intrinsics (`__abs_i64` using `wrapping_abs`, `__min_i64`, `__max_i64`, `__clamp_i64`).
+   - **`std.io`:** Type-specialized writer callbacks (`__print_{i64,u64,f64,bool,str}`, `__println_{i64,u64,f64,bool,str,empty}`).
+   - **`std.fs` (`VfsBackend`):** `std.fs.read_text(path: str) -> str` (returns `""` on `VfsError` and performs lossy UTF-8 replacement on non-UTF-8 bytes), `std.fs.write_text(path: str, data: str) -> bool` (`path` at window slots `0..=1`, `data` at slots `2..=3`), and `std.fs.exists(path: str) -> bool`. `LocalFsVfs` MUST lexically normalize relative path components and reject absolute paths or any `..` component escaping its configured root directory.
+
+---
+
+## Annex A (Informative): Measured Baseline & Scheduled v2 Evolution `[annex]`
+
+> **Non-Normative Note:** This annex summarizes current benchmark measurements and scheduled v2 design proposals for roadmap alignment. Do not treat `[annex.v2]` items as active LBC v3 rules until promoted into numbered normative sections above and [`CORE_SEMANTICS.md`](./CORE_SEMANTICS.md).
+
+### A.1 Reference Benchmark Baseline (`benches/c_vs_luna`) `[annex.bench]`
+
+Measured on Apple M2 Pro (Clang 21 `-O3` vs. `lunaria-vm` `--release`, no JIT):
+- **Scalar Loop (`01_int_loop`, 1M Collatz iterations):** C11 `2.307 ms` vs. Lunaria `35.512 ms` (`15.4×`).
+- **Call/Return Recursion (`02_fib`, `fib(28)`, 1.028M calls):** C11 `0.893 ms` vs. Lunaria `13.748 ms` (`15.4×`).
+- **Multi-Slot Value Struct Calls (`03_struct_loop`, 200k `Vec2` iterations, uninlined):** C11 `0.359 ms` vs. Lunaria `14.694 ms` (`40.9×`).
+- **Arena Allocation (`04_arena_struct_200k`):** C11 `malloc`/`free` `2.087 ms` vs. Lunaria `FrameArena` `7.622 ms` (`3.7×`, with $O(1)$ frame reset).
+
+### A.2 Scheduled v2 Proposals & Runtime Refinements `[annex.v2]`
+
+1. **Surface Syntax v2 ([`SYNTAX_V2_CONCEPT.md`](./SYNTAX_V2_CONCEPT.md)):** Transition from `--` / `then` / `do` / `end` to LLM-default `{ ... }` blocks, `//` comments, `struct` (value) vs. `class` (ARC reference), ambiguity-free parenthesized constructors `Type(field: val)` with field defaults, `[T]` / `[K: V]` collections, postfix `T?` (`if let` / `guard let`), and value-semantic `throws` / `try` / `catch`.
+2. **Tier-Separated UI & Core Capabilities ([`ARCHITECTURE_BOUNDARIES.md`](./ARCHITECTURE_BOUNDARIES.md)):** Extract `taffy` (`lunaria-ffi::ui`) into an optional headless graphics host crate (`lunaria-host-gfx`), and add four bounded core features: static `using` implicit context parameters + trailing `{}` blocks, `noescape`/ARC closures (`OP_CALL_CLOSURE`), payload algebraic `enum` + expression `match`, and built-in `@pod` / `@arena` attributes (explicitly rejecting user-defined macros, runtime `eval`, trait-bound solvers, and VM-baked VDOMs).
+3. **Backend Refinements:**
+   - True narrow-byte field packing (`f32`, `u32`, `i32`, `u8`) inside `@pod struct` buffers matching `[ffi.pod]` bit-for-bit;
+   - `ArcHeader` / `ArcBytes` padding compaction (`48 B -> <= 32 B`) and extended `DropDesc` masks (`> 64` slots);
+   - Idle-frame cycle detection / instance heap teardown for self-capturing escaping UI closures;
+   - Small-function inlining and stack-slot spilling beyond the 256-register (`u8`) frame window.

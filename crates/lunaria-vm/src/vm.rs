@@ -1,8 +1,6 @@
-//! Safe high-level [`Vm`] wrapper owning registers, call frames, ARC heap, and frame arena.
+//! Safe high-level [`Vm`] wrapper owning registers, call frames, and ARC heap.
 
 use std::fmt;
-
-use lunaria_handles::FrameArena;
 
 use crate::{
     arc::ArcHeap,
@@ -31,8 +29,6 @@ pub struct VmConfig {
     pub regs_cap: usize,
     pub frames_cap: usize,
     pub ctx_cap: usize,
-    pub arena_capacity: usize,
-    pub arena_max_bytes: usize,
     pub max_heap_bytes: usize,
     pub initial_fuel: u64,
 }
@@ -43,8 +39,6 @@ impl Default for VmConfig {
             regs_cap: DEFAULT_REGS_CAP,
             frames_cap: MAX_CALL_DEPTH,
             ctx_cap: DEFAULT_CTX_CAP,
-            arena_capacity: 64 * 1024,
-            arena_max_bytes: 64 * 1024 * 1024,
             max_heap_bytes: 64 * 1024 * 1024,
             initial_fuel: DEFAULT_FUEL,
         }
@@ -116,15 +110,12 @@ pub struct Vm {
     host_closures: Vec<Option<HostClosure>>,
     host_imports: Vec<String>,
     arc_heap: Box<ArcHeap>,
-    frame_arena: Box<FrameArena>,
     pc_idx: u32,
     base_offset: u32,
     frame_count: u32,
     ctx_len: u32,
     fuel: u64,
     status: VmStatus,
-    yield_value: u64,
-    yield_reg: u32,
 }
 
 impl Vm {
@@ -135,7 +126,7 @@ impl Vm {
     pub fn with_config(module: &Module, config: VmConfig) -> Self {
         let mut code: Vec<u32> = Vec::with_capacity(module.code.len() + 1);
         code.extend(module.code.iter().map(|i| i.raw()));
-        // Append sentinel invalid opcode (0xFF) so fallthrough traps STATUS_TRAP_OOB without per-op bounds check.
+        // Append sentinel invalid opcode (0xFF) so fallthrough traps STATUS_TRAP_OOB.
         code.push(0xFF);
         let func_table = module
             .functions
@@ -146,9 +137,6 @@ impl Vm {
             })
             .collect();
         let frames_cap = config.frames_cap.min(MAX_CALL_DEPTH);
-
-        let frame_arena =
-            Box::new(FrameArena::chained(config.arena_capacity, config.arena_max_bytes));
 
         Self {
             code,
@@ -162,15 +150,12 @@ impl Vm {
             host_closures: Vec::new(),
             host_imports: module.host_imports.clone(),
             arc_heap: Box::new(ArcHeap::with_max_bytes(config.max_heap_bytes)),
-            frame_arena,
             pc_idx: 0,
             base_offset: 0,
             frame_count: 0,
             ctx_len: 0,
             fuel: config.initial_fuel,
             status: VmStatus::Ok,
-            yield_value: 0,
-            yield_reg: 0,
         }
     }
 
@@ -263,11 +248,6 @@ impl Vm {
         }
     }
 
-    /// Returns the value yielded by the most recent `OP_YIELD`.
-    pub fn yield_value(&self) -> u64 {
-        self.yield_value
-    }
-
     /// Reads register `idx` relative to the current frame's `base_offset`.
     pub fn reg(&self, idx: usize) -> Option<u64> {
         let slot = (self.base_offset as usize).checked_add(idx)?;
@@ -300,21 +280,12 @@ impl Vm {
         &mut self.arc_heap
     }
 
-    pub fn frame_arena(&self) -> &FrameArena {
-        &self.frame_arena
-    }
-
-    pub fn frame_arena_mut(&mut self) -> &mut FrameArena {
-        &mut self.frame_arena
-    }
-
-    /// Resets VM execution state, clearing the ARC heap and zeroing registers and context stack.
+    /// Resets VM execution state, clearing the ARC heap, registers, and context stack.
     pub fn reset(&mut self) {
         self.clear_trap_state();
         self.pc_idx = 0;
         self.base_offset = 0;
         self.frame_count = 0;
-        self.ctx_len = 0;
         self.status = VmStatus::Ok;
     }
 
@@ -322,6 +293,7 @@ impl Vm {
         self.arc_heap.clear();
         self.regs.fill(0);
         self.ctx_stack.fill(0);
+        self.ctx_len = 0;
     }
 
     /// Starts execution at `entry_pc` (resetting call frames and register window).
@@ -330,27 +302,6 @@ impl Vm {
         self.base_offset = 0;
         self.frame_count = 0;
         self.ctx_len = 0;
-        self.status = VmStatus::Ok;
-        self.exec_kernel()
-    }
-
-    /// Resumes a stackless coroutine suspended with [`VmStatus::Yielded`].
-    ///
-    /// If `resume_value` is `Some(v)`, writes `v` into the destination register specified by `OP_YIELD`.
-    pub fn resume(&mut self, resume_value: Option<u64>) -> VmStatus {
-        if self.status != VmStatus::Yielded {
-            self.status = VmStatus::TrapOob;
-            self.clear_trap_state();
-            return self.status;
-        }
-        if let Some(val) = resume_value {
-            let dst = self.yield_reg as usize;
-            if !self.set_reg(dst, val) {
-                self.status = VmStatus::TrapOob;
-                self.clear_trap_state();
-                return self.status;
-            }
-        }
         self.status = VmStatus::Ok;
         self.exec_kernel()
     }
@@ -364,9 +315,7 @@ impl Vm {
             host_fns: self.host_fns.as_ptr(),
             func_table: self.func_table.as_ptr(),
             arc_heap: (&mut *self.arc_heap as *mut ArcHeap).cast(),
-            frame_arena: (&mut *self.frame_arena as *mut FrameArena).cast(),
             ctx_stack: self.ctx_stack.as_mut_ptr(),
-            yield_value: self.yield_value,
             code_len: (self.code.len().saturating_sub(1)) as u32,
             pc_idx: self.pc_idx,
             regs_cap: self.regs.len() as u32,
@@ -376,12 +325,10 @@ impl Vm {
             frame_count: self.frame_count,
             fuel: self.fuel,
             status: STATUS_OK,
-            yield_reg: self.yield_reg,
             host_fns_len: self.host_fns.len() as u32,
             func_table_len: self.func_table.len() as u32,
             ctx_cap: self.ctx_stack.len() as u32,
             ctx_len: self.ctx_len,
-            _pad: 0,
         };
 
         let _closures_guard = ActiveClosuresGuard::enter(&self.host_closures);
@@ -394,10 +341,8 @@ impl Vm {
         self.frame_count = ctx.frame_count;
         self.ctx_len = ctx.ctx_len;
         self.fuel = ctx.fuel;
-        self.yield_value = ctx.yield_value;
-        self.yield_reg = ctx.yield_reg;
         self.status = VmStatus::from_u32(raw_status);
-        if !matches!(self.status, VmStatus::Ok | VmStatus::Yielded) {
+        if self.status != VmStatus::Ok {
             self.clear_trap_state();
         }
         self.status

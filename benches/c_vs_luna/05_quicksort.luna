@@ -29,18 +29,22 @@ pub fn main() -> i64
     var a: [..]i64 = []
     var state = 123456789
     var h = 0
-    for i in 0..n do
+    var i = 0
+    while i < n do
         state = (state * 1103515245 + 12345) & 0x7fffffff
         a.push(state)
+        i = i + 1
     end
     sort(a, 0, n - 1)
     var prev = 0
-    for i in 0..n do
+    i = 0
+    while i < n do
         if prev > a[i] then
             return -1
         end
         h = (h * 31 + a[i]) & 0x7fffffff
         prev = a[i]
+        i = i + 1
     end
     return h
 end

@@ -1,51 +1,67 @@
-//! Function body checking (Pass 4), statement checking, and pattern binding.
+//! Function body checking (Pass 4) and statement checking.
 
-use lunaria_syntax::{AstId, AstNode};
+use lunaria_syntax::{AssignOp, AstId, AstNode};
 
 use super::{FnId, TypeChecker, types_compatible};
 use crate::types::Type;
 
 impl<'a> TypeChecker<'a> {
-    /// Pass 4: Type-check all function bodies and collect direct allocations and call-graph edges.
+    /// Pass 4: Type-check all function bodies.
     pub(super) fn check_all_bodies(&mut self) {
         for idx in 0..self.program.functions.len() {
             let f = &self.program.functions[idx];
-            let (mod_id, ast_id, ret_ty) = (f.module, f.ast_id, f.ret.clone());
+            let (mod_id, ast_id, ret_ty, fn_name, fn_span, is_host) =
+                (f.module, f.ast_id, f.ret.clone(), f.name.clone(), f.span, f.is_host);
             self.current_module = mod_id;
             self.current_fn = Some(FnId(idx));
-            self.current_ret = ret_ty;
+            self.current_ret = ret_ty.clone();
+            self.loop_depth = 0;
             self.scopes.clear();
 
             let AstNode::FnDecl {
-                receiver,
+                params: param_range,
                 body,
                 ..
             } = *self.module(mod_id).arena.get(ast_id)
             else {
                 continue;
             };
+            let param_ids = self.module(mod_id).arena.slice(param_range).to_vec();
 
-            self.with_scope(|this| {
-                if let Some(rid) = receiver
-                    && let AstNode::Param {
-                        name,
-                        ..
-                    } = *this.module(mod_id).arena.get(rid)
-                    && let Some(rty) = this.program.functions[idx].receiver_type.clone()
+            let always_returns = self.with_scope(|this| {
+                for (p, pid) in
+                    this.program.functions[idx].params.clone().into_iter().zip(param_ids)
                 {
-                    let rname = this.sym(mod_id, name);
-                    this.define_var(rname, rty);
+                    let pspan = this.module(mod_id).arena.span(pid);
+                    let lid = this.define_local(p.name, p.ty, false, false, pspan);
+                    this.program.decl_locals.insert((mod_id, pid), lid);
                 }
-                for p in this.program.functions[idx].params.clone() {
-                    this.define_var(p.name, p.ty);
+                if is_host {
+                    true
+                } else {
+                    this.check_stmt(body)
                 }
-                this.check_stmt(body);
             });
+
+            if !is_host
+                && ret_ty != Type::Unit
+                && !matches!(ret_ty, Type::Unknown | Type::Error)
+                && !always_returns
+            {
+                self.err(
+                    mod_id,
+                    "E3018",
+                    format!(
+                        "function `{fn_name}` returns `{ret_ty}` but not all control-flow paths return a value"
+                    ),
+                    fn_span,
+                );
+            }
         }
         self.current_fn = None;
     }
 
-    pub(super) fn check_stmt(&mut self, stmt_id: AstId) {
+    pub(super) fn check_stmt(&mut self, stmt_id: AstId) -> bool {
         let mod_id = self.current_module;
         let m = self.module(mod_id);
         let node = m.arena.get(stmt_id).clone();
@@ -57,17 +73,21 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let list: Vec<AstId> = m.arena.slice(stmts).to_vec();
                 self.with_scope(|this| {
+                    let mut returns = false;
                     for sid in list {
-                        this.check_stmt(sid);
+                        if this.check_stmt(sid) {
+                            returns = true;
+                        }
                     }
-                });
+                    returns
+                })
             }
             AstNode::VarDecl {
+                is_mut,
                 is_const,
                 name,
                 ty,
                 init,
-                ..
             } => {
                 let var_name = self.sym(mod_id, name);
                 let ann_ty = ty.map(|tid| self.resolve_type(mod_id, tid));
@@ -89,51 +109,122 @@ impl<'a> TypeChecker<'a> {
                     (Some(t), None) | (None, Some(t)) => t,
                     (None, None) => Type::Unknown,
                 };
-                if init.is_none() && matches!(final_ty, Type::DynArray(_) | Type::Map(_, _)) {
-                    self.mark_current_alloc();
-                }
                 self.program.expr_types.insert((mod_id, stmt_id), final_ty.clone());
-                self.define_binding(var_name, final_ty, is_const);
+                let lid =
+                    self.define_local(var_name, final_ty, is_mut && !is_const, is_const, span);
+                self.program.decl_locals.insert((mod_id, stmt_id), lid);
+                false
             }
             AstNode::Assign {
                 target,
+                op,
                 value,
-                ..
             } => {
-                if let Some(sym) = m.arena.root_ident(target) {
-                    let name = self.sym(mod_id, sym);
-                    if self.is_const_var(mod_id, &name) {
-                        self.err(
-                            mod_id,
-                            "E3005",
-                            format!("cannot reassign `const` `{name}`"),
-                            span,
-                        );
-                    }
-                }
                 let tty = self.check_expr(target, None);
-                if matches!(*self.module(mod_id).arena.get(target), AstNode::FieldAccess { .. })
-                    && !self.is_assignable_target(target)
+                let target_node = self.module(mod_id).arena.get(target).clone();
+                match target_node {
+                    AstNode::Ident(sym) => {
+                        let name = self.sym(mod_id, sym);
+                        if let Some((_, _, is_mut, is_const)) = self.lookup_local(&name) {
+                            if !is_mut {
+                                let msg = if is_const {
+                                    format!("cannot reassign `const` `{name}`")
+                                } else {
+                                    format!("cannot reassign immutable binding `{name}`")
+                                };
+                                self.err(mod_id, "E3005", msg, span);
+                            }
+                        } else if self.program.module_consts.contains_key(&(mod_id, name.clone())) {
+                            self.err(
+                                mod_id,
+                                "E3005",
+                                format!("cannot reassign `const` `{name}`"),
+                                span,
+                            );
+                        }
+                    }
+                    AstNode::FieldAccess {
+                        ..
+                    } => {
+                        if !self.is_assignable_target(target) {
+                            self.err(
+                                mod_id,
+                                "E3005",
+                                "cannot assign to field of temporary value struct",
+                                span,
+                            );
+                        } else if let Some(sym) = self.module(mod_id).arena.root_ident(target) {
+                            let name = self.sym(mod_id, sym);
+                            if let Some((_, root_ty, is_mut, _)) = self.lookup_local(&name)
+                                && matches!(root_ty, Type::Struct(_))
+                                && !is_mut
+                            {
+                                self.err(
+                                    mod_id,
+                                    "E3005",
+                                    format!(
+                                        "cannot mutate field of immutable value struct `{name}`"
+                                    ),
+                                    span,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let vty = self.check_expr(value, Some(&tty));
+                if op != AssignOp::Assign
+                    && !matches!(tty, Type::Unknown | Type::Error)
+                    && !tty.is_numeric()
                 {
                     self.err(
                         mod_id,
-                        "E3005",
-                        "cannot assign to field of temporary value struct",
+                        "E3013",
+                        format!(
+                            "compound assignment `{op:?}` requires numeric type, found `{tty}`"
+                        ),
+                        span,
+                    );
+                } else if !types_compatible(&tty, &vty) {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("type mismatch in assignment: expected `{tty}`, found `{vty}`"),
                         span,
                     );
                 }
-                let _ = self.check_expr(value, Some(&tty));
-                if let AstNode::Index {
-                    object,
-                    ..
-                } = *m.arena.get(target)
-                    && self
-                        .program
-                        .expr_type(mod_id, object)
-                        .is_some_and(|ty| matches!(ty, Type::Map(_, _)))
-                {
-                    self.mark_current_alloc();
+                false
+            }
+            AstNode::If {
+                cond,
+                capture,
+                then_branch,
+                else_branch,
+            } => {
+                let cty = self.check_expr(cond, (capture.is_none()).then_some(&Type::Bool));
+                if capture.is_none() && !types_compatible(&Type::Bool, &cty) {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("`if` condition must be `bool`, found `{cty}`"),
+                        span,
+                    );
                 }
+                let then_returns = self.with_scope(|this| {
+                    if let Some(cap_sym) = capture {
+                        let inner = match cty {
+                            Type::Optional(t) => *t,
+                            other => other,
+                        };
+                        let cname = this.sym(mod_id, cap_sym);
+                        let lid = this.define_local(cname, inner, false, false, span);
+                        this.program.decl_locals.insert((mod_id, stmt_id), lid);
+                    }
+                    this.check_stmt(then_branch)
+                });
+                let else_returns = else_branch.is_some_and(|eb| self.check_stmt(eb));
+                self.program.expr_types.insert((mod_id, stmt_id), Type::Unit);
+                then_returns && else_returns
             }
             AstNode::Return {
                 value,
@@ -149,102 +240,76 @@ impl<'a> TypeChecker<'a> {
                             span,
                         );
                     }
+                } else if expected != Type::Unit && !matches!(expected, Type::Unknown | Type::Error)
+                {
+                    self.err(
+                        mod_id,
+                        "E3003",
+                        format!("missing return value: expected `{expected}`"),
+                        span,
+                    );
                 }
+                true
             }
             AstNode::While {
                 cond,
                 body,
             } => {
-                let _ = self.check_expr(cond, Some(&Type::Bool));
-                self.check_stmt(body);
+                let cty = self.check_expr(cond, Some(&Type::Bool));
+                if !types_compatible(&Type::Bool, &cty) {
+                    self.err(
+                        mod_id,
+                        "E3002",
+                        format!("`while` condition must be `bool`, found `{cty}`"),
+                        span,
+                    );
+                }
+                self.loop_depth += 1;
+                let _ = self.check_stmt(body);
+                self.loop_depth -= 1;
+                false
             }
             AstNode::For {
-                index,
-                binding,
-                iter,
-                body,
+                ..
             } => {
-                let (index_ty, elem_ty) = match self.check_expr(iter, None) {
-                    Type::Slice(e) | Type::DynArray(e) => (Type::I64, *e),
-                    Type::Map(k, v) => {
-                        if index.is_some() {
-                            (*k, *v)
-                        } else {
-                            (Type::I64, *k)
-                        }
-                    }
-                    _ => (Type::I64, Type::I64),
-                };
-                self.with_scope(|this| {
-                    if let Some(idx_sym) = index {
-                        let name = this.sym(mod_id, idx_sym);
-                        this.define_var(name, index_ty);
-                    }
-                    let bname = this.sym(mod_id, binding);
-                    this.define_var(bname, elem_ty);
-                    this.check_stmt(body);
-                });
+                self.err(mod_id, "E3900", "unsupported syntax: `for` loops (use `while`)", span);
+                false
             }
             AstNode::ExprStmt {
                 expr,
             } => {
-                let _ = self.check_expr(expr, None);
+                if matches!(self.module(mod_id).arena.get(expr), AstNode::If { .. }) {
+                    self.check_stmt(expr)
+                } else {
+                    let _ = self.check_expr(expr, None);
+                    false
+                }
             }
             AstNode::Break {
-                value: Some(v),
+                value: Some(_),
             } => {
-                let _ = self.check_expr(v, None);
+                self.err(mod_id, "E3900", "unsupported syntax: `break` with value", span);
+                false
             }
             AstNode::Break {
                 value: None,
+            } => {
+                if self.loop_depth == 0 {
+                    self.err(mod_id, "E3017", "`break` outside of loop", span);
+                }
+                false
             }
-            | AstNode::Continue
-            | AstNode::Error => {}
+            AstNode::Continue => {
+                if self.loop_depth == 0 {
+                    self.err(mod_id, "E3017", "`continue` outside of loop", span);
+                }
+                false
+            }
+            AstNode::Error => false,
             _ => {
                 let _ = self.check_expr(stmt_id, None);
+                false
             }
-        }
-    }
-
-    pub(super) fn bind_pattern(&mut self, pat_id: AstId, scrutinee_ty: &Type) {
-        let mod_id = self.current_module;
-        let m = self.module(mod_id);
-        match *m.arena.get(pat_id) {
-            AstNode::Call {
-                callee,
-                args,
-                ..
-            } => {
-                let vname = match *m.arena.get(callee) {
-                    AstNode::EnumShorthand {
-                        name,
-                    }
-                    | AstNode::Ident(name) => Some(self.sym(mod_id, name)),
-                    _ => None,
-                };
-                let payload_tys = match (vname, scrutinee_ty) {
-                    (Some(vn), Type::Enum(eid)) => self
-                        .program
-                        .get_enum(*eid)
-                        .and_then(|e| e.variants.iter().find(|v| v.name == vn))
-                        .map(|v| v.payload.clone())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                for (i, &aid) in m.arena.slice(args).iter().enumerate() {
-                    if let AstNode::CallArg {
-                        value,
-                        ..
-                    } = *m.arena.get(aid)
-                        && let AstNode::Ident(bsym) = *m.arena.get(value)
-                    {
-                        let pty = payload_tys.get(i).cloned().unwrap_or(Type::Unknown);
-                        self.define_var(self.sym(mod_id, bsym), pty);
-                    }
-                }
-            }
-            AstNode::Ident(sym) => self.define_var(self.sym(mod_id, sym), scrutinee_ty.clone()),
-            _ => {}
         }
     }
 
@@ -258,13 +323,13 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => matches!(
                 self.program.expr_type(mod_id, object),
-                Some(Type::DynArray(_) | Type::Slice(_) | Type::Map(_, _) | Type::Unknown) | None
+                Some(Type::DynArray(_) | Type::Map(_, _) | Type::Unknown) | None
             ),
             AstNode::FieldAccess {
                 object,
                 ..
             } => match self.program.expr_type(mod_id, object) {
-                Some(Type::RefStruct(_) | Type::ArenaStruct(_) | Type::Unknown) | None => true,
+                Some(Type::RefStruct(_) | Type::Unknown) | None => true,
                 Some(Type::Struct(_)) => self.is_assignable_target(object),
                 _ => false,
             },

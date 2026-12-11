@@ -1,3 +1,4 @@
+mod lunasmith;
 mod oracle;
 
 use oracle::{DiffOutcome, OracleOutcome, TrapKind, diff_three_way, run_oracle};
@@ -14,22 +15,17 @@ fn assert_three_way(src: &str) {
         DiffOutcome::OracleCompileError(msg) => {
             panic!("oracle rejected valid source: {msg}\n{src}")
         }
-        DiffOutcome::VmCompileError {
-            optimize,
-            error,
-        } => {
-            panic!("compilation failed (optimize={optimize}): {error}\n{src}")
+        DiffOutcome::VmCompileError(error) => {
+            panic!("compilation failed: {error}\n{src}")
         }
         DiffOutcome::ArcLeak {
-            optimize,
             live_count,
-        } => panic!("ARC leak detected (optimize={optimize}, live={live_count}):\n{src}"),
+        } => panic!("ARC leak detected (live={live_count}):\n{src}"),
         DiffOutcome::Mismatch {
             oracle,
-            no_opt,
-            opt,
+            vm,
             detail,
-        } => panic!("{detail}\n  oracle={oracle:?}\n  no_opt={no_opt:?}\n  opt={opt:?}\n{src}"),
+        } => panic!("{detail}\n  oracle={oracle:?}\n  vm={vm:?}\n{src}"),
     }
 }
 
@@ -109,7 +105,7 @@ end
 }
 
 #[test]
-fn opt_equiv_leaf_inlining_and_named_args() {
+fn opt_equiv_leaf_inlining() {
     assert_three_way(
         r#"
 fn sum(a: i64, b: i64) -> i64
@@ -119,7 +115,7 @@ fn sub(a: i64, b: i64) -> i64
     return a * 10 - b
 end
 pub fn main() -> i64
-    return sum(17, 25) * 100 + sub(b = 3, a = 5)
+    return sum(17, 25) * 100 + sub(5, 3)
 end
 "#,
     );
@@ -132,18 +128,11 @@ fn opt_equiv_short_circuit_nil_ref_field_access() {
 ref struct Node
     x: i64
 end
-@arena
-struct ArenaNode
-    x: i64
-end
 pub fn main() -> i64
     var r: Node = nil
-    var a: ArenaNode = nil
     var score: i64 = 0
     if r != nil and r.x == 1 then score += 100 end
     if r == nil or r.x == 1 then score += 10 end
-    if a != nil and a.x == 1 then score += 100 end
-    if a == nil or a.x == 1 then score += 1 end
     return score
 end
 "#,
@@ -151,7 +140,7 @@ end
 }
 
 #[test]
-fn opt_equiv_maps_len_iteration_and_miss() {
+fn opt_equiv_maps_len_and_miss() {
     assert_three_way(
         r#"
 pub fn main() -> i64
@@ -160,9 +149,6 @@ pub fn main() -> i64
     if hi[99] != 0 then return 2 end
     if hi.len != 0 then return 3 end
     if hi.get(99) != nil then return 4 end
-    var empty_hi_count = 0
-    for _, _ in hi do empty_hi_count += 1 end
-    if empty_hi_count != 0 then return 5 end
     hi[10] = 100
     hi[20] = 200
     hi[30] = 300
@@ -174,22 +160,6 @@ pub fn main() -> i64
     if hi.get(20) |v| then hi_hit = v end
     if hi_hit != 250 then return 9 end
     if hi.get(40) != nil then return 10 end
-    var hi_k_sum = 0
-    var hi_v_sum = 0
-    var hi_entries = 0
-    for k, v in hi do
-        hi_k_sum += k
-        hi_v_sum += v
-        hi_entries += 1
-    end
-    if hi_entries != 3 or hi_k_sum != 60 or hi_v_sum != 650 then return 11 end
-    var hi_k_only = 0
-    var hi_k_count = 0
-    for k in hi do
-        hi_k_only += k
-        hi_k_count += 1
-    end
-    if hi_k_count != 3 or hi_k_only != 60 then return 12 end
 
     var sm: [str]i64 = {}
     if sm.len != 0 or len(sm) != 0 or sm.len() != 0 then return 21 end
@@ -201,16 +171,6 @@ pub fn main() -> i64
     sm["gamma_heap_allocated_key"] = 30
     sm["beta"] = 25
     if sm.len != 3 or sm["beta"] != 25 or sm["delta"] != 0 or sm.len != 3 then return 26 end
-    var sm_klen_sum = 0
-    var sm_v_sum = 0
-    for k, v in sm do
-        sm_klen_sum += k.len()
-        sm_v_sum += v
-    end
-    if sm_klen_sum != 33 or sm_v_sum != 65 then return 31 end
-    var sm_k_only_len = 0
-    for k in sm do sm_k_only_len += k.len() end
-    if sm_k_only_len != 33 then return 32 end
     return 42
 end
 "#,
@@ -249,16 +209,10 @@ end
 fn numeric_div_zero_and_rem_zero_traps() {
     assert_three_way("pub fn main() -> i64\n let z = 0\n return 42 / z\nend\n");
     assert_three_way("pub fn main() -> i64\n let z = 0\n return 42 % z\nend\n");
-    assert_three_way(
-        "pub fn main() -> u64\n let a: u64 = 42\n let z: u64 = 0\n return a / z\nend\n",
-    );
-    assert_three_way(
-        "pub fn main() -> u64\n let a: u64 = 42\n let z: u64 = 0\n return a % z\nend\n",
-    );
 }
 
 #[test]
-fn numeric_shifts_and_signed_vs_unsigned() {
+fn numeric_shifts_i64() {
     assert_three_way(
         r#"
 pub fn main() -> i64
@@ -271,19 +225,6 @@ pub fn main() -> i64
     if s64 == 1 then score += 2 end
     if s_neg == (-9223372036854775807 - 1) then score += 4 end
     if ashr == -4 then score += 8 end
-
-    let u_max: u64 = (-1) as u64
-    let u_one: u64 = 1
-    let u_lshr: u64 = u_max >> u_one
-    let u_div: u64 = u_max / 2
-    let u_rem: u64 = u_max % 10
-    if u_max > u_one then score += 16 end
-    if u_lshr == (9223372036854775807 as u64) then score += 32 end
-    if u_div == u_lshr then score += 64 end
-    if u_rem == 5 then score += 128 end
-
-    let big_u32: u32 = (1 as u32) << 40
-    if (big_u32 as u64) == ((1 as u64) << 40) then score += 256 end
     return score
 end
 "#,
@@ -305,15 +246,11 @@ pub fn main() -> i64
     if (nan == nan) == false and (nan != nan) == true then score += 1 end
     if (nan < 0.0) == false and (nan > 0.0) == false then score += 2 end
     if neg_zero == 0.0 then score += 4 end
-    if (nan as i64) == 0 and (nan as u64) == 0 then score += 8 end
+    if (nan as i64) == 0 then score += 8 end
     if (pos_inf as i64) == 9223372036854775807 then score += 16 end
     if (neg_inf as i64) == (-9223372036854775807 - 1) then score += 32 end
-    if (pos_inf as u64) == ((-1) as u64) then score += 64 end
-    if (neg_inf as u64) == 0 and ((-5.5) as u64) == 0 then score += 128 end
     if (neg_zero as bool) == false and ((-0.5) as bool) == true then score += 256 end
-    if ((-3.9) as i64) == -3 and (3.9 as u64) == 3 then score += 512 end
-    if ((1.0e30 as u8) as u64) == 255 and ((1.0e30 as i32) as i64) == -1 then score += 1024 end
-    if ((-1.5) as u8) as u64 == 0 and ((-1.0e30) as i32) as i64 == 0 then score += 2048 end
+    if ((-3.9) as i64) == -3 then score += 512 end
     return score
 end
 "#,
@@ -325,43 +262,8 @@ fn numeric_scalar_return_types() {
     assert_three_way("pub fn main() -> f64\n return 3.25 * 2.0\nend\n");
     assert_three_way("pub fn main() -> f64\n let z = 0.0\n return z / z\nend\n");
     assert_three_way("pub fn main() -> f64\n let z = 0.0\n return -1.0 / z\nend\n");
-    assert_three_way("pub fn main() -> f32\n return 1.5 as f32\nend\n");
-    assert_three_way("pub fn main() -> u64\n return (-5) as u64\nend\n");
     assert_three_way("pub fn main() -> bool\n return 10 > 3\nend\n");
     assert_three_way("pub fn main() -> unit\n let x = 1 + 2\n return\nend\n");
-}
-
-#[test]
-fn numeric_narrow_u8_i32_f32_cross_type_casts_and_64bit_word_ops() {
-    assert_three_way(
-        r#"
-pub fn main() -> i64
-    var score: i64 = 0
-    let a: u8 = 200
-    let b: u8 = 100
-    if ((a + b) as u64) == 300 then score += 1 end
-    if (((a + b) as u64) as u8) as u64 == 44 then score += 2 end
-
-    let x: i32 = 2000000000
-    let y: i32 = 2000000000
-    if ((x + y) as i64) == 4000000000 then score += 4 end
-    if (((x + y) as i64) as i32) as i64 == -294967296 then score += 8 end
-
-    let d: f64 = 1.0000001
-    let f: f32 = d as f32
-    if (f as f64) != d then score += 16 end
-
-    let nan = 0.0 / 0.0
-    if ((nan as i32) as i64) == 0 and ((nan as u8) as u64) == 0 then score += 32 end
-    if ((300.7 as u8) as u64) == 44 then score += 64 end
-
-    let neg: i64 = -1
-    let as_u: u64 = neg as u64
-    if (as_u as i64) == -1 then score += 128 end
-    return score
-end
-"#,
-    );
 }
 
 // =========================================================================
@@ -447,46 +349,12 @@ fn strings_slice_traps() {
     );
 }
 
-#[test]
-fn fstring_formatting_specs() {
-    assert_three_way(
-        r#"
-pub fn main() -> i64
-    var score: i64 = 0
-    let n: i64 = 255
-    let neg: i64 = -42
-    let neg1: i64 = -1
-    let pi: f64 = 3.14159
-    let negf: f64 = -3.5
-    let z = 0.0
-    let nz = -0.0
-    let nan = z / z
-    let inf = 1.0 / z
-    let ninf = -1.0 / z
-    let s = "hi"
-    let b = true
-
-    if f"{{ {n} }}" == "{ 255 }" then score += 1 end
-    if f"{n:x}|{n:X}|{n:#x}|{n:#X}" == "ff|FF|0xff|0XFF" then score += 2 end
-    if f"{5:b}|{5:#b}|{9:o}|{9:#o}" == "101|0b101|11|0o11" then score += 4 end
-    if f"{neg1:x}" == "ffffffffffffffff" then score += 8 end
-    if f"{pi:.2}|{negf:08.2}|{nz:.2}" == "3.14|-0003.50|-0.00" then score += 16 end
-    if f"{neg:05}|{n:#06x}|{neg:>5}|{neg:<5}|{neg:^5}" == "-0042|0x00ff|  -42|-42  | -42 " then score += 32 end
-    if f"{s:*>5}|{s:_<5}|{s:.^5}|{b:>6}" == "***hi|hi___|..hi.|  true" then score += 64 end
-    if f"{nan}|{inf}|{ninf}|{42:é>5}|{1:0>5}" == "NaN|inf|-inf|   42|00001" then score += 128 end
-    if f"{inf:06}|{nan:05}" == "000inf|00NaN" and f"{7:300}".len == 255 then score += 256 end
-    return score
-end
-"#,
-    );
-}
-
 // =========================================================================
-// 5. Value vs Reference semantics, Arena, Slices, Optionals, Defaults
+// 5. Value vs Reference semantics, Slices, Optionals, Defaults
 // =========================================================================
 
 #[test]
-fn mem_value_vs_ref_and_arena_alloc() {
+fn mem_value_vs_ref() {
     assert_three_way(
         r#"
 struct ValPt
@@ -506,18 +374,14 @@ ref struct RefPt
     x: i64
     y: i64
 end
-@arena
-struct ArenaPt
-    x: i64
-    y: i64
+fn mutate_copy(p: ValPt) -> i64
+    var q = p
+    q.x += 50
+    return q.x
 end
-fn (self: ValPt) mutate_copy() -> i64
-    self.x += 50
-    return self.x
-end
-fn (self: RefPt) bump(delta: i64) -> i64
-    self.x += delta
-    return self.x
+fn bump_ref(p: RefPt, delta: i64) -> i64
+    p.x += delta
+    return p.x
 end
 fn bump_val(p: ValPt) -> i64
     var q = p
@@ -530,21 +394,14 @@ pub fn main() -> i64
     var v2 = v1
     v2.x = 99
     let r = bump_val(v1)
-    let m = v1.mutate_copy()
+    let m = mutate_copy(v1)
     if v1.x == 3 and v2.x == 99 and r == 103 and m == 53 then score += 1 end
 
     let r1 = RefPt{ x = 10, y = 20 }
     let r2 = r1
     r2.x = 50
-    let r3 = r1.bump(7)
+    let r3 = bump_ref(r1, 7)
     if r1.x == 57 and r2.x == 57 and r3 == 57 then score += 2 end
-
-    let a1 = ArenaPt{ x = 7, y = 8 }
-    let a2 = arena_alloc(a1)
-    a2.x = 77
-    if a1.x == 7 and a2.x == 77 then score += 4 end
-    a1.y = 88
-    if a2.y == 8 then score += 8 end
 
     var b1 = Bag{ n = 1, arr = [10], inn = Inner{ x = 2, y = 3 } }
     var b2 = b1
@@ -566,28 +423,7 @@ fn mem_nil_ref_deref_traps() {
 }
 
 #[test]
-fn mem_slices_views_and_traps() {
-    assert_three_way(
-        r#"
-pub fn main() -> i64
-    let a = [10, 20, 30, 40, 50]
-    let s1 = a[1..4]
-    let s2 = s1[1..=2]
-    a[2] = 999
-    s2[1] = 888
-    if s1.len == 3 and s2.len == 2 and s1[1] == 999 and a[3] == 888 then
-        return 42
-    end
-    return 0
-end
-"#,
-    );
-    assert_three_way(
-        "pub fn main() -> i64\n let a = [1, 2, 3]\n let s = a[1..4]\n return s.len\nend\n",
-    );
-    assert_three_way(
-        "pub fn main() -> i64\n let a = [1, 2, 3]\n let s = a[0..=3]\n return s.len\nend\n",
-    );
+fn mem_array_oob_traps() {
     assert_three_way("pub fn main() -> i64\n let a = [1, 2]\n a[2] = 9\n return 0\nend\n");
 }
 
@@ -595,10 +431,6 @@ end
 fn uninit_defaults_and_omitted_struct_fields() {
     assert_three_way(
         r#"
-enum E
-    A
-    B
-end
 ref struct R
     v: i64
 end
@@ -607,10 +439,8 @@ struct S
     b: bool
     f: f64
     s: str
-    e: E
     o: ?i64
     r: R
-    sl: []i64
     arr: [..]i64
     mp: [i64]i64
 end
@@ -618,8 +448,8 @@ pub fn main() -> i64
     var x: S
     var score: i64 = 0
     if x.i == 0 and x.b == false and x.f == 0.0 and x.s == "" then score += 1 end
-    if x.e == .A and x.o == nil and x.r == nil then score += 2 end
-    if x.sl.len == 0 and x.arr.len == 0 and x.mp.len == 0 then score += 4 end
+    if x.o == nil and x.r == nil then score += 2 end
+    if x.arr.len == 0 and x.mp.len == 0 then score += 4 end
     let x2 = S{ i = 9 }
     if x2.i == 9 and x2.s == "" and x2.arr.len == 0 then score += 8 end
     return score
@@ -666,42 +496,6 @@ end
 // =========================================================================
 // 6. Collections & loops (ranges, array length capture, map misses)
 // =========================================================================
-
-#[test]
-fn loops_ranges_and_captured_array_len() {
-    assert_three_way(
-        r#"
-ref struct Counter
-    n: i64
-end
-fn lo_fn(c: Counter) -> i64
-    c.n += 1
-    return 1
-end
-fn hi_fn(c: Counter) -> i64
-    c.n += 10
-    return 5
-end
-pub fn main() -> i64
-    let c = Counter{ n = 0 }
-    var sum: i64 = 0
-    for i in lo_fn(c)..hi_fn(c) do sum += i end  // 1+2+3+4 = 10, c.n = 11
-    for i in 1..=5 do sum += i end                // +15 = 25
-    for i in 5..3 do sum += 100 end               // empty
-    for i in 5..=4 do sum += 100 end              // empty
-    for i in -2..=1 do sum += i end               // -2-1+0+1 = -2 => 23
-
-    let arr = [10, 20, 30]
-    var idx_sum: i64 = 0
-    for i, x in arr do
-        idx_sum += i * 100 + x
-        arr.push(999)
-    end
-    return c.n * 1000000 + sum * 1000 + idx_sum + arr.len
-end
-"#,
-    );
-}
 
 #[test]
 fn maps_miss_zero_values_scalar_str_ref_and_multifield_struct() {
@@ -755,8 +549,12 @@ struct S
     a: i64
 end
 fn make_s(tag: i64) -> S
+    var s = "dyn_heap_string_3_12345678901234567890"
+    if tag == 2 then
+        s = "dyn_heap_string_2_12345678901234567890"
+    end
     return S{
-        label = f"dyn_heap_string_{tag}_12345678901234567890",
+        label = s,
         items = [tag, tag + 1],
         a = tag * 10 + 7,
     }
@@ -766,7 +564,7 @@ pub fn main() -> i64
 
     var ms: [str]S = {}
     ms["k"] = S{
-        label = f"map_str_{1}_12345678901234567890",
+        label = "map_str_" + "1_12345678901234567890",
         items = [10, 20],
         a = 42,
     }
@@ -777,7 +575,7 @@ pub fn main() -> i64
 
     var mi: [i64]S = {}
     mi[5] = S{
-        label = f"int_map_{5}_12345678901234567890",
+        label = "int_map_" + "5_12345678901234567890",
         items = [30],
         a = 99,
     }
@@ -788,11 +586,10 @@ pub fn main() -> i64
     end
 
     let arr = [
-        S{ label = "heap_allocated_slice_elem_0_1234567890", items = [1], a = 11 },
-        S{ label = "heap_allocated_slice_elem_1_1234567890", items = [2], a = 22 },
+        S{ label = "heap_allocated_elem_0_1234567890", items = [1], a = 11 },
+        S{ label = "heap_allocated_elem_1_1234567890", items = [2], a = 22 },
     ]
-    let sl = arr[0..2]
-    if sl[0].a == 11 and sl[1].a == 22 then score += 8 end
+    if arr[0].a == 11 and arr[1].a == 22 then score += 8 end
 
     let s = S{ label = "heap_allocated_paren_local_1234567890", items = [3], a = 55 }
     if (s).a == 55 and (make_s(4)).a == 47 then score += 16 end
@@ -808,16 +605,11 @@ end
 // =========================================================================
 
 #[test]
-fn control_flow_nested_loops_recursion_match_and_prec() {
+fn control_flow_nested_loops_recursion_and_prec() {
     assert_three_way(
         r#"
 const BASE: i64 = 10
 const DERIVED: i64 = BASE * 3 + 2
-enum Color
-    Red
-    Green
-    Blue
-end
 fn fib(n: i64) -> i64
     if n <= 1 then return n end
     return fib(n - 1) + fib(n - 2)
@@ -836,15 +628,6 @@ fn classify(x: i64) -> i64
         return 500
     end
 end
-fn match_color(c: Color) -> i64
-    var out: i64 = 0
-    match c
-        case .Red => out = 10
-        case .Green => out = 20
-        case _ => out = 30
-    end
-    return out
-end
 pub fn main() -> i64
     var total: i64 = 0
     var i: i64 = 0
@@ -858,29 +641,20 @@ pub fn main() -> i64
             total += i * 10 + j
         end
     end
-    var m: i64 = 0
-    match 2
-        case 2 => m += 100
-        case 2 => m += 999
-        case _ => m += 1
-    end
-    match 99
-        case 1 => m += 999
-    end
     var prec: i64 = 0
     if DERIVED == 32 then prec += 1 end
     if (true or false and false) == true then prec += 2 end
     if (1 | 2 ^ 3 & 1) == (1 | (2 ^ (3 & 1))) then prec += 4 end
     if ~0 == -1 then prec += 8 end
     let cls = classify(1) + classify(2) + classify(3) + classify(4) + classify(5)
-    return total + fib(7) + m + match_color(Color.Green) + match_color(.Blue) + prec + cls
+    return total + fib(7) + prec + cls
 end
 "#,
     );
 }
 
 #[test]
-fn eval_order_named_args_methods_and_literals() {
+fn eval_order_args_and_literals() {
     assert_three_way(
         r#"
 ref struct Log
@@ -890,8 +664,8 @@ struct Pair
     x: i64
     y: i64
 end
-fn (self: Log) combine(a: i64, b: i64, c: i64) -> i64
-    return self.val * 1000 + a * 100 + b * 10 + c
+fn combine(l: Log, a: i64, b: i64, c: i64) -> i64
+    return l.val * 1000 + a * 100 + b * 10 + c
 end
 fn push_digit(log: Log, d: i64) -> i64
     log.val = log.val * 10 + d
@@ -903,7 +677,7 @@ fn get_log(log: Log) -> Log
 end
 pub fn main() -> i64
     let log = Log{ val = 0 }
-    let res = get_log(log).combine(c = push_digit(log, 3), a = push_digit(log, 1), b = push_digit(log, 2))
+    let res = combine(get_log(log), push_digit(log, 1), push_digit(log, 2), push_digit(log, 3))
     let log2 = Log{ val = 0 }
     let p = Pair{ y = push_digit(log2, 1), x = push_digit(log2, 2) }
     let a = [push_digit(log2, 3), push_digit(log2, 4)]
@@ -921,9 +695,7 @@ fn oracle_rejects_non_core_and_guards_fuel_stack() {
         "inline fn f() -> i64\n return 1\nend\npub fn main() -> i64\n return f()\nend\n",
         "fn f(a: i64 = 1) -> i64\n return a\nend\npub fn main() -> i64\n return f()\nend\n",
         "struct S\n x: i64 = 1\nend\npub fn main() -> i64\n return 0\nend\n",
-        "enum E\n A(i64)\nend\npub fn main() -> i64\n return 0\nend\n",
         "pub fn main() -> i64\n while true do\n break 1\n end\n return 0\nend\n",
-        "pub fn main() -> i64\n match 1\n case 1 if true => return 1\n end\n return 0\nend\n",
         "pub fn main() -> i64\n let x: !i64 = 1\n return 0\nend\n",
         "pub fn main() -> i64\n let f = |x: i64| x + 1\n return 0\nend\n",
         "pub fn main() -> i64\n let x = if true then 1 else 2 end\n return x\nend\n",
@@ -952,7 +724,11 @@ fn oracle_rejects_non_core_and_guards_fuel_stack() {
 
 #[test]
 fn trap_with_live_arc_objects() {
-    assert_three_way(
+    fn assert_trap(src: &str) {
+        let outcome = diff_three_way(src);
+        assert!(oracle::ExpectedOutcome::Trap(TrapKind::TrapOob).matches(&outcome), "{outcome:?}");
+    }
+    assert_trap(
         r#"
 pub fn main() -> i64
     let s = "heap_allocated_string_longer_than_sso_buffer_1234567890"
@@ -961,7 +737,7 @@ pub fn main() -> i64
 end
 "#,
     );
-    assert_three_way(
+    assert_trap(
         r#"
 ref struct Node
     x: i64
@@ -991,27 +767,6 @@ end
 fn divergence_nan_cast_to_bool() {
     assert_three_way(
         "pub fn main() -> bool\n let z = 0.0\n let nan = z / z\n return nan as bool\nend\n",
-    );
-}
-
-#[test]
-fn divergence_u8_same_type_narrowing_cast_after_arith() {
-    assert_three_way(
-        "pub fn main() -> u64\n let a: u8 = 200\n let b: u8 = 100\n return ((a + b) as u8) as u64\nend\n",
-    );
-}
-
-#[test]
-fn divergence_i32_same_type_narrowing_cast_after_arith() {
-    assert_three_way(
-        "pub fn main() -> i64\n let x: i32 = 2000000000\n let y: i32 = 2000000000\n return ((x + y) as i32) as i64\nend\n",
-    );
-}
-
-#[test]
-fn divergence_f32_same_type_rounding_cast_after_arith() {
-    assert_three_way(
-        "pub fn main() -> i64\n let a: f32 = 1.0\n let b: f32 = 1.0e-8\n let c: f32 = (a + b) as f32\n if (c as f64) == 1.0 then return 1 end\n return 0\nend\n",
     );
 }
 
@@ -1144,21 +899,21 @@ pub fn main() -> i64
     let r = RefS{
         x = 5,
         arr = [10, 20],
-        pts = [ValS{ label = f"elem_{0}_12345678901234567890", x = 1, y = 2 }],
+        pts = [ValS{ label = "elem_" + "0_12345678901234567890", x = 1, y = 2 }],
     }
     r.arr[step(log, 1, 1)] += step(log, 2, 3)
     r.pts[step(log, 3, 0)].x = step(log, 4, 41)
     r.pts[0].y += 5
 
     var mi: [i64]ValS = {
-        7 = ValS{ label = f"int_{7}_12345678901234567890", x = 10, y = 20 },
+        7 = ValS{ label = "int_" + "7_12345678901234567890", x = 10, y = 20 },
     }
     mi[7].x = 1
     mi[8].x = 2
     mi[8].y += 6
 
     var ms: [str]ValS = {
-        "k" = ValS{ label = f"str_{9}_12345678901234567890", x = 30, y = 40 },
+        "k" = ValS{ label = "str_" + "9_12345678901234567890", x = 30, y = 40 },
     }
     ms["k"].x = 3
     ms["miss"].x = 4
@@ -1189,57 +944,6 @@ end
 }
 
 #[test]
-fn match_constant_negative_enum_qualified_patterns() {
-    assert_three_way(
-        r#"
-enum Color
-    Red
-    Green
-    Blue
-end
-const MAGIC: i64 = 77
-const NEG_MAGIC: i64 = -9
-const FAVORITE: Color = Color.Blue
-
-fn classify_int(x: i64) -> i64
-    match x
-        case -2 => return 20
-        case -1 => return 10
-        case MAGIC => return 30
-        case NEG_MAGIC => return 40
-        case 0 => return 5
-        case _ => return 99
-    end
-    return 0
-end
-
-fn classify_color(c: Color) -> i64
-    match c
-        case Color.Red => return 1
-        case .Green => return 2
-        case FAVORITE => return 4
-        case _ => return 0
-    end
-    return 0
-end
-
-pub fn main() -> i64
-    var acc: i64 = 0
-    acc += classify_int(-2)
-    acc += classify_int(-1)
-    acc += classify_int(77)
-    acc += classify_int(-9)
-    acc += classify_int(123)
-    acc += classify_color(Color.Red) * 1000
-    acc += classify_color(.Green) * 1000
-    acc += classify_color(Color.Blue) * 1000
-    return acc
-end
-"#,
-    );
-}
-
-#[test]
 fn loop_phi_mixes_owned_and_borrowed_strings() {
     let outcome = diff_three_way(
         r#"
@@ -1248,12 +952,14 @@ pub fn main() -> i64
     var s: str = "initial heap " + "string"
     var t: str = arr[0]
     var score: i64 = 0
-    for i in 0..4 do
+    var i: i64 = 0
+    while i < 4 do
         if i % 2 == 0 then
             s = arr[0]
             t = t + "x"
         end
         score += s.len + t.len
+        i += 1
     end
     return score + s.len + t.len
 end
@@ -1269,13 +975,305 @@ fn map_str_overwrite_does_not_leak() {
 pub fn main() -> i64
     var ms: [str]str = {"k" = "initial heap " + "value one"}
     var mi: [i64]str = {1 = "initial int-key " + "value one"}
-    for i in 0..4 do
+    var i: i64 = 0
+    while i < 4 do
         ms["k"] = "updated heap " + "string value"
         mi[1] = "updated int-key " + "string value"
+        i += 1
     end
     return ms["k"].len + mi[1].len
 end
 "#,
     );
     assert!(matches!(outcome, DiffOutcome::AgreeOk { .. }), "{outcome:?}");
+}
+
+#[test]
+fn map_item_overwrite_does_not_leak() {
+    assert_three_way(
+        r#"
+struct Item
+    label: str
+    tag: i64
+end
+
+pub fn main() -> i64
+    var mi: [i64]Item = {1 = Item{ label = "initial heap " + "item one", tag = 1 }}
+    var ms: [str]Item = {"k" = Item{ label = "initial str-key " + "item one", tag = 2 }}
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 4 do
+        let a = Item{ label = "updated int-key " + "heap string", tag = i + 10 }
+        let b = Item{ label = "updated str-key " + "heap string", tag = i + 20 }
+        mi[1] = a
+        ms["k"] = b
+        acc += mi[1].label.len + mi[1].tag + ms["k"].label.len + ms["k"].tag
+        i += 1
+    end
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn map_get_coalesce_str_sso_and_heap() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var mi: [i64]str = {
+        1 = "sso",
+        2 = "heap string " + "stored in int map"
+    }
+    var ms: [str]str = {
+        "a" = "ok",
+        "b" = "heap string " + "stored in str map"
+    }
+    let h1 = mi.get(1) ?? "fallback"
+    let h2 = mi.get(2) ?? ("heap " + "fallback value")
+    let m1 = mi.get(99) ?? "miss-sso"
+    let m2 = mi.get(98) ?? ("miss heap " + "fallback str")
+
+    let sh1 = ms.get("a") ?? "fallback"
+    let sh2 = ms.get("b") ?? ("heap " + "fallback value")
+    let sm1 = ms.get("z") ?? "miss-sso"
+    let sm2 = ms.get("y") ?? ("miss heap " + "fallback str")
+
+    // Mutate and overwrite maps while previously coalesced strings are still live.
+    mi[1] = "overwritten " + "heap string 1"
+    mi[2] = "x"
+    ms["a"] = "overwritten " + "heap string 2"
+    ms["b"] = "y"
+
+    return h1.len + h2.len + m1.len + m2.len
+        + sh1.len + sh2.len + sm1.len + sm2.len
+        + mi[1].len + mi[2].len + ms["a"].len + ms["b"].len
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_shadowing_across_blocks_if_cap_while_for() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var acc: i64 = 0
+    let x: i64 = 100
+    if true then
+        let x: str = "shadowed-heap-string"
+        acc += x.len
+    end
+    acc += x
+
+    let cap: i64 = 11
+    let opt: ?i64 = 22
+    if opt |cap| then
+        acc += cap
+    end
+    acc += cap
+
+    var i: i64 = 50
+    var loop_idx: i64 = 0
+    while loop_idx < 5 do
+        let i = loop_idx
+        acc += i
+        loop_idx += 1
+    end
+    acc += i
+
+    var w: i64 = 0
+    while w < 3 do
+        let i: str = "abc"
+        acc += i.len
+        w += 1
+    end
+    acc += i
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_loop_break_continue_early_return_live_arc() {
+    assert_three_way(
+        r#"
+ref struct Node
+    tag: i64
+    label: str
+end
+fn worker(limit: i64) -> i64
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < limit do
+        let cur = i
+        i += 1
+        let s = "heap-prefix-" + "suffix"
+        let arr: [..]i64 = [cur, cur + 1, cur + 2]
+        let node = Node{ tag = cur, label = s }
+        if cur == 2 then
+            continue
+        end
+        if cur == 5 then
+            break
+        end
+        if cur == 4 and limit == 10 then
+            return sum + arr.len + node.label.len
+        end
+        sum += node.tag + arr[1] + s.len
+    end
+    return sum
+end
+pub fn main() -> i64
+    return worker(4) + worker(10)
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_cross_fn_arc_struct_and_optional_passing() {
+    assert_three_way(
+        r#"
+struct Item
+    label: str
+    count: i64
+end
+fn make_opt(flag: bool, s: str) -> ?Item
+    if !flag then
+        return nil
+    end
+    return Item{ label = s + "-ok", count = s.len }
+end
+fn consume(x: ?Item) -> i64
+    if x |it| then
+        return it.label.len + it.count
+    end
+    return -1
+end
+pub fn main() -> i64
+    let a = make_opt(true, "long-heap-string-payload")
+    let b = make_opt(false, "ignored")
+    return consume(a) + consume(b)
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_self_assign_and_nested_arc_containers() {
+    assert_three_way(
+        r#"
+struct Item
+    name: str
+    val: i64
+end
+struct Bundle
+    list: [..]str
+    dict: [str]str
+end
+ref struct Chain
+    val: i64
+    child: ?Chain
+end
+pub fn main() -> i64
+    var arr: [..]Item = [
+        Item{ name = "heap-item-" + "zero", val = 10 },
+        Item{ name = "heap-item-" + "one", val = 20 }
+    ]
+    arr[0] = arr[0]
+    arr[1] = arr[0]
+
+    let c2 = Chain{ val = 2, child = nil }
+    let c1 = Chain{ val = 1, child = c2 }
+    c1.child = c1.child
+
+    var nested: [..][..]str = [["a", "heap-string-" + "01"], ["b"]]
+    nested[0].push("heap-string-" + "02")
+    let b = Bundle{
+        list = ["x", "heap-string-" + "bundle"],
+        dict = { "k" = "heap-map-" + "val" }
+    }
+    var child_sum: i64 = 0
+    if c1.child |ch| then
+        child_sum = ch.val
+    end
+    return arr[0].name.len + arr[1].val + child_sum + nested[0][2].len + b.list[1].len + b.dict["k"].len
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_optional_str_containers_nil_and_heap_overwrites() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var arr: [..]?str = [nil, "sso", "heap-str-" + "initial"]
+    arr[0] = "heap-str-" + "fill-nil"
+    arr[1] = nil
+    arr[2] = "heap-str-" + "replaced"
+
+    var mp: [str]?str = {
+        "a" = nil,
+        "b" = "heap-map-" + "init"
+    }
+    mp["a"] = "heap-map-" + "filled"
+    mp["b"] = nil
+    mp["c"] = "sso"
+
+    var acc: i64 = 0
+    var idx: i64 = 0
+    while idx < arr.len do
+        acc += (arr[idx] ?? "none").len
+        idx += 1
+    end
+    acc += (mp["a"] ?? "nil").len + (mp["b"] ?? "nil").len + (mp["c"] ?? "nil").len
+    return acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_map_rehash_64_plus() {
+    assert_three_way(
+        r#"
+pub fn main() -> i64
+    var m: [i64]str = nil
+    var i: i64 = 0
+    while i < 80 do
+        m[i] = "heap-entry-" + "payload"
+        i += 1
+    end
+    i = 0
+    while i < 40 do
+        m[i] = "updated"
+        i += 1
+    end
+    var map_acc: i64 = 0
+    i = 0
+    while i < 80 do
+        map_acc += i + m[i].len
+        i += 1
+    end
+    return m.len + map_acc
+end
+"#,
+    );
+}
+
+#[test]
+fn phase5_high_register_pressure_245() {
+    let mut src = String::from("pub fn main() -> i64\n");
+    for i in 0..180 {
+        src.push_str(&format!("    let v{i}: i64 = {}\n", i + 1));
+    }
+    src.push_str("    var sum: i64 = 0\n");
+    for i in 0..180 {
+        src.push_str(&format!("    sum += v{i}\n"));
+    }
+    src.push_str("    return sum\nend\n");
+    assert_three_way(&src);
 }

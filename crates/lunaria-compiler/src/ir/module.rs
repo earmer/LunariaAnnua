@@ -66,20 +66,6 @@ pub fn generate_module_spanned_with_options(
     checked: &CheckedProgram,
     strip_debug: bool,
 ) -> Result<Module, LowerError> {
-    generate_module_with_flags(graph, checked, strip_debug, true)
-}
-
-/// Compiles a checked multi-file program with explicit debug and optimization flags.
-///
-/// `optimize == false` disables leaf-call inlining, SROA, LICM, BCE and BranchCmp
-/// fusion. Predecessor recomputation, ARC elision, register allocation and
-/// emission are mandatory and always run.
-pub fn generate_module_with_flags(
-    graph: &ModuleGraph,
-    checked: &CheckedProgram,
-    strip_debug: bool,
-    optimize: bool,
-) -> Result<Module, LowerError> {
     let mut code = Vec::new();
     let mut constants = Vec::new();
     let mut const_map = HashMap::new();
@@ -162,24 +148,54 @@ pub fn generate_module_with_flags(
     }
 
     // Compile each function body through the unified SSA IR pipeline.
+    let structs = lower::build_struct_table(checked)?;
+    let sigs = crate::ir::verify::SemSigTable::from_checked(checked)?;
     for i in 0..checked.functions.len() {
         let fn_id = FnId(i);
         let finfo = &checked.functions[i];
         let entry_pc = code.len() as u32;
         let file_id = file_ids.get(&finfo.module).copied();
-        let Some(mut ir_func) =
-            lower::lower_function_with_optimize(graph, checked, fn_id, file_id, optimize)?
-        else {
+        let Some(mut sem_func) = lower::lower_function(graph, checked, fn_id, file_id)? else {
             return Err(LowerError::at(
                 finfo.module,
                 finfo.span,
                 format!("unsupported construct in `{}`", finfo.name),
             ));
         };
-        opt::optimize_with_flags(&mut ir_func, optimize);
+        opt::prune_unreachable_blocks(&mut sem_func);
+        crate::ir::verify::verify_ir_with_sigs(&sem_func, &structs, Some(&sigs)).map_err(
+            |msg| {
+                LowerError::at(
+                    finfo.module,
+                    finfo.span,
+                    format!("verify_ir after lowering `{}`: {msg}", finfo.name),
+                )
+            },
+        )?;
+        opt::pass_sem_arc(&mut sem_func, &structs);
+        sem_func.recompute_preds();
+        crate::ir::verify::verify_ir_with_sigs(&sem_func, &structs, Some(&sigs)).map_err(
+            |msg| {
+                LowerError::at(
+                    finfo.module,
+                    finfo.span,
+                    format!("verify_ir after ARC `{}`: {msg}", finfo.name),
+                )
+            },
+        )?;
+        let mut ir_func = crate::ir::expand::expand_slots(&sem_func, &structs)
+            .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
+        opt::finalize_flat_ir(&mut ir_func);
+        crate::ir::verify::verify_flat_ir(&ir_func).map_err(|msg| {
+            LowerError::at(
+                finfo.module,
+                finfo.span,
+                format!("verify_flat_ir `{}`: {msg}", finfo.name),
+            )
+        })?;
         let ra = regalloc::allocate_regs(&ir_func)
             .map_err(|msg| LowerError::at(finfo.module, finfo.span, msg))?;
-        let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots().max(1)).sum();
+        let num_params: u8 = ir_func.params.iter().map(|(_, ty, _)| ty.slots()).sum();
         let mut emit_ctx = emit::EmitContext {
             code: &mut code,
             constants: &mut constants,

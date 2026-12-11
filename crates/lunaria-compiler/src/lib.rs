@@ -12,7 +12,7 @@ use std::path::Path;
 
 use lunaria_vm::Module;
 
-pub use checker::{CheckedProgram, EnumInfo, FieldInfo, FnId, FnInfo, StructInfo, check_program};
+pub use checker::{CheckedProgram, FieldInfo, FnId, FnInfo, StructInfo, check_program};
 pub use diagnostic::{CompilerDiagnostic, CompilerDiagnostics};
 pub use ir::generate_module;
 pub use lunaria_syntax::Severity;
@@ -43,22 +43,10 @@ impl CompileError {
 }
 
 /// Options controlling compilation and `.lbc` emission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     /// When `true`, omits `.lbc` debug metadata (`files`, `func_names`, `line_table`).
     pub strip_debug: bool,
-    /// When `true`, runs leaf-call inlining and the SROA/LICM/BCE/BranchCmp-fusion passes.
-    /// Mandatory passes (predecessor recomputation, ARC elision, regalloc, emission) always run.
-    pub optimize: bool,
-}
-
-impl Default for CompileOptions {
-    fn default() -> Self {
-        Self {
-            strip_debug: false,
-            optimize: true,
-        }
-    }
 }
 
 /// Compiles an in-memory `.luna` source string end-to-end into a `lunaria_vm::Module` and `.lbc` bytes.
@@ -121,20 +109,16 @@ fn compile_graph(
         });
     }
 
-    let module = ir::module::generate_module_with_flags(
-        &graph,
-        &checked,
-        options.strip_debug,
-        options.optimize,
-    )
-    .map_err(|err| {
-        let m = graph.get(err.module.unwrap_or(graph.entry));
-        let span = err.span.unwrap_or_else(|| lunaria_syntax::Span::new(0, 0));
-        diags.error(&m.path, m.source.as_bytes(), "E4001", err.message, span);
-        CompileError {
-            diagnostics: diags.clone(),
-        }
-    })?;
+    let module =
+        ir::module::generate_module_spanned_with_options(&graph, &checked, options.strip_debug)
+            .map_err(|err| {
+                let m = graph.get(err.module.unwrap_or(graph.entry));
+                let span = err.span.unwrap_or_else(|| lunaria_syntax::Span::new(0, 0));
+                diags.error(&m.path, m.source.as_bytes(), "E4001", err.message, span);
+                CompileError {
+                    diagnostics: diags.clone(),
+                }
+            })?;
 
     let bytecode = module.encode();
     Ok(CompileOutput {

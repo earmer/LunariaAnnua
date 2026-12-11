@@ -6,109 +6,49 @@ use common::assert_compile_err_code;
 use lunaria_compiler::compile_source;
 
 #[test]
-fn negative_capability_no_alloc_direct_and_transitive() {
-    assert_compile_err_code(
-        "no_alloc_direct",
-        r#"
-@no_alloc
-fn bad_drag_alloc() -> [..]i64
-    return [1, 2, 3]
-end
-"#,
-        "E3201",
-    );
-    assert_compile_err_code(
-        "no_alloc_trans",
-        r#"
-ref struct Node
-    id: i64
-end
-fn make_node() -> Node
-    return Node{ id = 1 }
-end
-@no_alloc
-fn fast_path() -> Node
-    return make_node()
-end
-"#,
-        "E3201",
-    );
-}
-
-#[test]
-fn negative_capability_readonly_append_and_sandbox_io() {
-    assert_compile_err_code(
-        "ro_mut",
-        r#"
-@transactional
-fn commit_counter(current: i64, delta: i64) -> i64
-    return current + delta
-end
-@readonly_append
-fn bad_idle_mutate() -> i64
-    return commit_counter(1, 2)
-end
-"#,
-        "E3202",
-    );
-
-    let err = compile_source(
-        "sandbox_io",
-        r#"
-import std.fs
-fn helper() -> str
-    return fs.read_text("secret.txt")
-end
-@sandbox
-fn untrusted() -> str
-    return helper()
-end
-"#,
-    )
-    .expect_err("sandbox_io");
-    assert!(err.diagnostics.items.iter().any(|d| d.code == "E3203"));
-    let json = err.to_json().expect("json serialization");
-    assert!(json.contains("\"code\":\"E3203\""));
-    assert!(json.contains("\"file\":\"<memory>\""));
-}
-
-#[test]
-fn arena_pod_and_escape_rules() {
-    assert_compile_err_code(
-        "arena_arc",
-        "@arena\nstruct BadArenaNode\n    items: [..]i64\nend\n",
-        "E3101",
-    );
-    assert_compile_err_code(
-        "arena_escape",
-        "@arena\nstruct TempNode\n    id: u64\nend\nref struct PersistentHolder\n    leaked: TempNode\nend\n",
-        "E3102",
-    );
-    assert_compile_err_code(
-        "arena_alloc_ref",
-        "ref struct HeapObj\n    v: i64\nend\nfn bad()\n    let o = HeapObj{ v = 1 }\n    let _ = arena_alloc(o)\nend\n",
-        "E3103",
-    );
-}
-
-#[test]
-fn collection_defaults_and_nested_arena_payloads_rejected() {
-    for (code, src) in [
-        ("E3201", "@no_alloc\npub fn main() -> i64\n var a: [..]i64\n return a.len\nend"),
-        ("E3101", "struct Box\n a: [..]i64\nend\narena struct Draw\n box: Box\nend"),
-        ("E3101", "arena struct Draw\n view: []i64\nend"),
+fn removed_peripheral_features_rejected_at_checker_front_door() {
+    let cases = [
+        ("u64_ty", "pub fn main(x: u64) -> u64\n    return x\nend\n"),
+        ("i32_ty", "pub fn main(x: i32) -> i32\n    return x\nend\n"),
+        ("u8_ty", "pub fn main(x: u8) -> u8\n    return x\nend\n"),
+        ("f32_ty", "pub fn main(x: f32) -> f32\n    return x\nend\n"),
+        ("slice_ty", "pub fn main(x: []i64) -> i64\n    return 0\nend\n"),
         (
-            "E3102",
-            "arena struct Draw\n n: i64\nend\nstruct Box\n a: Draw\nend\nref struct Persistent\n box: Box\nend",
+            "slice_expr",
+            "pub fn main() -> i64\n    let a = [1, 2, 3]\n    let _ = a[0..2]\n    return 0\nend\n",
         ),
         (
-            "E3103",
-            "struct Box\n a: [..]i64\nend\npub fn main()\n let _ = arena_alloc(Box{ a = [1] })\nend",
+            "for_loop",
+            "pub fn main() -> i64\n    for i in 0..3 do\n        let _ = i\n    end\n    return 0\nend\n",
         ),
-        ("E3105", "struct Box\n next: ?Box\nend"),
-    ] {
-        assert_compile_err_code("allocation_rules", src, code);
+        (
+            "enum_decl",
+            "enum Color\n    Red\n    Blue\nend\npub fn main() -> i64\n    return 0\nend\n",
+        ),
+        (
+            "match_expr",
+            "pub fn main() -> i64\n    match 1\n        case 1 => return 1\n        case _ => return 0\n    end\nend\n",
+        ),
+        (
+            "named_arg",
+            "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(b = 1, a = 2)\nend\n",
+        ),
+        (
+            "method_recv",
+            "struct Pt\n    x: i64\nend\nfn (p: Pt) get() -> i64\n    return p.x\nend\npub fn main() -> i64\n    return 0\nend\n",
+        ),
+        ("import_decl", "import std.fs\npub fn main() -> i64\n    return 0\nend\n"),
+        ("cap_no_alloc", "@no_alloc\npub fn main() -> i64\n    return 0\nend\n"),
+        ("cap_sandbox", "@sandbox\npub fn main() -> i64\n    return 0\nend\n"),
+    ];
+    for (name, src) in cases {
+        assert_compile_err_code(name, src, "E3900");
     }
+}
+
+#[test]
+fn recursive_value_struct_rejected() {
+    assert_compile_err_code("recursive_struct", "struct Box\n next: ?Box\nend", "E3105");
 }
 
 #[test]
@@ -199,55 +139,11 @@ fn host_fn_invalid_param_and_arity_rejected() {
 }
 
 #[test]
-fn fstring_compile_time_spec_validation_rejects_invalid() {
-    for (idx, src) in [
-        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:.2}\"\nend\n",
-        "pub fn main() -> str\n    let x = 3.14\n    return f\"{x:x}\"\nend\n",
-        "pub fn main() -> str\n    let n = 42\n    return f\"{n:#}\"\nend\n",
-        "pub fn main() -> str\n    let s = \"hi\"\n    return f\"{s:05}\"\nend\n",
-        "struct Pt\n    x: i64\nend\npub fn main() -> str\n    let p = Pt { x = 1 }\n    return f\"{p}\"\nend\n",
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert_compile_err_code(&format!("fstring_invalid_spec_{idx}"), src, "E3014");
-    }
-}
-
-#[test]
 fn invalid_collection_indexing_and_literal_types_rejected() {
     for statement in ["let _ = a[false]", "a[0] = [3]", "let _ = [1, false]", "a[..] = a[..]"] {
         let src = format!("pub fn main() -> i64\n var a = [4, 7]\n {statement}\n return 0\nend");
         assert!(compile_source("bad_collection", &src).is_err(), "{statement}");
     }
-}
-
-#[test]
-fn duplicate_and_unknown_named_arguments_rejected() {
-    let dup = compile_source(
-        "dup_named_arg",
-        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, a = 2)\nend\n",
-    )
-    .expect_err("duplicate named argument must fail");
-    assert!(
-        dup.diagnostics
-            .items
-            .iter()
-            .any(|d| d.code == "E3002" && d.message.contains("duplicate argument"))
-    );
-
-    let unknown = compile_source(
-        "unknown_named_arg",
-        "fn sub(a: i64, b: i64) -> i64\n    return a - b\nend\npub fn main() -> i64\n    return sub(a = 1, z = 2)\nend\n",
-    )
-    .expect_err("unknown named argument must fail");
-    assert!(
-        unknown
-            .diagnostics
-            .items
-            .iter()
-            .any(|d| d.code == "E3002" && d.message.contains("unknown parameter name `z`"))
-    );
 }
 
 #[test]
@@ -261,5 +157,81 @@ fn temporary_value_struct_field_assignment_rejected() {
         "temp_struct_lit_field_assign",
         "struct Pt\n    x: i64\nend\npub fn main() -> i64\n    Pt { x = 1 }.x = 2\n    return 0\nend\n",
         "E3005",
+    );
+}
+
+#[test]
+fn immutability_and_type_checks_rejected() {
+    assert_compile_err_code(
+        "let_reassign_rejected",
+        "pub fn main() -> i64\n    let x = 1\n    x = 2\n    return x\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "param_reassign_rejected",
+        "fn f(x: i64) -> i64\n    x = 2\n    return x\nend\npub fn main() -> i64\n    return f(1)\nend\n",
+        "E3005",
+    );
+    assert_compile_err_code(
+        "str_plus_assign_rejected",
+        "pub fn main() -> i64\n    var s = \"a\"\n    s += \"b\"\n    return s.len\nend\n",
+        "E3013",
+    );
+    assert_compile_err_code(
+        "wrong_arg_type_rejected",
+        "fn add1(x: i64) -> i64\n    return x + 1\nend\npub fn main() -> i64\n    return add1(\"bad\")\nend\n",
+        "E3002",
+    );
+}
+
+#[test]
+fn missing_return_on_all_paths_rejected() {
+    assert_compile_err_code(
+        "missing_return_i64",
+        "pub fn main() -> i64\n    let x = 1\nend\n",
+        "E3018",
+    );
+    assert_compile_err_code(
+        "missing_return_str",
+        "fn greet(flag: bool) -> str\n    if flag then\n        return \"hi\"\n    end\nend\npub fn main() -> i64\n    return greet(true).len\nend\n",
+        "E3018",
+    );
+    assert_compile_err_code(
+        "missing_return_while",
+        "fn loop_only(flag: bool) -> i64\n    while flag do\n        return 1\n    end\nend\npub fn main() -> i64\n    return loop_only(true)\nend\n",
+        "E3018",
+    );
+}
+
+#[test]
+fn break_and_continue_outside_loop_rejected_in_checker() {
+    assert_compile_err_code(
+        "break_outside_loop",
+        "pub fn main() -> i64\n    break\n    return 0\nend\n",
+        "E3017",
+    );
+    assert_compile_err_code(
+        "continue_outside_loop",
+        "pub fn main() -> i64\n    continue\n    return 0\nend\n",
+        "E3017",
+    );
+}
+
+#[test]
+fn duplicate_fn_param_and_struct_field_rejected() {
+    assert_compile_err_code(
+        "duplicate_fn",
+        "fn dup() -> i64\n    return 1\nend\nfn dup() -> i64\n    return 2\nend\npub fn main() -> i64\n    return dup()\nend\n",
+        "E3016",
+    );
+    assert_compile_err_code(
+        "duplicate_param",
+        "fn bad(x: i64, x: i64) -> i64\n    return x\nend\npub fn main() -> i64\n    return bad(1, 2)\nend\n",
+        "E3016",
+    );
+    assert_compile_err_code(
+        "duplicate_struct_field",
+        "struct Pair\n    x: i64\n    x: i64\nend\npub fn main() -> i64\n    return 0\nend\n",
+        "E3016",
     );
 }

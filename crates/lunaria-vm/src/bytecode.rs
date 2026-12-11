@@ -64,20 +64,10 @@ define_opcodes!(
     Call = 0x14,
     Ret = 0x15,
     CallHost = 0x16,
-    Yield = 0x17,
     CtxPush = 0x18,
     CtxPop = 0x19,
     ArcAlloc = 0x1A,
-    WeakNew = 0x1B,
-    WeakUpgrade = 0x1C,
-    ArenaAlloc = 0x1D,
-    JmpUnlessEq = 0x1E,
-    JmpUnlessLtI64 = 0x1F,
-    JmpUnlessLeI64 = 0x20,
     AddI64Imm = 0x21,
-    LoopIfLtI64 = 0x22,
-    LoopIfLeI64 = 0x23,
-    LoopIfLtI64Const = 0x24,
     Mov2 = 0x25,
     RemI64 = 0x26,
     BitAnd = 0x27,
@@ -91,7 +81,6 @@ define_opcodes!(
     ArrayLoad = 0x2F,
     ArrayStore = 0x30,
     ArrayLen = 0x31,
-    ArraySlice = 0x32,
     ArrayPush = 0x33,
     LoadStr = 0x34,
     CmpEqStr = 0x35,
@@ -99,46 +88,14 @@ define_opcodes!(
     CmpLtF64 = 0x37,
     CmpLeF64 = 0x38,
     MapFind = 0x39,
-    RemU64 = 0x3A,
-    ShrU64 = 0x3B,
-    DivU64 = 0x3C,
-    CmpLtU64 = 0x3D,
-    CmpLeU64 = 0x3E,
-    ArrHdr = 0x3F,
-    ElemAddr = 0x40,
-    BoundsCheck = 0x41,
-    ElemAddrUnchecked = 0x42,
-    PtrAdd8 = 0x43,
-    PtrAdd16 = 0x44,
-    ArrGet1Raw = 0x45,
-    ArrSet1Raw = 0x46,
-    LoadOff = 0x47,
-    StoreOff = 0x48,
-    CopySlots = 0x49,
-    ArrGet1 = 0x4A,
-    ArrSet1 = 0x4B,
-    JmpUnlessNe = 0x4C,
-    JmpUnlessGtI64 = 0x4D,
-    JmpUnlessGeI64 = 0x4E,
-    JmpUnlessLtI64Imm = 0x4F,
-    JmpUnlessEqImm = 0x50,
-    LoopIfGtI64 = 0x51,
     Retain = 0x52,
     Release = 0x53,
-    PtrAddScaled = 0x54,
-    MapNew = 0x55,
-    MapInsert = 0x56,
-    MapGet = 0x57,
     Cast = 0x58,
     StrRetain = 0x59,
     StrRelease = 0x5A,
     StrLen = 0x5B,
     StrConcat = 0x5C,
     StrSlice = 0x5D,
-    FmtNew = 0x5E,
-    FmtPush = 0x5F,
-    FmtFinish = 0x60,
-    MapNext = 0x61,
 );
 
 /// A 32-bit fixed-width Lunaria VM instruction.
@@ -185,11 +142,21 @@ impl Instruction {
         Self::ad(op, a, d as u16)
     }
 
+    /// Encodes an `E(i24)` instruction, returning an error if `offset` is outside `[I24_MIN, I24_MAX]`.
+    pub const fn try_e(op: Opcode, offset: i32) -> Result<Self, &'static str> {
+        if offset < I24_MIN || offset > I24_MAX {
+            return Err("i24 offset out of range");
+        }
+        let word = (op as u32) | (((offset as u32) & 0x00FF_FFFF) << 8);
+        Ok(Self(word))
+    }
+
     /// Encodes an `E(i24)` instruction. Panics if `offset` is outside `[I24_MIN, I24_MAX]`.
     pub const fn e(op: Opcode, offset: i32) -> Self {
-        assert!(offset >= I24_MIN && offset <= I24_MAX, "i24 offset out of range");
-        let word = (op as u32) | (((offset as u32) & 0x00FF_FFFF) << 8);
-        Self(word)
+        match Self::try_e(op, offset) {
+            Ok(insn) => insn,
+            Err(msg) => panic!("{}", msg),
+        }
     }
 
     pub const fn raw(self) -> u32 {

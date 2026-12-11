@@ -73,6 +73,7 @@ pub enum CapabilityKind {
     ReadonlyAppend,
     Transactional,
     Sandbox,
+    Host,
     Custom(Symbol),
 }
 

@@ -297,7 +297,6 @@ pub fn build_file(opts: &BuildOptions) -> Result<BuildReport, CliError> {
         &opts.input,
         CompileOptions {
             strip_debug: opts.strip,
-            ..CompileOptions::default()
         },
     )
     .map_err(CliError::Compile)?;
@@ -385,9 +384,7 @@ fn resolve_entry_pc(out: &CompileOutput, entry: Option<&str>) -> Result<u32, Cli
             .functions
             .iter()
             .enumerate()
-            .find(|(_, f)| {
-                f.module == out.graph.entry && f.receiver_type.is_none() && f.name == name
-            })
+            .find(|(_, f)| f.module == out.graph.entry && f.name == name)
             .and_then(|(i, _)| out.module.functions.get(usize::from(main_fn.is_some()) + i))
             .map(|m| m.entry_pc)
             .ok_or_else(|| CliError::EntryNotFound(name.to_owned())),
@@ -397,7 +394,6 @@ fn resolve_entry_pc(out: &CompileOutput, entry: Option<&str>) -> Result<u32, Cli
 fn status_label(status: VmStatus) -> &'static str {
     match status {
         VmStatus::Ok => "OK",
-        VmStatus::Yielded => "YIELDED",
         VmStatus::TrapFuel => "TRAP_FUEL",
         VmStatus::TrapOob => "TRAP_OOB",
         VmStatus::TrapOom => "TRAP_OOM",
